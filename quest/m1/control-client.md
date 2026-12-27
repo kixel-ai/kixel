@@ -73,16 +73,21 @@ Implementation guidance:
          under `mesh_ca` (no per-peer JWTs).
        - **Outbound leaf pinning (`Peer::with_fingerprints`,
          [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640)):**
-         pin every dialed peer to `peers[*].cert_hashes` minus `revoked_certs`
-         (allowing overlapping hashes during rotation). A changed fingerprint
-         set updates the running dial **in place without redialing** as long as
-         the server's presented leaf remains in the set, and **closes the live
-         link immediately if and only if the presented leaf is no longer in the
-         set**. This prevents an attacker who hijacks a re-enrolled peer's IP
-         from impersonating it with a stolen, revoked, unexpired leaf under the
-         same CA and SAN, while keeping live tunnels open when a renewed hash
-         is added (`[old]` → `[old, new]`, keeping `old` until expiry or
-         explicit revocation).
+         pin every dialed peer to `peers[*].cert_hashes` minus `revoked_certs`,
+         separating natural expiry from explicit revocation:
+         - A changed fingerprint set updates the running dial **in place
+           without redialing** while the server's presented leaf remains in the
+           pin set, and **closes the live link immediately** when the peer is
+           removed or the presented leaf is revoked.
+         - When a previously pinned `old` leaf naturally expires and is dropped
+           from the snapshot's `cert_hashes` (while a renewed leaf is listed
+           for the same peer `id` and `old` is **not** in `revoked_certs`), the
+           node keeps `old` in that peer's pin set for the lifetime of the
+           existing connection so live tunnels stay up; standard TLS CA
+           validation still rejects the expired `old` leaf on any new
+           handshake. If `old` is ever added to `revoked_certs` (or the peer is
+           removed), `old` is immediately dropped from the pin set and the live
+           link closes at once.
        - **Inbound matching and zero-downtime renewal:** `kixel`'s in-process
          `Admission` matches `moq-relay`'s verified `tls.chain[0]` against
          active `peers[*].cert_hashes` (after rejecting any chain hash in
@@ -111,12 +116,13 @@ Implementation guidance:
        inbound `auth::Lease` whose verified `tls.chain` matches the removed or
        revoked hash, and refuse reconnects presenting that unexpired cert.
      - **Outbound:** recompute each peer's pinned fingerprints
-       (`cert_hashes \ revoked_certs`) and apply them in place on the running
-       dial (`Peer::with_fingerprints`): live links stay up when a renewed hash
-       is added (`[old]` → `[old, new]`), and close immediately if the peer is
-       removed, has no unrevoked hashes left, or its presented server leaf is
-       dropped from the allowed set (such as revoking `old` while `new` remains
-       allowed).
+       (`cert_hashes \ revoked_certs`, retaining an expired unrevoked `old`
+       leaf hash while a renewed hash exists for the same peer `id` so only
+       new handshakes reject the expired leaf via TLS CA validation) and apply
+       them in place on the running dial (`Peer::with_fingerprints`): live
+       links stay up across renewal and `old`'s natural expiry, and close
+       immediately if the peer is removed, has no unrevoked hashes left, or
+       its presented server leaf is explicitly revoked (`revoked_certs`).
    - **Live `kixel` toggle:** because `moq-relay` fixes `Cluster`'s
      `Option<Tunnels>` at construction time, a live change to the node-wide
      `kixel` boolean rebuilds the embedded relay/cluster (or restarts the node)
@@ -133,17 +139,19 @@ Implementation guidance:
      non-empty project `root`, two-upstream no-transit invariant, **zero-downtime
      cert renewal** (holding a live TCP tunnel open across both an inbound
      link past the old leaf's `expires` via `lease.update` and an outbound link
-     while the dialed peer's renewed hash is added `[old]` → `[old, new]`),
-     live `kixel` toggle rebuilding the cluster cleanly, **immediate cert
+     while the dialed peer's renewed hash is added `[old]` → `[old, new]` AND
+     past `old`'s natural expiry and removal from the snapshot, while verifying
+     a fresh dial to a server presenting the expired `old` leaf is rejected by
+     TLS), live `kixel` toggle rebuilding the cluster cleanly, **immediate cert
      revocation on both dialing and accepting sides** (inbound: revoking a leaf
      hash AND an intermediate hash closes live inbound sessions at once and
      blocks reconnects with the unexpired cert, even after a restart while the
      mock control server is down; outbound: revoking the presented leaf of a
-     live outbound link while another hash for that peer stays allowed closes
-     the live link immediately, and dialing a server at a peer's IP that
-     presents a revoked or unlisted leaf under the same CA and IP SAN is
-     refused), and continuity from the cached snapshot during a mock control
-     server outage.
+     live outbound link via `revoked_certs` while another hash for that peer
+     stays allowed closes the live link immediately, and dialing a server at a
+     peer's IP that presents a revoked or unlisted leaf under the same CA and
+     IP SAN is refused), and continuity from the cached snapshot during a mock
+     control server outage.
 
 Tests: Rust integration tests against an in-process mock control server
 covering all cases above, plus `just check`.
