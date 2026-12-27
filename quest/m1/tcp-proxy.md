@@ -46,16 +46,17 @@ Implementation guidance:
      `allow_non_loopback = true`). Never apply this restriction to the node's
      QUIC `--listen` address.
 3. **Directional `dial`/`accept` grant enforcement (inbound AND outbound):**
-   - `moq-auth` JWTs do not carry `dial` or `accept`, and unscoped outbound
-     `moq_relay::cluster::Peer` links allow tunnels everywhere by default.
-     Therefore:
+   - Unscoped outbound `moq_relay::cluster::Peer` links allow tunnels
+     everywhere by default, and inbound peer tunnel grants come from `kixel`'s
+     in-process `moq_relay::auth::Admission`. Therefore:
      - **Outbound (`[[peer]]`, `[[upstream]]`):** explicitly pass
        `Peer::with_dial` and `Peer::with_accept` (defaulting to **empty =
        none** unless configured), so a peer this node dials can never reach an
        exposed service without an explicit `dial` scope.
      - **Inbound (`moq_relay::auth::Admission`):** grant `dial`/`accept`
-       prefixes strictly from the verified peer's `jti` policy entry (never
-       from unauthenticated callers or unscoped defaults).
+       prefixes strictly from the verified mTLS peer's `cert_hashes` policy
+       entry (never from client JWTs on `[listen]`, unauthenticated callers, or
+       revoked certs).
    - Enable `kixel.enabled = true` (node-wide in `moq-relay`) whenever any
      `expose` or `dial` mapping is configured; note that proxying across
      `kixel.ai` relays requires `kixel.ai` relays to enable `[kixel]` at a
