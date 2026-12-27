@@ -5,9 +5,10 @@
 Ship the v0.1 `kixel` binary described in [VISION.md](/VISION.md): a drop-in
 local data plane and in-network cache for `kixel.ai` traffic that fans out MoQ
 broadcasts locally (one upstream copy, zero per-viewer uplink tax), peers
-directly between local nodes using standard `moq-auth` JWTs, proxies explicit
-`1:1` TCP streams and UDP datagrams over `kixel-net` `DIAL`, and receives its
-peer list and credentials from `kixel.ai`.
+directly between local nodes using `moq-auth` JWTs verified by in-process
+admission, proxies explicit `1:1` TCP streams and UDP datagrams over
+`kixel-net` `DIAL`, ships an unprivileged NixOS `services.kixel` module, and
+connects to `kixel.ai` as its control panel.
 
 Non-goals: `N:1` anycast `PUBLISH`/`LISTEN` exposure, local device/protocol
 bridges (cameras, mics, ROS, MAVLink), or moving `kixel-net` out of

@@ -26,9 +26,14 @@ Implementation guidance:
 - Audit the exact crate boundary between generic `moq-dev/moq` transport/relay
   primitives and Kixel-specific `1:1` `DIAL` / `N:1` `PUBLISH`/`LISTEN` / mesh
   routing (`kixel-net`).
+- Avoid linking two copies of `kixel-net` in the workspace (`moq-net`,
+  `moq-tokio`, and `moq-relay` all depend on `kixel-net`): either switch
+  `moq-dev/moq` to depend on the published `kixel-net` crate from
+  `kixel-ai/kixel` first, or add a `[patch."https://github.com/moq-dev/moq"]`
+  (and `[patch.crates-io]`) entry in `kixel-ai/kixel`'s root `Cargo.toml` so
+  every crate resolves to the single local `kixel-net` copy.
 - Move `rs/kixel-net` (preserving tests, fuzz targets, and routing proofs) and
-  `draft-lcurley-kixel.md` into `kixel-ai/kixel`'s Cargo workspace, switching
-  `kixel` from the upstream git dependency to the local workspace crate.
+  `draft-lcurley-kixel.md` into `kixel-ai/kixel`'s Cargo workspace.
 - File the companion removal issue in `moq-dev/moq` once `kixel-ai/kixel`
   publishes and consumes its own `kixel-net`.
 

@@ -9,9 +9,10 @@ GitHub Actions CI (`.github/workflows/check.yml`) so every subsequent quest can
 build, lint, and test cleanly.
 
 Non-goals: implementing relay caching, peering, or proxying (owned by
-[m1](/quest/m1/README.md)); Nix flake, NixOS module, or OCI release pipelines
-(owned by [nix-and-oci.md](/quest/m0/nix-and-oci.md)); JS/TypeScript packages;
-or extracting `kixel-net` from `moq-dev/moq` (owned by
+[m1](/quest/m1/README.md)); Nix flake or OCI release pipelines (owned by
+[nix-and-oci.md](/quest/m0/nix-and-oci.md)); the NixOS `services.kixel`
+module (owned by [nixos-service.md](/quest/m1/nixos-service.md)); JS/TypeScript
+packages; or extracting `kixel-net` from `moq-dev/moq` (owned by
 [extract-kixel-net.md](/quest/m2/extract-kixel-net.md)).
 
 ## Plan
@@ -33,7 +34,10 @@ Implementation guidance:
      `kixel` binary with a minimal CLI entrypoint (`--help`, `--version`).
    - Depend on `moq-relay`, `moq-tokio`, `moq-auth`, `moq-net`, and `kixel-net`
      from `https://github.com/moq-dev/moq` (`branch = "main"`, exact commit
-     pinned in `Cargo.lock`).
+     pinned in `Cargo.lock`). Enable the private `_kixel` feature on
+     `moq-relay` and `kixel-net` (required for `Cluster::tunnels`,
+     `kixel::Config`, and `kixel_net::{stream,datagram}`; note in `Cargo.toml`
+     that `_kixel` is exempt from semver).
 2. **Developer & Quest workflow:**
    - `justfile` with `check`, `fmt`, `clippy`, `test`, and `moq-bump`
      (`cargo update` for `moq-dev/moq` git crates).
@@ -50,5 +54,5 @@ Tests: `just check` and `quest check` pass locally and in `.github/workflows/che
 
 ## Related
 
-- [Add Nix flake, NixOS service module, and OCI release pipeline](/quest/m0/nix-and-oci.md) - builds on this workspace for Nix and container packaging
+- [Add Nix flake and OCI release pipeline](/quest/m0/nix-and-oci.md) - builds on this workspace for Nix and container packaging
 - [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - first functional node milestone built on this workspace

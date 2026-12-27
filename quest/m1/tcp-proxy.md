@@ -5,8 +5,8 @@
 Add explicit port/path `1:1` TCP proxying to `kixel` over `kixel_net::stream`
 (`DIAL`), letting a node expose a local TCP service on a mesh path (such as SSH
 or HTTP) and another node bind a local TCP listener that dials that path across
-local peers or `kixel.ai` relays—enforcing `moq-auth` `dial` and `accept`
-grants with zero relay caching.
+local peers or `kixel.ai` relays—enforcing directional `dial` and `accept`
+scopes on both inbound and outbound links with zero relay caching.
 
 Non-goals: UDP datagram proxying (owned by [udp-proxy.md](/quest/m1/udp-proxy.md));
 a TUN device, virtual IPs, or MagicDNS; custom RPC/action SDKs, `.kixel/offer`
@@ -34,29 +34,49 @@ Implementation guidance:
      propagation.
    - Bound concurrent forwarded connections and dial timeouts so hostile or
      slow peers cannot exhaust file descriptors or memory.
-2. **Dial (listen) side:**
+2. **Dial (bind) side:**
    - Support local TCP listeners via config (`[[dial]]`) or CLI
-     (`kixel dial <path> --listen <bind-addr>` / `--dial <bind-addr>=<path>`):
+     (`kixel dial <path> --bind <bind-addr>` / `--dial <bind-addr>=<path>`):
      accepts local TCP connections, calls `Tunnels::dial(Dial)` for `<path>`,
      and bridges bytes bidirectionally with half-close and error propagation.
-   - Refuse non-loopback `--listen` unless explicitly opted in (safe default).
-3. **Grant enforcement and multi-hop routing:**
-   - Rely on `moq-relay`'s native `dial` and `accept` grant checks so a node
-     without `accept` on `<path>` cannot claim it and a node without `dial`
-     cannot reach it.
+   - Use `--bind` (distinct from the node's QUIC `--listen` flag) and enforce a
+     **loopback-only default** across *every* local dial bind form
+     (`kixel dial --bind`, `--dial`, and `[[dial]]`), refusing non-loopback
+     bind addresses unless explicitly opted in (`--allow-non-loopback` /
+     `allow_non_loopback = true`). Never apply this restriction to the node's
+     QUIC `--listen` address.
+3. **Directional `dial`/`accept` grant enforcement (inbound AND outbound):**
+   - `moq-auth` JWTs do not carry `dial` or `accept`, and unscoped outbound
+     `moq_relay::cluster::Peer` links allow tunnels everywhere by default.
+     Therefore:
+     - **Outbound (`[[peer]]`, `[[upstream]]`):** explicitly pass
+       `Peer::with_dial` and `Peer::with_accept` (defaulting to **empty =
+       none** unless configured), so a peer this node dials can never reach an
+       exposed service without an explicit `dial` scope.
+     - **Inbound (`moq_relay::auth::Admission`):** grant `dial`/`accept`
+       prefixes strictly from the verified peer's `jti` policy entry (never
+       from unauthenticated callers or unscoped defaults).
+   - Enable `kixel.enabled = true` on links carrying tunnels; note that
+     proxying across `kixel.ai` relays requires `kixel.ai` relays to enable
+     `[kixel]` at a compatible `kixel-00-wip` revision (local peer-to-peer and
+     embedded-relay tests run directly against the pinned `moq-relay`).
    - Keep TCP payloads opaque (no framing, no HTTP parsing, no custom caller
      headers).
 
 Tests: integration tests across two peered `kixel` nodes (and across an
-upstream relay hop) verifying: bidirectional TCP streaming (including large
-payloads exercising backpressure), half-close (EOF one direction while reading
-the other), remote reset/refused target error handling, `dial`/`accept` grant
-refusal, and bounded concurrency under connection bursts.
+embedded upstream `moq-relay --kixel` hop) verifying: bidirectional TCP
+streaming (including large payloads exercising backpressure), half-close (EOF
+one direction while reading the other), remote reset/refused target error
+handling, loopback-only enforcement across `--bind`, `--dial`, and `[[dial]]`,
+`dial`/`accept` refusal in **both** connection directions (inbound peer lacking
+`dial` AND outbound dialed peer with default empty `dial` unable to reach an
+exposed service), and bounded concurrency under connection bursts.
 
 ## Required
 
-- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the `kixel` node embedding `moq-relay --kixel` and `Cluster::tunnels()`
+- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the `kixel` node embedding `moq-relay`, in-process `Admission`, and scoped `Peer` links
 
 ## Related
 
 - [Explicit 1:1 UDP datagram proxying over kixel-net datagrams](/quest/m1/udp-proxy.md) - extends the same `expose`/`dial` surface to UDP datagram flows
+- [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - pushes per-peer/per-upstream `dial`/`accept` scopes dynamically from `kixel.ai`
