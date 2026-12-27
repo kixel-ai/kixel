@@ -5,11 +5,12 @@
 Connect a `kixel` node to `kixel.ai` as its control panel (`--control <url>` +
 `--control-token-file` / `KIXEL_CONTROL_TOKEN`) so the node obtains a
 short-lived mesh-CA leaf certificate via local keygen + CSR (keeping its
-private key local), receives live upstream relays, local peer lists, client
-`auth_keys`, and certificate revocations (`revoked_certs`), enforces
-revocations immediately on live peer sessions, and persists the last valid
-snapshot (including `revoked_certs`) to disk so already-joined LAN peers keep
-running across brief WAN outages.
+private key local), receives live upstream relays, local peer lists (with
+pinned allowed leaf hashes and expiries), client `auth_keys`, and certificate
+revocations (`revoked_certs`), enforces revocations immediately on **both**
+inbound and outbound peer links, renews certificates with zero tunnel
+downtime, and persists the last valid snapshot (including `revoked_certs`) to
+disk so already-joined LAN peers keep running across brief WAN outages.
 
 Non-goals: building a standalone control-plane server in `kixel`; offline
 delegated signers or custody chains; STUN/reflexive NAT candidate discovery; or
@@ -26,13 +27,16 @@ Decided 2026-12-27 with the maintainer (`/quest-plan`):
   shipping a standalone SQLite coordinator in `kixel`; strictly stateless boot
   that breaks on any WAN hiccup).
 - **Local keygen + CSR for mesh-CA mTLS peer certificates, with explicit
-  `revoked_certs` revocation.** ✅ Each node generates its own private key
-  locally (never leaving the machine) and sends a CSR carrying its local LAN
-  IP SANs to `kixel.ai` to obtain and renew a short-lived leaf cert under the
-  mesh CA. `kixel.ai` revokes compromised nodes or certs immediately via
-  `revoked_certs` (SHA-256 chain hashes) and by removing the peer from `peers`
-  (rejected: `kixel.ai` generating and shipping node private keys in the
-  snapshot; per-peer JWTs).
+  `revoked_certs` revocation on both sides.** ✅ Each node generates its own
+  private key locally (never leaving the machine) and sends a CSR carrying its
+  local private IP SANs to `kixel.ai` to obtain and renew a short-lived leaf
+  cert under the mesh CA. `kixel.ai` revokes compromised nodes or certs
+  immediately via `revoked_certs` (SHA-256 chain hashes) and by updating
+  `peers[*].cert_hashes` — enforced inbound by `Admission` and outbound via
+  pinned allowed leaf hashes on `cluster::Peer`
+  ([moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640)) (rejected:
+  `kixel.ai` generating and shipping node private keys in the snapshot;
+  per-peer JWTs).
 
 Implementation guidance:
 
@@ -41,11 +45,11 @@ Implementation guidance:
      env var (`--control-token-file` / `KIXEL_CONTROL_TOKEN`, never reusing
      static mode's `--token-file` and never accepting raw tokens in CLI args).
    - Generate (or load from the `0600` state directory) a local TLS private
-     key, submit a CSR containing this node's local interface/advertised IP
-     SANs, receive the signed short-lived leaf cert + `mesh_ca.pem`, and
-     automatically submit a fresh CSR before expiry, reloading `[cluster.listen]`
-     and `[connect.tls]` via `moq-relay`'s TLS reload mechanism without
-     dropping the node.
+     key, submit a CSR containing only this node's local private/advertised IP
+     SANs (no DNS SANs), receive the signed short-lived leaf cert +
+     `mesh_ca.pem`, and automatically submit a fresh CSR before expiry,
+     reloading `[cluster.listen]` and `[connect.tls]` via `moq-relay`'s TLS
+     reload mechanism for new handshakes.
 2. **Control snapshot schema:**
    - Receive live snapshot updates carrying:
      - `mesh_ca`: mesh CA certificate (PEM) for `[cluster.listen]` `root` and
@@ -64,30 +68,47 @@ Implementation guidance:
          to empty = none); when `kixel == false`, omit both so
          `Cluster::connect` stays on standard `moq-lite`.
      - `peers`: local/private peer entries (no STUN), each with
-       `{ id, url, cert_hashes, root, dial, accept }`:
+       `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept }`:
        - Authenticated mutually via `[cluster.listen]` / `[connect.tls]` mTLS
-         under `mesh_ca` (no per-peer JWTs and no per-peer fingerprint pinning
-         in `cluster::Peer`).
-       - `cert_hashes` lists the peer's currently authorized leaf SHA-256
-         hash(es) (overlapping old and new leaf during zero-downtime cert
-         renewal), matched against `moq-relay`'s verified `tls.chain[0]` in
-         `kixel`'s in-process `Admission` to grant `link: Some(Link::Peer)` and
-         directional `dial`/`accept` scopes.
+         under `mesh_ca` (no per-peer JWTs).
+       - **Outbound leaf pinning (`Peer::with_fingerprints`,
+         [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640)):**
+         pin every dialed peer to `peers[*].cert_hashes` minus `revoked_certs`
+         (allowing 2 overlapping hashes during rotation). This prevents an
+         attacker who hijacks a re-enrolled peer's IP from impersonating it
+         with a stolen, revoked, unexpired leaf under the same CA and SAN.
+       - **Inbound matching and zero-downtime renewal:** `kixel`'s in-process
+         `Admission` matches `moq-relay`'s verified `tls.chain[0]` against
+         active `peers[*].cert_hashes` (after rejecting any chain hash in
+         `revoked_certs`) and stores the peer's active `lease::Producer` keyed
+         by peer `id`. When a new snapshot adds a renewed `{ hash, expires }`
+         entry for that same peer `id`, `Admission` calls `lease.update(...)`
+         to advance the active grant deadline to the renewed leaf's `expires`
+         rather than dropping the link at the handshake's old `tls.expires` —
+         keeping live broadcasts and long-lived TCP tunnels open across
+         certificate renewals.
      - `revoked_certs`: explicit list of revoked SHA-256 certificate hashes
        (leaf, intermediate, or CA). Any verified `tls.chain` containing a hash
-       in `revoked_certs` is **refused loudly** even if still listed in
-       `peers[*].cert_hashes`.
+       in `revoked_certs` is **refused loudly** inbound even if still listed in
+       `peers[*].cert_hashes`. When revoking an intermediate CA hash,
+       `kixel.ai` also drops affected leaves from `peers[*].cert_hashes` so
+       outbound leaf pinning immediately excludes them too.
      - `revoked_jtis` (optional): explicitly blocks revoked local client JWT
        IDs immediately before expiry.
 3. **Live reconciliation, immediate cert revocation, and disk cache:**
    - Diff incoming upstream and peer lists cleanly: dial added peers, close
      removed outbound links immediately, and apply refreshed upstream JWTs in
      place without dropping active broadcasts or TCP/UDP tunnels.
-   - **Immediate certificate revocation (both directions):** when a peer is
-     removed from `peers` or any hash in its chain is added to `revoked_certs`,
-     close any outbound link to that peer, immediately terminate every active
-     inbound `auth::Lease` whose verified `tls.chain` matches the removed or
-     revoked hash, and refuse reconnects presenting that unexpired certificate.
+   - **Immediate certificate revocation (both directions):**
+     - **Inbound:** when a peer is removed from `peers` or any hash in its
+       chain is added to `revoked_certs`, immediately terminate every active
+       inbound `auth::Lease` whose verified `tls.chain` matches the removed or
+       revoked hash, and refuse reconnects presenting that unexpired cert.
+     - **Outbound:** recompute each peer's pinned fingerprints
+       (`cert_hashes \ revoked_certs`), close outbound links whose peer is
+       removed or has no unrevoked hashes left, and rely on
+       `Peer::with_fingerprints` so a re-enrolled peer's IP cannot be served
+       using a stolen revoked or unlisted leaf.
    - **Live `kixel` toggle:** because `moq-relay` fixes `Cluster`'s
      `Option<Tunnels>` at construction time, a live change to the node-wide
      `kixel` boolean rebuilds the embedded relay/cluster (or restarts the node)
@@ -100,14 +121,17 @@ Implementation guidance:
      `--upstream`/`--peer` mode remains available for local dev and tests.
 4. **Contract tests with an in-process mock control server:**
    - Test CSR enrollment (asserting the private key never leaves the node and
-     the signed leaf carries local IP SANs), live peer addition/removal,
-     non-empty project `root`, two-upstream no-transit invariant, zero-downtime
-     cert renewal with overlapping `cert_hashes`, live `kixel` toggle
-     rebuilding the cluster cleanly, **immediate cert revocation on both
-     dialing and accepting sides** (revoking a leaf hash AND an intermediate
-     hash closes live inbound peer sessions at once and blocks reconnects with
-     the unexpired cert, even after a restart while the mock control server is
-     down), and continuity from the cached snapshot during a mock control
+     the signed leaf carries only private IP SANs), live peer addition/removal,
+     non-empty project `root`, two-upstream no-transit invariant, **zero-downtime
+     cert renewal** (holding a live TCP tunnel open past the old leaf's
+     `expires` after the renewed `{ hash, expires }` arrives in a snapshot),
+     live `kixel` toggle rebuilding the cluster cleanly, **immediate cert
+     revocation on both dialing and accepting sides** (inbound: revoking a leaf
+     hash AND an intermediate hash closes live inbound sessions at once and
+     blocks reconnects with the unexpired cert, even after a restart while the
+     mock control server is down; outbound: dialing a server at a peer's IP
+     that presents a revoked or unlisted leaf under the same CA and IP SAN is
+     refused), and continuity from the cached snapshot during a mock control
      server outage.
 
 Tests: Rust integration tests against an in-process mock control server
@@ -115,8 +139,9 @@ covering all cases above, plus `just check`.
 
 ## Waiting
 
-- kixel.ai: publish and deploy the node control endpoint (CSR signing under the mesh CA + live snapshot carrying `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept }`, per-peer `{ id, url, cert_hashes, root, dial, accept }`, and `revoked_certs`), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
+- kixel.ai: publish and deploy the node control endpoint (CSR signing under the mesh CA accepting **only private IP SANs**, never DNS names, and rejecting any IP already advertised by another active node in the mesh; live snapshot carrying `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept }`, per-peer `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept }`, and `revoked_certs` — dropping affected leaves from `cert_hashes` on intermediate revocation), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
+- moq-dev/moq: [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) lands `Peer::with_fingerprints` on `moq_relay::cluster::Peer` (supporting 1+ allowed SHA-256 leaf hashes for rotation) so outbound dials reject revoked or unlisted leaves under the same mesh CA and IP SAN. Check: `Peer::with_fingerprints` exists on `moq-dev/moq` `main`.
 
 ## Required
 
-- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the `kixel` node, `[cluster.listen]` mTLS, in-process `Admission`, and `revoked_certs` enforcement
+- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the `kixel` node, `[cluster.listen]` mTLS, in-process `Admission`, and inbound `revoked_certs` enforcement

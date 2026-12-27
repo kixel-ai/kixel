@@ -9,11 +9,11 @@ Implement the core `kixel` node binary wrapping `moq-relay` so a user can drop
 remote MoQ broadcasts locally (one upstream copy shared across N local
 subscribers, zero upstream traffic when idle) and peer directly with other
 local `kixel` nodes authenticated by mesh-CA mTLS certificates (with explicit
-certificate revocation).
+certificate revocation on inbound admission).
 
-Non-goals: dynamic `kixel.ai` control-plane sync and CSR signing (owned by
-[control-client.md](/quest/m1/control-client.md)); TCP or UDP `DIAL` proxying
-(owned by [tcp-proxy.md](/quest/m1/tcp-proxy.md) and
+Non-goals: dynamic `kixel.ai` control-plane sync, CSR signing, and outbound
+per-peer leaf pinning (owned by [control-client.md](/quest/m1/control-client.md));
+TCP or UDP `DIAL` proxying (owned by [tcp-proxy.md](/quest/m1/tcp-proxy.md) and
 [udp-proxy.md](/quest/m1/udp-proxy.md)); NixOS service packaging (owned by
 [nixos-service.md](/quest/m1/nixos-service.md)); offline delegated signers or
 custom PKI protocols; STUN/NAT hole punching; or Chord overlay routing.
@@ -34,11 +34,13 @@ Decided 2026-12-27 with the maintainer (`/quest-plan`):
   [mesh_ca]`), `[connect.tls]` (`cert`/`key`/`root` with `system_roots = true`
   and live reload), and verified `tls.chain` SHA-256 hashes + `tls.expires` in
   `moq_relay::auth::Admission`. Using mesh-CA mTLS for peers eliminates peer
-  JWT bearer-token replay, per-peer fingerprint pinning, and client-fallback
-  ambiguity with zero upstream `moq-dev/moq` changes, while keeping standard
-  `moq-auth` JWTs (`--auth-key`) for local clients on `[listen]` and upstream
-  links to `kixel.ai` (rejected: per-peer JWTs with a separate `--peer-auth-key`
-  or reserved `jti` prefix; shared symmetric HS256 secret; custom mTLS hooks).
+  JWT bearer-token replay and client-fallback ambiguity on inbound links right
+  away (while outbound per-peer leaf pinning for live revocation lands with
+  `moq-dev/moq#14640` in [control-client.md](/quest/m1/control-client.md)),
+  and keeps standard `moq-auth` JWTs (`--auth-key`) for local clients on
+  `[listen]` and upstream links to `kixel.ai` (rejected: per-peer JWTs with a
+  separate `--peer-auth-key` or reserved `jti` prefix; shared symmetric HS256
+  secret; custom mTLS hooks).
 - **Support explicit certificate revocation by SHA-256 chain hash.** ✅
   `Admission` checks `moq-relay`'s verified `tls.chain` against configured
   `revoked_certs` (leaf, intermediate, or CA SHA-256 hashes) as well as active
@@ -70,7 +72,7 @@ Implementation guidance:
    - Configure `[connect.tls]` with `cert` + `key` (this node's mesh leaf),
      `root = [mesh_ca]`, and `system_roots = true` so public `kixel.ai`
      upstreams verify against system roots while private-IP peers verify
-     against `mesh_ca` via their IP/DNS SANs (never insecure TLS or plaintext
+     against `mesh_ca` via their IP SANs (never insecure TLS or plaintext
      `http://` bootstrap).
    - Keep all upstream bearer tokens in files (`token_file` / `--token-file` or
      env vars) — never provide a raw `--token <jwt>` CLI flag that leaks into
@@ -84,8 +86,11 @@ Implementation guidance:
      the token's `Claims::root`) so tenant-scoped paths align on both sides.
    - **Local peer links (`[[peer]]` / `--peer`):** Set lower route cost,
      explicit `root`, and authenticate via `[connect.tls]` mTLS (no peer JWT).
-     Skip dialing any peer whose configured `cert_hashes` appear in
-     `revoked_certs`.
+     Skip dialing any peer whose configured `cert_hashes` are all present in
+     `revoked_certs`. (Outbound server-leaf pinning against a hijacked peer IP
+     presenting a stolen revoked leaf under the same CA is added in
+     [control-client.md](/quest/m1/control-client.md) once
+     [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) lands.)
    - **Outbound `dial`/`accept` scoping (when `kixel.enabled == true`):**
      Whenever `kixel.enabled` is on, explicitly call `Peer::with_dial` and
      `Peer::with_accept` on every outbound upstream and peer entry, defaulting
@@ -103,7 +108,11 @@ Implementation guidance:
      - Grant matched peers `link: Some(Link::Peer)` plus their explicitly
        configured `root`, `publish`/`subscribe` (defaulting to full mesh
        beneath `root`), and `dial`/`accept` prefixes (omitting `dial`/`accept`
-       when `kixel.enabled == false`), bounded by `tls.expires`.
+       when `kixel.enabled == false`). Store each active inbound
+       `lease::Producer` keyed by peer `id` (with initial deadline `tls.expires`)
+       so [control-client.md](/quest/m1/control-client.md) can advance the
+       deadline in place on zero-downtime cert renewal or close it immediately
+       on revocation/removal.
    - **Client sessions (`tls: None` on `[listen]`):**
      - Verify incoming JWTs with `moq_auth::Key::verify` against `--auth-key`
        and grant only the verified `Claims`'s `root`, `publish`, `subscribe`,
@@ -120,12 +129,13 @@ Implementation guidance:
    - **No upstream-to-upstream transit:** connect one `kixel` node to two
      upstream relays (`upstream = true` on both) and assert a broadcast
      published on upstream A is never offered or transited to upstream B.
-   - **Direct local mTLS peering & cert revocation:** connect two `kixel` nodes
-     directly over `[cluster.listen]` + `[connect.tls]` using leaf certs signed
-     by a test mesh CA (with loopback/private IP SANs) and verify broadcasts
-     flow directly across the local link instead of hair-pinning through the
-     higher-cost upstream; verify a cert signed by another CA, an unlisted leaf
-     hash, or a leaf/intermediate hash in `revoked_certs` is refused loudly.
+   - **Direct local mTLS peering & inbound cert revocation:** connect two
+     `kixel` nodes directly over `[cluster.listen]` + `[connect.tls]` using
+     leaf certs signed by a test mesh CA (with loopback/private IP SANs) and
+     verify broadcasts flow directly across the local link instead of
+     hair-pinning through the higher-cost upstream; verify a cert signed by
+     another CA, an unlisted leaf hash, or a leaf/intermediate hash in
+     `revoked_certs` is refused loudly on inbound admission.
    - **Client auth isolation:** verify invalid, expired, and wrong-prefix
      client JWTs are refused loudly, an ordinary client JWT carrying a `jti` is
      admitted as a non-`link` client, and no client on `[listen]` can obtain
@@ -142,4 +152,4 @@ Tests: Rust integration tests covering all five invariants above, plus
 
 - [Add NixOS services.kixel module and VM boot check](/quest/m1/nixos-service.md) - packages this daemon as an unprivileged NixOS service
 - [Explicit 1:1 TCP proxying over kixel-net streams](/quest/m1/tcp-proxy.md) - builds on the node's `moq-relay` `Tunnels`
-- [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - adds CSR cert issuance/renewal, live peer lists, and live `revoked_certs` enforcement from `kixel.ai`
+- [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - adds CSR cert issuance/renewal, outbound leaf pinning (`moq-dev/moq#14640`), live peer lists, and live `revoked_certs` enforcement from `kixel.ai`
