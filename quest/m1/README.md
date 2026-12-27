@@ -1,0 +1,18 @@
+# m1: core node — cache, local peering, TCP/UDP proxy, and kixel.ai control
+
+## Goal
+
+Ship the v0.1 `kixel` binary described in [VISION.md](/VISION.md): a drop-in
+local data plane and in-network cache for `kixel.ai` traffic that fans out MoQ
+broadcasts locally (one upstream copy, zero per-viewer uplink tax), peers
+directly between local nodes over `moq-relay`'s native mesh-CA mTLS (with
+certificate revocation), admits local clients with standard `moq-auth` JWTs,
+proxies explicit `1:1` TCP streams and UDP datagrams over `kixel-net` `DIAL`,
+ships an unprivileged NixOS `services.kixel` module, and connects to `kixel.ai`
+as its control panel.
+
+Non-goals: `N:1` anycast `PUBLISH`/`LISTEN` exposure, local device/protocol
+bridges (cameras, mics, ROS, MAVLink), or moving `kixel-net` out of
+`moq-dev/moq` (all deferred to [m2](/quest/m2/README.md)); TUN/virtual IP
+interfaces; NAT traversal/STUN/ICE; Chord rings; E2EE; or standalone
+control-plane servers / offline PKI.
