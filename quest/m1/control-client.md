@@ -74,9 +74,15 @@ Implementation guidance:
        - **Outbound leaf pinning (`Peer::with_fingerprints`,
          [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640)):**
          pin every dialed peer to `peers[*].cert_hashes` minus `revoked_certs`
-         (allowing 2 overlapping hashes during rotation). This prevents an
-         attacker who hijacks a re-enrolled peer's IP from impersonating it
-         with a stolen, revoked, unexpired leaf under the same CA and SAN.
+         (allowing overlapping hashes during rotation). A changed fingerprint
+         set updates the running dial **in place without redialing** as long as
+         the server's presented leaf remains in the set, and **closes the live
+         link immediately if and only if the presented leaf is no longer in the
+         set**. This prevents an attacker who hijacks a re-enrolled peer's IP
+         from impersonating it with a stolen, revoked, unexpired leaf under the
+         same CA and SAN, while keeping live tunnels open when a renewed hash
+         is added (`[old]` → `[old, new]`, keeping `old` until expiry or
+         explicit revocation).
        - **Inbound matching and zero-downtime renewal:** `kixel`'s in-process
          `Admission` matches `moq-relay`'s verified `tls.chain[0]` against
          active `peers[*].cert_hashes` (after rejecting any chain hash in
@@ -105,10 +111,12 @@ Implementation guidance:
        inbound `auth::Lease` whose verified `tls.chain` matches the removed or
        revoked hash, and refuse reconnects presenting that unexpired cert.
      - **Outbound:** recompute each peer's pinned fingerprints
-       (`cert_hashes \ revoked_certs`), close outbound links whose peer is
-       removed or has no unrevoked hashes left, and rely on
-       `Peer::with_fingerprints` so a re-enrolled peer's IP cannot be served
-       using a stolen revoked or unlisted leaf.
+       (`cert_hashes \ revoked_certs`) and apply them in place on the running
+       dial (`Peer::with_fingerprints`): live links stay up when a renewed hash
+       is added (`[old]` → `[old, new]`), and close immediately if the peer is
+       removed, has no unrevoked hashes left, or its presented server leaf is
+       dropped from the allowed set (such as revoking `old` while `new` remains
+       allowed).
    - **Live `kixel` toggle:** because `moq-relay` fixes `Cluster`'s
      `Option<Tunnels>` at construction time, a live change to the node-wide
      `kixel` boolean rebuilds the embedded relay/cluster (or restarts the node)
@@ -123,14 +131,17 @@ Implementation guidance:
    - Test CSR enrollment (asserting the private key never leaves the node and
      the signed leaf carries only private IP SANs), live peer addition/removal,
      non-empty project `root`, two-upstream no-transit invariant, **zero-downtime
-     cert renewal** (holding a live TCP tunnel open past the old leaf's
-     `expires` after the renewed `{ hash, expires }` arrives in a snapshot),
+     cert renewal** (holding a live TCP tunnel open across both an inbound
+     link past the old leaf's `expires` via `lease.update` and an outbound link
+     while the dialed peer's renewed hash is added `[old]` → `[old, new]`),
      live `kixel` toggle rebuilding the cluster cleanly, **immediate cert
      revocation on both dialing and accepting sides** (inbound: revoking a leaf
      hash AND an intermediate hash closes live inbound sessions at once and
      blocks reconnects with the unexpired cert, even after a restart while the
-     mock control server is down; outbound: dialing a server at a peer's IP
-     that presents a revoked or unlisted leaf under the same CA and IP SAN is
+     mock control server is down; outbound: revoking the presented leaf of a
+     live outbound link while another hash for that peer stays allowed closes
+     the live link immediately, and dialing a server at a peer's IP that
+     presents a revoked or unlisted leaf under the same CA and IP SAN is
      refused), and continuity from the cached snapshot during a mock control
      server outage.
 
@@ -139,8 +150,8 @@ covering all cases above, plus `just check`.
 
 ## Waiting
 
-- kixel.ai: publish and deploy the node control endpoint (CSR signing under the mesh CA accepting **only private IP SANs**, never DNS names, and rejecting any IP already advertised by another active node in the mesh; live snapshot carrying `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept }`, per-peer `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept }`, and `revoked_certs` — dropping affected leaves from `cert_hashes` on intermediate revocation), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
-- moq-dev/moq: [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) lands `Peer::with_fingerprints` on `moq_relay::cluster::Peer` (supporting 1+ allowed SHA-256 leaf hashes for rotation) so outbound dials reject revoked or unlisted leaves under the same mesh CA and IP SAN. Check: `Peer::with_fingerprints` exists on `moq-dev/moq` `main`.
+- kixel.ai: publish and deploy the node control endpoint (CSR signing under a per-site/LAN mesh CA accepting **only private IP SANs**, never DNS names, and rejecting any IP already advertised by another currently connected node in the same site/LAN; live snapshot carrying `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept }`, per-peer `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept }`, and `revoked_certs` — dropping affected leaves from `cert_hashes` on intermediate revocation), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
+- moq-dev/moq: [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) lands `Peer::with_fingerprints` on `moq_relay::cluster::Peer` (supporting 1+ allowed SHA-256 leaf hashes, updating the allowed set in place on a live dial without redialing, and closing the live link immediately if and only if the server's presented leaf is no longer in the set). Check: `Peer::with_fingerprints` with in-place pin updates and immediate close on presented-leaf removal exists on `moq-dev/moq` `main`.
 
 ## Required
 
