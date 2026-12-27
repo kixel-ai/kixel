@@ -56,10 +56,11 @@ Implementation guidance:
      - **Inbound (`moq_relay::auth::Admission`):** grant `dial`/`accept`
        prefixes strictly from the verified peer's `jti` policy entry (never
        from unauthenticated callers or unscoped defaults).
-   - Enable `kixel.enabled = true` on links carrying tunnels; note that
-     proxying across `kixel.ai` relays requires `kixel.ai` relays to enable
-     `[kixel]` at a compatible `kixel-00-wip` revision (local peer-to-peer and
-     embedded-relay tests run directly against the pinned `moq-relay`).
+   - Enable `kixel.enabled = true` (node-wide in `moq-relay`) whenever any
+     `expose` or `dial` mapping is configured; note that proxying across
+     `kixel.ai` relays requires `kixel.ai` relays to enable `[kixel]` at a
+     compatible `kixel-00-wip` revision (local peer-to-peer and embedded-relay
+     tests run directly against the pinned `moq-relay`).
    - Keep TCP payloads opaque (no framing, no HTTP parsing, no custom caller
      headers).
 
