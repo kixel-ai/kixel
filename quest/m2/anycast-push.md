@@ -12,20 +12,19 @@ pipeline/compute SDK.
 
 ## Plan
 
-Decided 2026-12-27 with the maintainer (`/quest-plan`):
+Decided 2026-12-27 with the maintainer (`/quest-plan`, superseded below):
 
-- **Defer `N:1` anycast exposure to `m2` until a real workload pulls it.** ✅
-  Keeps `m1` tightly scoped to the in-network cache and `1:1` TCP/UDP `DIAL`
+- **Defer `N:1` anycast exposure to `m2` until a real workload pulls it.**
+  Kept `m1` tightly scoped to the in-network cache and `1:1` TCP/UDP `DIAL`
   proxy while tracking [VISION.md](/VISION.md)'s `N:1` `PUBLISH`/`LISTEN`
-  capability once `m1` ships (rejected: widening `m1` before a real `N:1`
-  workload pulls it).
+  capability (rejected: widening `m1` before a real `N:1` workload pulled it).
 
 Decided 2026-12-30 (maintainer, `/quest-run`):
 
-- **Unblock and build `N:1` anycast exposure once `m1` ships.** ✅ Expose
-  `moq-relay`'s `PUBLISH`/`LISTEN` routing on `kixel` nodes as part of `m2`
-  once [in-network-cache.md](/quest/m1/in-network-cache.md) lands (rejected:
-  keep parked until another `N:1` user appears).
+- **Unblock and build `N:1` anycast exposure in `m2` once
+  [in-network-cache.md](/quest/m1/in-network-cache.md) lands.** ✅ Expose
+  `moq-relay`'s `PUBLISH`/`LISTEN` routing on `kixel` nodes without waiting
+  for a further workload gate (rejected: keeping this quest parked).
 
 Implementation guidance:
 
