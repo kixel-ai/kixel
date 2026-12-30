@@ -20,6 +20,13 @@ Decided 2026-12-27 with the maintainer (`/quest-plan`):
   capability once `m1` ships (rejected: widening `m1` before a real `N:1`
   workload pulls it).
 
+Decided 2026-12-30 (maintainer, `/quest-run`):
+
+- **Unblock and build `N:1` anycast exposure once `m1` ships.** ✅ Expose
+  `moq-relay`'s `PUBLISH`/`LISTEN` routing on `kixel` nodes as part of `m2`
+  once [in-network-cache.md](/quest/m1/in-network-cache.md) lands (rejected:
+  keep parked until another `N:1` user appears).
+
 Implementation guidance:
 
 - Wire `moq-relay`'s `kixel` push/listen limits (`pushes`, `push_groups`,
@@ -34,12 +41,6 @@ Implementation guidance:
 
 Tests: Rust integration tests covering anycast routing, failover, bounded
 buffers, and grant enforcement, plus `just check`.
-
-## Waiting
-
-- Maintainer: Confirm the first real `N:1` workload (such as fleet telemetry, metrics ingest, or agent discovery) pulling `PUBLISH`/`LISTEN` once `m1` ships.
-  - Keep parked (Recommended) - stay on cache + `1:1` TCP/UDP `DIAL` until a real `N:1` user appears
-  - Unblock and build `N:1` anycast exposure - expose `moq-relay`'s push/listen routing on `kixel` nodes
 
 ## Required
 
