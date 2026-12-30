@@ -1083,15 +1083,18 @@ name = "kixel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "kixel-net",
  "moq-auth",
  "moq-net",
  "moq-relay",
  "moq-tokio",
  "serde",
+ "serde_json",
  "tokio",
  "toml",
  "tracing",
+ "url",
 ]
 
 [[package]]

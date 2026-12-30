@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine;
 use serde::Deserialize;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,12 +57,20 @@ struct Endpoint {
 #[serde(untagged)]
 enum CertificateHash {
     Text(String),
-    Object { hash: String },
+    Object {
+        hash: String,
+        #[serde(default)]
+        #[expect(
+            dead_code,
+            reason = "certificate expiry is managed by the control client"
+        )]
+        expires: Option<serde::de::IgnoredAny>,
+    },
 }
 impl CertificateHash {
     fn as_str(&self) -> &str {
         match self {
-            Self::Text(value) | Self::Object { hash: value } => value,
+            Self::Text(value) | Self::Object { hash: value, .. } => value,
         }
     }
 }
@@ -82,9 +91,6 @@ impl PrefixInput {
             Self::Many(values) => values,
         }
     }
-    fn is_empty(&self) -> bool {
-        self.values().is_empty()
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -99,6 +105,7 @@ struct FileSettings {
     upstream: Vec<EndpointInput>,
     peer: Vec<EndpointInput>,
     revoked_certs: Vec<String>,
+    cluster_listen: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -147,7 +154,10 @@ impl Cli {
         I: IntoIterator<Item = OsString>,
         I::IntoIter: Iterator<Item = OsString>,
     {
-        let mut cli = Self::default();
+        let mut cli = Self {
+            token_file: std::env::var_os("KIXEL_TOKEN_FILE").map(PathBuf::from),
+            ..Default::default()
+        };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let arg = arg.to_string_lossy();
@@ -177,7 +187,7 @@ impl Cli {
                 "--upstream" => cli.upstreams.push(Endpoint::from_url(value(&mut args)?)),
                 "--peer" => cli.peers.push(Endpoint::from_url(value(&mut args)?)),
                 "--revoked-cert" => {
-                    cli.revoked_certs.insert(normalize_hash(&value(&mut args)?));
+                    cli.revoked_certs.insert(value(&mut args)?);
                 }
                 "--kixel" => {
                     cli.kixel = Some(match inline {
@@ -206,6 +216,9 @@ impl Cli {
         if let Some(value) = self.cluster_listen {
             relay.cluster.listen.bind = Some(parse_bind(&value)?);
         }
+        if let Some(value) = file.cluster_listen.take() {
+            relay.cluster.listen.bind = Some(parse_bind(&value)?);
+        }
         if self.auth_key.is_some() {
             file.auth_key = self.auth_key;
         }
@@ -225,20 +238,25 @@ impl Cli {
             file.kixel = self.kixel.map(KixelSetting::Bool);
         }
         if !self.upstreams.is_empty() {
-            file.upstream = self
-                .upstreams
-                .into_iter()
-                .map(|endpoint| EndpointInput::Object(Box::new(endpoint)))
-                .collect();
+            file.upstream.extend(
+                self.upstreams
+                    .into_iter()
+                    .map(|endpoint| EndpointInput::Object(Box::new(endpoint))),
+            );
         }
         if !self.peers.is_empty() {
-            file.peer = self
-                .peers
-                .into_iter()
-                .map(|endpoint| EndpointInput::Object(Box::new(endpoint)))
-                .collect();
+            file.peer.extend(
+                self.peers
+                    .into_iter()
+                    .map(|endpoint| EndpointInput::Object(Box::new(endpoint))),
+            );
         }
         file.revoked_certs.extend(self.revoked_certs);
+        let revoked_certs: BTreeSet<String> = file
+            .revoked_certs
+            .iter()
+            .map(|hash| normalize_hash(hash))
+            .collect::<Result<_>>()?;
 
         let auth_key = file
             .auth_key
@@ -247,56 +265,78 @@ impl Cli {
             .transpose()
             .context("failed to load --auth-key")?;
         let kixel = file.kixel.as_ref().is_some_and(KixelSetting::enabled);
-        if relay.cluster.listen.bind.is_some() {
-            ensure!(!file.mesh_ca.is_empty(), "--cluster-listen needs --mesh-ca");
-            ensure!(
-                file.peer_cert.is_some() && file.peer_key.is_some(),
-                "--cluster-listen needs --peer-cert and --peer-key"
-            );
-        }
         if let Some(cert) = file.peer_cert.clone() {
             relay.cluster.listen.cert = vec![cert.clone()];
             relay.connect.tls.cert = Some(cert.clone());
-            if relay.listen.config.tls.cert.is_empty() {
-                relay.listen.config.tls.cert = vec![cert];
-            }
         }
         if let Some(key) = file.peer_key.clone() {
             relay.cluster.listen.key = vec![key.clone()];
             relay.connect.tls.key = Some(key.clone());
-            if relay.listen.config.tls.key.is_empty() {
-                relay.listen.config.tls.key = vec![key];
-            }
         }
         if !file.mesh_ca.is_empty() {
-            relay.cluster.listen.root = file.mesh_ca.clone();
+            if relay.cluster.listen.bind.is_some() {
+                relay.cluster.listen.root = file.mesh_ca.clone();
+            }
             relay.connect.tls.root = file.mesh_ca;
             relay.connect.tls.system_roots = Some(true);
         }
+        // The public listener is JWT-only. Keep the mesh CA on the dedicated
+        // cluster listener and never ask local clients for certificates.
         relay.listen.config.tls.root.clear();
         relay.auth = moq_relay::auth::Config::default();
         relay.cluster.connect.clear();
         relay.cluster.token = None;
         relay.kixel.enabled = Some(kixel);
+        if !file.peer.is_empty() {
+            ensure!(
+                !relay.connect.tls.root.is_empty()
+                    && relay.connect.tls.cert.is_some()
+                    && relay.connect.tls.key.is_some(),
+                "local peers need --mesh-ca, --peer-cert, and --peer-key for [connect.tls] mTLS"
+            );
+        }
+        ensure!(
+            relay.cluster.listen.bind.is_none()
+                || (!relay.cluster.listen.root.is_empty()
+                    && !relay.cluster.listen.cert.is_empty()
+                    && !relay.cluster.listen.key.is_empty()),
+            "--cluster-listen needs --mesh-ca, --peer-cert, and --peer-key"
+        );
 
         for input in file.upstream {
             let endpoint = input.into_endpoint();
             ensure!(!endpoint.url.is_empty(), "upstream URL cannot be empty");
-            let root_from_token = endpoint_root_from_token(&endpoint, auth_key.as_ref());
+            ensure_secure_url(&endpoint.url)?;
+            let token_path = endpoint.token_file.as_ref().or(file.token_file.as_ref());
+            let token = token_path.map(|path| read_token(path)).transpose()?;
+            ensure!(
+                token.is_some(),
+                "upstream {} needs token_file or KIXEL_TOKEN_FILE",
+                endpoint.url
+            );
+            let root_from_token = token.as_deref().map(token_root).transpose()?;
             let mut peer = moq_relay::cluster::Peer::new(endpoint.url.clone())
                 .with_upstream(true)
                 .with_cost(endpoint.cost.unwrap_or(UPSTREAM_COST));
-            if let Some(root) = endpoint.root.clone().or(root_from_token) {
+            if let Some(root) = endpoint
+                .root
+                .clone()
+                .or(root_from_token)
+                .filter(|root| !root.is_empty())
+            {
                 peer = peer.with_root(root);
             }
-            if let Some(path) = endpoint.token_file.as_ref().or(file.token_file.as_ref()) {
-                peer = peer.with_token(read_token(path)?);
+            if let Some(token) = token {
+                peer = peer.with_token(token);
             }
             if kixel {
                 peer = peer
-                    .with_dial(moq_net::Prefixes::new())
-                    .with_accept(moq_net::Prefixes::new());
+                    .with_dial(prefixes_or_empty(&endpoint.dial)?)
+                    .with_accept(prefixes_or_empty(&endpoint.accept)?);
             }
+            peer = peer
+                .with_import(prefixes_or_all(&endpoint.publish)?)
+                .with_export(prefixes_or_all(&endpoint.subscribe)?);
             relay.cluster.connect.push(peer);
         }
 
@@ -304,6 +344,7 @@ impl Cli {
         for input in file.peer {
             let endpoint = input.into_endpoint();
             ensure!(!endpoint.url.is_empty(), "peer URL cannot be empty");
+            ensure_secure_url(&endpoint.url)?;
             ensure!(
                 endpoint.token_file.is_none(),
                 "local peers use [connect.tls] mTLS and cannot use a JWT token"
@@ -313,6 +354,11 @@ impl Cli {
             let subscribe = prefixes_or_all(&endpoint.subscribe)?;
             let dial = prefixes_or_empty(&endpoint.dial)?;
             let accept = prefixes_or_empty(&endpoint.accept)?;
+            let cert_hashes: BTreeSet<String> = endpoint
+                .cert_hashes
+                .iter()
+                .map(|hash| normalize_hash(hash.as_str()))
+                .collect::<Result<_>>()?;
             let mut peer = moq_relay::cluster::Peer::new(endpoint.url)
                 .with_cost(endpoint.cost.unwrap_or(LOCAL_COST));
             if let Some(root) = endpoint.root.clone() {
@@ -321,7 +367,14 @@ impl Cli {
             if kixel {
                 peer = peer.with_dial(dial.clone()).with_accept(accept.clone());
             }
-            relay.cluster.connect.push(peer);
+            peer = peer
+                .with_import(publish.clone())
+                .with_export(subscribe.clone());
+            if cert_hashes.is_empty()
+                || !cert_hashes.iter().all(|hash| revoked_certs.contains(hash))
+            {
+                relay.cluster.connect.push(peer);
+            }
             admission_peers.push(PeerAdmission {
                 id,
                 root: endpoint.root,
@@ -329,18 +382,13 @@ impl Cli {
                     .cert_hashes
                     .into_iter()
                     .map(|hash| normalize_hash(hash.as_str()))
-                    .collect(),
+                    .collect::<Result<_>>()?,
                 publish,
                 subscribe,
                 dial,
                 accept,
             });
         }
-        let revoked_certs = file
-            .revoked_certs
-            .into_iter()
-            .map(|hash| normalize_hash(&hash))
-            .collect();
         Ok(NodeConfig {
             relay,
             policy: Policy {
@@ -392,10 +440,24 @@ fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)> {
             "upstream",
             "peer",
             "revoked_certs",
-            "kixel",
             "cluster_listen",
         ] {
             table.remove(key);
+        }
+        if table.get("kixel").is_some_and(|value| !value.is_table()) {
+            table.remove("kixel");
+        }
+        ensure!(
+            !table.contains_key("auth"),
+            "auth configuration is controlled by kixel and cannot be set"
+        );
+        if let Some(cluster) = table.get("cluster").and_then(toml::Value::as_table) {
+            for key in ["connect", "token", "api", "lan"] {
+                ensure!(
+                    !cluster.contains_key(key),
+                    "cluster.{key} is not supported by kixel"
+                );
+            }
         }
     }
     Ok((
@@ -425,30 +487,58 @@ fn read_token(path: &Path) -> Result<String> {
     );
     Ok(token.trim().to_owned())
 }
-fn endpoint_root_from_token(
-    endpoint: &Endpoint,
-    key: Option<&moq_auth::VerifyingKey>,
-) -> Option<String> {
-    let key = key?;
-    let token = read_token(endpoint.token_file.as_ref()?).ok()?;
-    key.verify(&token).ok().map(|claims| claims.root)
+fn token_root(token: &str) -> Result<String> {
+    let payload = token
+        .split('.')
+        .nth(1)
+        .context("upstream token has no JWT payload")?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .context("upstream token payload is not base64url")?;
+    let claims: moq_auth::Claims = serde_json::from_slice(&bytes)
+        .context("upstream token payload is not a MoQ claims object")?;
+    Ok(claims.root)
 }
-fn normalize_hash(hash: &str) -> String {
-    hash.trim().to_ascii_lowercase().replace(':', "")
+fn normalize_hash(hash: &str) -> Result<String> {
+    let hash = hash.trim();
+    let hash = hash
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("sha256:"))
+        .map_or(hash, |_| &hash[7..]);
+    let value = hash.to_ascii_lowercase().replace(':', "");
+    ensure!(
+        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "certificate hash must be 64 hexadecimal SHA-256 characters"
+    );
+    Ok(value)
 }
 fn prefixes_or_all(input: &PrefixInput) -> Result<moq_net::Prefixes> {
-    if input.is_empty() {
-        Ok(moq_net::Prefixes::all())
-    } else {
-        parse_prefixes(input.values())
+    match input {
+        PrefixInput::None => Ok(moq_net::Prefixes::all()),
+        _ => parse_prefixes(input.values()),
     }
 }
 fn prefixes_or_empty(input: &PrefixInput) -> Result<moq_net::Prefixes> {
-    if input.is_empty() {
-        Ok(moq_net::Prefixes::new())
-    } else {
-        parse_prefixes(input.values())
+    match input {
+        PrefixInput::None => Ok(moq_net::Prefixes::new()),
+        _ => parse_prefixes(input.values()),
     }
+}
+fn ensure_secure_url(value: &str) -> Result<()> {
+    let url = url::Url::parse(value).with_context(|| format!("invalid peer URL {value:?}"))?;
+    ensure!(
+        matches!(url.scheme(), "https" | "moqt" | "moql" | "wss" | "tls"),
+        "peer URL must use TLS (https, moqt, moql, wss, or tls)"
+    );
+    ensure!(
+        !url.query_pairs().any(|(name, _)| name == "jwt"),
+        "peer URL cannot carry a JWT; use token_file or KIXEL_TOKEN_FILE"
+    );
+    ensure!(
+        url.username().is_empty() && url.password().is_none(),
+        "peer URL cannot carry userinfo credentials"
+    );
+    Ok(())
 }
 fn parse_prefixes(values: &[String]) -> Result<moq_net::Prefixes> {
     values
@@ -485,21 +575,36 @@ async fn admit_loop(mut admissions: moq_relay::auth::Admissions, policy: Policy)
 impl Policy {
     fn admit(&self, request: &moq_auth::Request) -> AdmissionResult {
         if let Some(tls) = &request.tls {
+            if request.token.is_some() || has_jwt_query(request.query.as_deref()) {
+                return Err(refused(
+                    "peer certificate cannot be combined with a client JWT",
+                ));
+            }
+            let leaf = normalize_hash(&tls.fingerprint)
+                .map_err(|_| refused("peer certificate fingerprint is invalid"))?;
             let chain = if tls.chain.is_empty() {
-                std::slice::from_ref(&tls.fingerprint)
+                vec![leaf.clone()]
             } else {
-                tls.chain.as_slice()
+                tls.chain
+                    .iter()
+                    .map(|hash| {
+                        normalize_hash(hash)
+                            .map_err(|_| refused("peer certificate chain contains an invalid hash"))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?
             };
-            if chain
-                .iter()
-                .any(|hash| self.revoked_certs.contains(&normalize_hash(hash)))
-            {
+            if chain.first() != Some(&leaf) {
+                return Err(refused(
+                    "peer certificate chain does not start with its leaf",
+                ));
+            }
+            if chain.iter().any(|hash| self.revoked_certs.contains(hash)) {
                 return Err(refused("peer certificate is revoked"));
             }
             let Some(peer) = self
                 .peers
                 .iter()
-                .find(|peer| peer.cert_hashes.contains(&normalize_hash(&tls.fingerprint)))
+                .find(|peer| peer.cert_hashes.contains(&leaf))
             else {
                 return Err(refused("peer certificate is not configured"));
             };
@@ -517,11 +622,30 @@ impl Policy {
         let Some(key) = &self.auth_key else {
             return Err(refused("client JWT authentication is not configured"));
         };
-        let Some(token) = request.token.as_ref() else {
-            return Err(refused("client JWT is required"));
+        let query_token = query_jwts(request.query.as_deref());
+        if query_token.len() > 1 {
+            return Err(refused("client query carries multiple JWTs"));
+        }
+        let setup_token = if let Some(token) = request.token.as_ref() {
+            if token.kind != moq_auth::Token::OUT_OF_BAND {
+                return Err(refused("client credential is not a JWT"));
+            }
+            Some(
+                std::str::from_utf8(&token.value)
+                    .map_err(|_| refused("client JWT is not UTF-8"))?,
+            )
+        } else {
+            None
         };
-        let token =
-            std::str::from_utf8(&token.value).map_err(|_| refused("client JWT is not UTF-8"))?;
+        if let (Some(setup), Some(query)) = (setup_token, query_token.first())
+            && setup != query
+        {
+            return Err(refused("client JWT differs between setup and query"));
+        }
+        let token = setup_token
+            .or_else(|| query_token.first().map(String::as_str))
+            .context("client JWT is required")
+            .map_err(|_| refused("client JWT is required"))?;
         let claims = key
             .verify(token)
             .map_err(|_| refused("client JWT verification failed"))?;
@@ -529,11 +653,29 @@ impl Policy {
             .authorize(&request.path)
             .map_err(|_| refused("client JWT does not cover this path"))?;
         let mut grant = moq_auth::Grant::new(permissions.publish, permissions.subscribe);
+        grant.root = Some(claims.root.clone());
+        grant.publish.rate = claims.publish.rate;
+        grant.subscribe.rate = claims.subscribe.rate;
         grant.push = permissions.push;
         grant.listen = permissions.listen;
         grant.expires = claims.expires;
         Ok((grant, None))
     }
+}
+fn query_jwts(query: Option<&str>) -> Vec<String> {
+    query
+        .map(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .filter(|(name, value)| name == "jwt" && !value.is_empty())
+                .map(|(_, value)| value.into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn has_jwt_query(query: Option<&str>) -> bool {
+    query.is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(name, _)| name == "jwt")
+    })
 }
 fn refused(message: &str) -> moq_relay::auth::Error {
     tracing::warn!(%message, "admission refused");
@@ -557,6 +699,7 @@ async fn main() -> Result<()> {
         Err(error) => bail!(error),
     };
     let NodeConfig { relay, policy } = cli.resolve()?;
+    relay.log.init()?;
     let mut relay = moq_relay::Relay::load(relay).await?;
     let admissions = relay
         .admissions()
@@ -568,6 +711,31 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    fn prefixes(values: &[&str]) -> moq_net::Prefixes {
+        values.iter().map(|value| value.parse().unwrap()).collect()
+    }
+
+    fn peer_admission(leaf: &str) -> PeerAdmission {
+        PeerAdmission {
+            id: "edge-a".into(),
+            root: Some("tenant-a".into()),
+            cert_hashes: [leaf.into()].into_iter().collect(),
+            publish: prefixes(&["pub"]),
+            subscribe: prefixes(&["sub"]),
+            dial: prefixes(&["dial"]),
+            accept: prefixes(&["accept"]),
+        }
+    }
+
+    fn tls_request(leaf: &str, chain: &[&str]) -> moq_auth::Request {
+        let mut request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/tenant-a");
+        let mut peer = moq_auth::Peer::new("edge-a", leaf);
+        peer.chain = chain.iter().map(|hash| (*hash).into()).collect();
+        request.tls = Some(peer);
+        request
+    }
+
     #[test]
     fn raw_tokens_are_not_a_cli_option() {
         let error = Cli::parse([OsString::from("--token"), OsString::from("jwt")]).unwrap_err();
@@ -576,11 +744,97 @@ mod test {
     #[test]
     fn peer_defaults_are_scoped() {
         let peer = Endpoint::from_url("moqt://127.0.0.1:443".into());
-        assert!(peer.dial.is_empty());
-        assert!(peer.accept.is_empty());
+        assert!(peer.dial.values().is_empty());
+        assert!(peer.accept.values().is_empty());
     }
     #[test]
     fn hashes_are_compared_canonically() {
-        assert_eq!(normalize_hash("AA:bb"), "aabb");
+        assert_eq!(normalize_hash(&"aa".repeat(32)).unwrap(), "aa".repeat(32));
+        assert_eq!(
+            normalize_hash(&format!("SHA256:{}", "AA:".repeat(32))).unwrap(),
+            "aa".repeat(32)
+        );
+    }
+    #[test]
+    fn peer_admission_rejects_revoked_intermediate_before_matching_leaf() {
+        let leaf = "11".repeat(32);
+        let intermediate = "22".repeat(32);
+        let policy = Policy {
+            auth_key: None,
+            peers: vec![peer_admission(&leaf)],
+            revoked_certs: [intermediate.clone()].into_iter().collect(),
+            kixel: true,
+            active: Arc::new(Mutex::new(HashMap::new())),
+        };
+        assert!(
+            policy
+                .admit(&tls_request(&leaf, &[&leaf, &intermediate]))
+                .is_err()
+        );
+    }
+    #[test]
+    fn peer_admission_grants_root_and_directional_kixel_rights() {
+        let leaf = "33".repeat(32);
+        let policy = Policy {
+            auth_key: None,
+            peers: vec![peer_admission(&leaf)],
+            revoked_certs: BTreeSet::new(),
+            kixel: true,
+            active: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let (grant, lease) = policy.admit(&tls_request(&leaf, &[&leaf])).unwrap();
+        assert_eq!(grant.root.as_deref(), Some("tenant-a"));
+        assert_eq!(grant.link, Some(moq_auth::Link::Peer));
+        assert_eq!(grant.dial, prefixes(&["dial"]));
+        assert!(lease.is_some());
+    }
+    #[test]
+    fn client_jwt_query_helpers_ignore_empty_values_but_detect_duplicates() {
+        assert!(has_jwt_query(Some("jwt=")));
+        assert_eq!(query_jwts(Some("a=1&jwt=one&jwt=two")), vec!["one", "two"]);
+        assert_eq!(query_jwts(Some("a=1&jwt=")), Vec::<String>::new());
+    }
+    #[test]
+    fn resolve_sets_upstream_and_peer_scopes_without_transit_defaults() {
+        let token_path =
+            std::env::temp_dir().join(format!("kixel-test-token-{}", std::process::id()));
+        let payload = serde_json::to_string(&moq_auth::Claims::default()).unwrap();
+        let token = format!(
+            "e30.{}.sig",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+        );
+        std::fs::write(&token_path, token).unwrap();
+        let mut upstream = Endpoint::from_url("https://upstream.example/".into());
+        upstream.publish = PrefixInput::One("tenant-a".into());
+        upstream.subscribe = PrefixInput::One("tenant-a".into());
+        upstream.token_file = Some(token_path.clone());
+        let mut peer = Endpoint::from_url("moqt://peer.example/".into());
+        peer.publish = PrefixInput::One("tenant-a".into());
+        peer.subscribe = PrefixInput::One("tenant-a".into());
+        let config = Cli {
+            kixel: Some(true),
+            upstreams: vec![upstream],
+            peers: vec![peer],
+            mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
+            peer_cert: Some(PathBuf::from("peer.pem")),
+            peer_key: Some(PathBuf::from("peer.key")),
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap();
+        std::fs::remove_file(token_path).unwrap();
+        assert_eq!(config.relay.cluster.connect.len(), 2);
+        let upstream = &config.relay.cluster.connect[0];
+        assert!(upstream.upstream());
+        assert_eq!(upstream.cost(), Some(UPSTREAM_COST));
+        assert_eq!(upstream.dial(), Some(&moq_net::Prefixes::new()));
+        assert_eq!(upstream.accept(), Some(&moq_net::Prefixes::new()));
+        assert_eq!(upstream.import(), Some(&prefixes(&["tenant-a"])));
+        assert_eq!(upstream.export(), Some(&prefixes(&["tenant-a"])));
+        let peer = &config.relay.cluster.connect[1];
+        assert!(!peer.upstream());
+        assert_eq!(peer.cost(), Some(LOCAL_COST));
+        assert_eq!(peer.dial(), Some(&moq_net::Prefixes::new()));
+        assert_eq!(peer.accept(), Some(&moq_net::Prefixes::new()));
     }
 }
