@@ -11,8 +11,7 @@ non-core bridge units.
 
 ## Plan
 
-Split out of [nix-and-oci.md](/quest/m0/nix-and-oci.md) so `services.kixel`
-targets the real daemon CLI and `--config` format landed in
+`services.kixel` targets the real daemon CLI and `--config` format landed in
 [in-network-cache.md](/quest/m1/in-network-cache.md) rather than a stub.
 
 Implementation guidance:
@@ -32,5 +31,4 @@ Tests: `nix flake check` (Linux) passes `checks.nixos`.
 
 ## Required
 
-- [Add Nix flake and OCI release pipeline](/quest/m0/nix-and-oci.md) - provides `flake.nix` and `packages.kixel`
 - [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the real long-running node binary and `--config` schema

@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  binaries:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            runner: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+          - name: macos-aarch64
+            runner: macos-14
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux cross compiler
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: sudo apt-get update && sudo apt-get install --yes gcc-aarch64-linux-gnu
+      - name: Build binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          rustup target add "${{ matrix.target }}"
+          cargo build --locked --release --package kixel --target "${{ matrix.target }}"
+      - name: Package binary
+        run: |
+          mkdir -p package
+          cp "target/${{ matrix.target }}/release/kixel" package/kixel
+          chmod 0555 package/kixel
+          tar -C package -czf "kixel-${{ github.ref_name }}-${{ matrix.name }}.tar.gz" kixel
+      - uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: kixel-${{ matrix.name }}
+          path: kixel-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: binaries
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: kixel-*
+          merge-multiple: true
+          path: dist
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" dist/*.tar.gz --repo "${{ github.repository }}" --generate-notes
+      - name: Prepare OCI build context
+        run: |
+          mkdir -p image/amd64 image/arm64 certs
+          tar -xzf dist/kixel-${{ github.ref_name }}-linux-x86_64.tar.gz -C image/amd64
+          tar -xzf dist/kixel-${{ github.ref_name }}-linux-aarch64.tar.gz -C image/arm64
+          cp /etc/ssl/certs/ca-certificates.crt certs/ca-certificates.crt
+          cat > Dockerfile <<'EOF'
+          FROM gcr.io/distroless/base-debian13:nonroot@sha256:90ec1ffea069bc956aefca8e868eaf22db7126950e25fc63913c07a5c518ec75
+          ARG TARGETARCH
+          COPY image/${TARGETARCH}/kixel /kixel
+          COPY certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+          ENTRYPOINT ["/kixel"]
+          EOF
+      - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791c37fc98 # v3.11.1
+      - uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish OCI image
+        run: |
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --tag ghcr.io/kixel-ai/kixel:${{ github.ref_name }} \
+            --tag ghcr.io/kixel-ai/kixel:latest \
+            --push .
+      - name: Smoke test OCI image
+        run: |
+          docker pull --platform linux/amd64 ghcr.io/kixel-ai/kixel:${{ github.ref_name }}
+          test "$(docker run --rm --platform linux/amd64 ghcr.io/kixel-ai/kixel:${{ github.ref_name }} --version)" = "kixel 0.1.0"
