@@ -26,7 +26,7 @@ Decided 2026-12-27 with the maintainer (`/quest-plan`):
   binary in `m1`).
 
 Scope narrowed 2026-12-30 after launching [`moq-dev/robots`](https://github.com/moq-dev/robots):
-robotics bridges (`kixel-ros`, `kixel-mavlink`) are owned by `moq-dev/robots`
+robotics bridges (ROS 2, MAVLink, LeRobot) are owned by `moq-dev/robots`
 rather than this repository, keeping `kixel` focused on the per-device
 networking/cache/proxy daemon.
 
@@ -35,9 +35,8 @@ Implementation guidance:
 - Keep each bridge in its own crate (e.g. `crates/kixel-media`) connecting to
   the local `kixel` node over standard localhost MoQ (`moq-tokio` + `moq-auth`
   JWT) with zero special daemon IPC socket.
-- Once the maintainer picks whether a local bridge workload is needed below,
-  split any additional bridges into their own `[S]`/`[M]` quests only when
-  pulled.
+- Once the maintainer picks the first bridge workload below, split any
+  additional bridges into their own `[S]`/`[M]` quests only when pulled.
 
 ## Waiting
 
