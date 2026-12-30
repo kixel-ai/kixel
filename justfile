@@ -12,4 +12,4 @@ test:
     cargo test --workspace --all-features
 
 moq-bump:
-    cargo update --git https://github.com/moq-dev/moq.git
+    cargo update -p kixel-net -p moq-auth -p moq-net -p moq-relay -p moq-tokio
