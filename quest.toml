@@ -1,0 +1,25 @@
+[repo]
+
+[tests.format]
+tier = "pr"
+nix = false
+paths = ["**/*.rs", "**/Cargo.toml", "rust-toolchain.toml"]
+run = "cargo fmt --all -- --check"
+
+[tests.clippy]
+tier = "pr"
+nix = false
+paths = ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+run = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
+
+[tests.test]
+tier = "pr"
+nix = false
+paths = ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+run = "cargo test --workspace --all-features"
+
+[tests.quest]
+tier = "pr"
+nix = false
+paths = ["quest/", "quest.toml", "AGENTS.md", "CONTRIBUTING.md"]
+run = "quest check"

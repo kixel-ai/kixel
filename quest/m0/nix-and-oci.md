@@ -42,10 +42,6 @@ Implementation guidance:
 
 Tests: `nix build .#kixel` and container smoke test pass cleanly.
 
-## Required
-
-- [Set up Rust workspace, Cargo moq dependency, justfile, quest.toml, and CI](/quest/m0/workspace-and-ci.md) - provides the Cargo workspace and `kixel` binary target
-
 ## Related
 
 - [Add NixOS services.kixel module and VM boot check](/quest/m1/nixos-service.md) - adds `nixosModules.default` and `checks.nixos` once the long-running node exists
