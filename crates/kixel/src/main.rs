@@ -185,7 +185,7 @@ impl Cli {
                 "--peer-key" => cli.peer_key = Some(PathBuf::from(value(&mut args)?)),
                 "--token-file" => cli.token_file = Some(PathBuf::from(value(&mut args)?)),
                 "--upstream" => cli.upstreams.push(Endpoint::from_url(value(&mut args)?)),
-                "--peer" => cli.peers.push(Endpoint::from_url(value(&mut args)?)),
+                "--peer" => cli.peers.push(Endpoint::from_cli_peer(value(&mut args)?)?),
                 "--revoked-cert" => {
                     cli.revoked_certs.insert(value(&mut args)?);
                 }
@@ -266,11 +266,15 @@ impl Cli {
             .context("failed to load --auth-key")?;
         let kixel = file.kixel.as_ref().is_some_and(KixelSetting::enabled);
         if let Some(cert) = file.peer_cert.clone() {
-            relay.cluster.listen.cert = vec![cert.clone()];
+            if relay.cluster.listen.bind.is_some() {
+                relay.cluster.listen.cert = vec![cert.clone()];
+            }
             relay.connect.tls.cert = Some(cert.clone());
         }
         if let Some(key) = file.peer_key.clone() {
-            relay.cluster.listen.key = vec![key.clone()];
+            if relay.cluster.listen.bind.is_some() {
+                relay.cluster.listen.key = vec![key.clone()];
+            }
             relay.connect.tls.key = Some(key.clone());
         }
         if !file.mesh_ca.is_empty() {
@@ -412,6 +416,24 @@ impl Endpoint {
             url,
             ..Default::default()
         }
+    }
+
+    fn from_cli_peer(value: String) -> Result<Self, String> {
+        let mut parts = value.split(',');
+        let url = parts.next().unwrap_or_default().to_owned();
+        if url.is_empty() {
+            return Err("--peer needs a URL".into());
+        }
+        let mut endpoint = Self::from_url(url);
+        for part in parts {
+            let Some(hash) = part.strip_prefix("cert=").filter(|hash| !hash.is_empty()) else {
+                return Err("--peer metadata must use cert=HASH".into());
+            };
+            endpoint
+                .cert_hashes
+                .push(CertificateHash::Text(hash.into()));
+        }
+        Ok(endpoint)
     }
 }
 impl EndpointInput {
@@ -683,7 +705,7 @@ fn refused(message: &str) -> moq_relay::auth::Error {
 }
 fn help() -> String {
     format!(
-        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nOptions:\n  --listen ADDR              Public MoQ client QUIC listener\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL                 Static mTLS peer (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
+        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nOptions:\n  --listen ADDR              Public MoQ client QUIC listener\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL[,cert=HASH]     Static mTLS peer and optional leaf pin (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
     )
 }
 
@@ -746,6 +768,22 @@ mod test {
         let peer = Endpoint::from_url("moqt://127.0.0.1:443".into());
         assert!(peer.dial.values().is_empty());
         assert!(peer.accept.values().is_empty());
+        assert!(
+            prefixes_or_all(&PrefixInput::Many(Vec::new()))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn cli_peer_can_pin_leaf_hashes_without_bearer_tokens() {
+        let hash = "ab".repeat(32);
+        let cli = Cli::parse([
+            OsString::from("--peer"),
+            OsString::from(format!("moqt://127.0.0.1:443,cert={hash}")),
+        ])
+        .unwrap();
+        assert_eq!(cli.peers[0].url, "moqt://127.0.0.1:443");
+        assert_eq!(cli.peers[0].cert_hashes[0].as_str(), hash);
     }
     #[test]
     fn hashes_are_compared_canonically() {
