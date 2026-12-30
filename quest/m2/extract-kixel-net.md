@@ -40,7 +40,3 @@ Implementation guidance:
 ## Waiting
 
 - moq-dev/moq: `kixel-00` wire format stabilizes and `rs/kixel-net` drops its private `_kixel` feature gate. Check: `rs/kixel-net/Cargo.toml` on `moq-dev/moq` `main` no longer gates `link`/`stream`/`datagram` behind `_kixel`.
-
-## Required
-
-- [Set up Rust workspace, Cargo moq dependency, justfile, quest.toml, and CI](/quest/m0/workspace-and-ci.md) - establishes the Rust workspace that will host `kixel-net`

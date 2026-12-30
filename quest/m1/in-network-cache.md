@@ -144,10 +144,6 @@ Implementation guidance:
 Tests: Rust integration tests covering all five invariants above, plus
 `just check`.
 
-## Required
-
-- [Set up Rust workspace, Cargo moq dependency, justfile, quest.toml, and CI](/quest/m0/workspace-and-ci.md) - provides the workspace and `moq-relay` (`_kixel`) dependency
-
 ## Related
 
 - [Add NixOS services.kixel module and VM boot check](/quest/m1/nixos-service.md) - packages this daemon as an unprivileged NixOS service
