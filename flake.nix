@@ -8,7 +8,6 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
@@ -21,7 +20,7 @@
         in
         rustPlatform.buildRustPackage {
           pname = "kixel";
-          version = "0.1.0";
+          version = (builtins.fromTOML (builtins.readFile ./crates/kixel/Cargo.toml)).package.version;
           src = ./.;
           cargoLock = {
             lockFile = ./Cargo.lock;
@@ -46,10 +45,7 @@
         {
           default = pkgs.mkShell {
             packages = with pkgs; [
-              rustc
-              cargo
-              rustfmt
-              clippy
+              rustup
               just
               cargo-nextest
               pkg-config
