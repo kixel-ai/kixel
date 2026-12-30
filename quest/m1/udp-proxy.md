@@ -8,8 +8,9 @@ UDP protocols (such as MAVLink, WireGuard, or game/media UDP sockets) can
 traverse local peers and `kixel.ai` relays without head-of-line blocking.
 
 Non-goals: TUN/virtual IP interfaces; STUN/ICE NAT hole punching; IP
-fragmentation beyond QUIC datagram MTU; or custom protocol translation (owned
-by [local-bridges.md](/quest/m2/local-bridges.md)).
+fragmentation beyond QUIC datagram MTU; or custom protocol translation (local
+device bridges live in [local-bridges.md](/quest/m2/local-bridges.md); robotics
+bridges live in [`moq-dev/robots`](https://github.com/moq-dev/robots)).
 
 ## Plan
 
