@@ -7,6 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+toml = "0.9"
 # `_kixel` exposes the unpublished kixel-00-wip wire used by the future node
 # implementation. It is intentionally exempt from upstream semver guarantees.
 kixel-net = { git = "https://github.com/moq-dev/moq.git", branch = "main", features = ["_kixel"] }

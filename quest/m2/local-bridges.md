@@ -38,7 +38,3 @@ Implementation guidance:
   - MAVLink drone telemetry/control (`kixel-mavlink`) - best if a drone/SITL fleet is the first live user
   - ROS 2 topic bridge (`kixel-ros`) - best if a ROS 2 robot deployment is first
   - Drop for now - keep `kixel` strictly as cache + proxy until users request a specific bridge
-
-## Required
-
-- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the local `kixel` node that bridges connect to over MoQ
