@@ -19,30 +19,31 @@ supervisor or PaaS SDK.
 
 Decided 2026-12-27 with the maintainer (`/quest-plan`):
 
-- **Defer local bridges to `m2` and keep them as separate thin crates/binaries.** ✅
+- **Keep local bridges in `m2` as separate thin crates/binaries.** ✅
   Protects the core `kixel` node binary's size, compile time, and simplicity
   ([VISION.md](/VISION.md)) while making bridges easy to add one at a time
-  when a real workload needs them (rejected: bundling bridges into the core
-  binary in `m1`).
+  (rejected: bundling bridges into the core binary in `m1`).
 
 Scope narrowed 2026-12-30 after launching [`moq-dev/robots`](https://github.com/moq-dev/robots):
 robotics bridges (ROS 2, MAVLink, LeRobot) are owned by `moq-dev/robots`
 rather than this repository, keeping `kixel` focused on the per-device
 networking/cache/proxy daemon.
 
+Decided 2026-12-30 (maintainer, `/quest-run`):
+
+- **Build local camera/mic (`kixel-media` on `moq-video`/`moq-audio`) as the
+  first local device bridge once
+  [in-network-cache.md](/quest/m1/in-network-cache.md) lands.** ✅ Fastest
+  bridge to dogfood on any laptop or edge box (rejected: dropping local
+  bridges for now).
+
 Implementation guidance:
 
-- Keep each bridge in its own crate (e.g. `crates/kixel-media`) connecting to
-  the local `kixel` node over standard localhost MoQ (`moq-tokio` + `moq-auth`
-  JWT) with zero special daemon IPC socket.
-- Once the maintainer picks the first bridge workload below, split any
-  additional bridges into their own `[S]`/`[M]` quests only when pulled.
-
-## Waiting
-
-- Maintainer: Which local bridge has the first real deployment pulling it once `m1` ships?
-  - Local camera/mic (`kixel-media` on `moq-video`/`moq-audio`) (Recommended) - fastest to dogfood on any laptop or edge box
-  - Drop for now - keep `kixel` strictly as cache + proxy until users request a specific bridge
+- Build `crates/kixel-media` as a standalone workspace crate/binary connecting
+  to the local `kixel` node over standard localhost MoQ (`moq-tokio` +
+  `moq-auth` JWT) with zero special daemon IPC socket.
+- Split any additional local device bridges into their own `[S]`/`[M]` quests
+  only when pulled.
 
 ## Required
 
