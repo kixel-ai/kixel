@@ -23,7 +23,7 @@ const UDP_MAX_SESSIONS: usize = 128;
 const UDP_SESSION_QUEUE: usize = 64;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // IPv4/IPv6 UDP's maximum payload. QUIC datagram paths are commonly smaller,
-// and each flow's negotiated max is checked separately below.
+// and kixel-net applies the current path limit when it drains each flow.
 const UDP_MAX_PACKET: usize = 65_507;
 
 /// Whether a proxy endpoint uses UDP. The scheme is accepted on CLI mappings,
@@ -88,31 +88,33 @@ impl TargetSocket {
         if self.replied || self.addresses.len() < 2 {
             return Ok(false);
         }
-        let next = (self.current + 1) % self.addresses.len();
-        let address = self.addresses[next];
-        let bind = if address.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        let socket = match UdpSocket::bind(bind).await {
-            Ok(socket) => socket,
-            Err(error) => {
-                tracing::warn!(%error, %address, "bind UDP expose fallback socket failed");
-                return Ok(false);
-            }
-        };
-        match socket.connect(address).await {
-            Ok(()) => {
-                self.socket = socket;
-                self.current = next;
-                Ok(true)
-            }
-            Err(error) => {
-                tracing::warn!(%error, %address, "connect UDP expose fallback target failed");
-                Ok(false)
+        for offset in 1..self.addresses.len() {
+            let next = (self.current + offset) % self.addresses.len();
+            let address = self.addresses[next];
+            let bind = if address.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let socket = match UdpSocket::bind(bind).await {
+                Ok(socket) => socket,
+                Err(error) => {
+                    tracing::warn!(%error, %address, "bind UDP expose fallback socket failed");
+                    continue;
+                }
+            };
+            match socket.connect(address).await {
+                Ok(()) => {
+                    self.socket = socket;
+                    self.current = next;
+                    return Ok(true);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, %address, "connect UDP expose fallback target failed");
+                }
             }
         }
+        Ok(false)
     }
 }
 
@@ -392,22 +394,6 @@ fn send_to_flow(flow: &kixel_net::datagram::Flow, packet: &[u8], client: SocketA
         .context("send UDP packet to kixel datagram")
 }
 
-#[cfg(test)]
-fn send_to_flow_with_max(
-    flow: &kixel_net::datagram::Flow,
-    packet: &[u8],
-    max: usize,
-    client: SocketAddr,
-) -> Result<()> {
-    if packet.len() > max {
-        tracing::warn!(%client, size = packet.len(), max, "dropping oversized UDP packet for kixel datagram");
-        return Ok(());
-    }
-    flow.send(packet.to_vec())
-        .map_err(|error| anyhow::anyhow!(error))
-        .context("send UDP packet to kixel datagram")
-}
-
 async fn bridge_flow_socket(
     flow: kixel_net::datagram::Flow,
     socket: Arc<UdpSocket>,
@@ -484,22 +470,26 @@ mod test {
         let dialed = kio::wait(|waiter| dialing.poll_accepted(waiter))
             .await
             .expect("accepted");
-        send_to_flow_with_max(
-            &dialed,
-            &[0_u8; 2],
-            1,
-            "127.0.0.1:1".parse().expect("client address"),
-        )
-        .expect("oversized packets are dropped cleanly");
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
+        let client = socket.local_addr().expect("client address");
+        let (_send, receive) = mpsc::channel(1);
+        let bridge = tokio::spawn(bridge_flow_socket(
+            dialed,
+            socket.clone(),
+            client,
+            receive,
+            Duration::from_secs(1),
+        ));
+        accepted
+            .send(vec![0_u8; UDP_MAX_PACKET + 1])
+            .expect("queue oversized packet");
         assert!(
-            tokio::time::timeout(
-                Duration::from_millis(20),
-                kio::wait(|waiter| accepted.poll_recv(waiter)),
-            )
-            .await
-            .is_err(),
-            "oversized packet reached the flow"
+            tokio::time::timeout(Duration::from_millis(20), socket.recv_from(&mut [0; 128]))
+                .await
+                .is_err(),
+            "oversized packet reached the local client"
         );
+        bridge.abort();
     }
 
     #[tokio::test]
