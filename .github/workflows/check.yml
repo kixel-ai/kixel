@@ -30,5 +30,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - name: Run tests
         run: cargo test --workspace --all-features
+      - name: Run release signing smoke test
+        run: ./scripts/test-release-sign.sh
       - name: Check quests
         run: quest check

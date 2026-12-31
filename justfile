@@ -1,6 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-check: fmt clippy test
+check: fmt clippy test release-sign-smoke
 
 ci: check
     quest check
@@ -13,6 +13,9 @@ clippy:
 
 test:
     cargo test --workspace --all-features
+
+release-sign-smoke:
+    ./scripts/test-release-sign.sh
 
 # Update all moq-dev/moq crates together. If kio's revision changes, update its
 # `outputHashes` entry in flake.nix, then run `nix build .#kixel` to verify it.

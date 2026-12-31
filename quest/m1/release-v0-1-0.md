@@ -42,7 +42,6 @@ Release procedure:
 
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - supplies `--control` and `--control-token-file` needed by kixel.ai Mesh
 - [Report node relay totals upstream for kixel.ai Mesh](/quest/m1/node-stats-upstream.md) - publishes `.kixel/node/<id>` totals read by the Mesh dashboard
-- [Publish P-256 signed SHA256SUMS on GitHub Releases](/quest/m1/signed-github-releases.md) - signs `SHA256SUMS.sig` on tag releases
 
 ## Waiting
 
