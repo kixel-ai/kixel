@@ -160,7 +160,3 @@ covering all cases above, plus `just check`.
 
 - kixel.ai: publish and deploy the node control endpoint (CSR signing under a per-site/LAN mesh CA accepting **only private IP SANs**, never DNS names, and rejecting any IP already advertised by another currently connected node in the same site/LAN; live snapshot carrying `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept }`, per-peer `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept }`, and `revoked_certs` — dropping affected leaves from `cert_hashes` on intermediate revocation), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
 - moq-dev/moq: [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) lands `Peer::with_fingerprints` on `moq_relay::cluster::Peer` (supporting 1+ allowed SHA-256 leaf hashes, updating the allowed set in place on a live dial without redialing, and closing the live link immediately if and only if the server's presented leaf is no longer in the set). Check: `Peer::with_fingerprints` with in-place pin updates and immediate close on presented-leaf removal exists on `moq-dev/moq` `main`.
-
-## Required
-
-- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the `kixel` node, `[cluster.listen]` mTLS, in-process `Admission`, and inbound `revoked_certs` enforcement

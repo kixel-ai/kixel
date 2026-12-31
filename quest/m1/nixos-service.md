@@ -28,7 +28,3 @@ Implementation guidance:
      verifies the daemon stays up and serves local MoQ traffic cleanly.
 
 Tests: `nix flake check` (Linux) passes `checks.nixos`.
-
-## Required
-
-- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the real long-running node binary and `--config` schema

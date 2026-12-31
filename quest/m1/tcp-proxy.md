@@ -74,10 +74,6 @@ handling, loopback-only enforcement across `--bind`, `--dial`, and `[[dial]]`,
 `dial` AND outbound dialed peer with default empty `dial` unable to reach an
 exposed service), and bounded concurrency under connection bursts.
 
-## Required
-
-- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the `kixel` node embedding `moq-relay`, in-process `Admission`, and scoped `Peer` links
-
 ## Related
 
 - [Explicit 1:1 UDP datagram proxying over kixel-net datagrams](/quest/m1/udp-proxy.md) - extends the same `expose`/`dial` surface to UDP datagram flows
