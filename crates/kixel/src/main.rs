@@ -5,6 +5,7 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -302,8 +303,9 @@ impl Cli {
         relay.cluster.token = None;
         relay.kixel.enabled = Some(kixel);
         ensure!(
-            !relay.listen.config.tls.cert.is_empty() && !relay.listen.config.tls.key.is_empty(),
-            "public listener needs [listen.tls] cert/key or --listen-cert and --listen-key"
+            (!relay.listen.config.tls.cert.is_empty() && !relay.listen.config.tls.key.is_empty())
+                || !relay.listen.config.tls.generate.is_empty(),
+            "public listener needs [listen.tls] cert/key, [listen.tls] generate, or --listen-cert and --listen-key"
         );
         if !file.peer.is_empty() {
             ensure!(
@@ -338,18 +340,18 @@ impl Cli {
                 .path()
                 .trim_matches('/')
                 .to_owned();
-            let local_root = endpoint.root.clone().unwrap_or(url_root);
             if let Some(token_root) = root_from_token.as_deref().filter(|root| !root.is_empty())
-                && !local_root.is_empty()
+                && !url_root.is_empty()
             {
                 let token_root = token_root
                     .parse::<moq_auth::Prefix>()
                     .with_context(|| format!("invalid token root {token_root:?}"))?;
                 ensure!(
-                    token_root.overlaps(&local_root),
-                    "upstream token root {token_root} does not overlap local root {local_root:?}"
+                    token_root.overlaps(&url_root),
+                    "upstream token root {token_root} does not overlap URL root {url_root:?}"
                 );
             }
+            let local_root = endpoint.root.clone().unwrap_or(url_root);
             let mut peer = moq_relay::cluster::Peer::new(endpoint.url.clone())
                 .with_upstream(true)
                 .with_cost(endpoint.cost.unwrap_or(UPSTREAM_COST));
@@ -615,7 +617,10 @@ async fn admit_loop(mut admissions: moq_relay::auth::Admissions, policy: Policy)
                 };
                 admission.grant(consumer);
             }
-            Err(error) => admission.refuse(error),
+            Err(error) => {
+                tracing::debug!(?error, "kixel admission refused");
+                admission.refuse(error)
+            }
         }
     }
 }
@@ -623,7 +628,12 @@ async fn admit_loop(mut admissions: moq_relay::auth::Admissions, policy: Policy)
 impl Policy {
     fn admit(&self, request: &moq_auth::Request) -> AdmissionResult {
         if let Some(tls) = &request.tls {
-            if request.token.is_some() || has_jwt_query(request.query.as_deref()) {
+            if request
+                .token
+                .as_ref()
+                .is_some_and(|token| !token.value.is_empty())
+                || has_jwt_query(request.query.as_deref())
+            {
                 return Err(refused(
                     "peer certificate cannot be combined with a client JWT",
                 ));
@@ -663,7 +673,17 @@ impl Policy {
                 grant.dial = peer.dial.clone();
                 grant.accept = peer.accept.clone();
             }
-            grant.expires = tls.expires;
+            grant.expires = tls.expires.filter(|expires| {
+                // AUTH_OK carries a millisecond duration that the peer adds to its
+                // u64-nanosecond wall clock. Keep ordinary certificate expiries while
+                // refusing an unrepresentable far-future certificate deadline.
+                let wire_max =
+                    std::time::SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::MAX - 1_000_000);
+                std::time::SystemTime::from(*expires) <= wire_max
+            });
+            if request.event.auth().is_some() {
+                return Ok((grant, None));
+            }
             let (producer, consumer) = moq_auth::lease::Producer::new(grant.clone());
             return Ok((grant, Some((peer.id.clone(), producer, consumer))));
         }
