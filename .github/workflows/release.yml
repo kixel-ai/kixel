@@ -79,6 +79,18 @@ jobs:
           pattern: kixel-*
           merge-multiple: true
           path: dist
+      - name: Generate and sign release checksums
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          test -n "${RELEASE_SIGNING_KEY:-}" || {
+            echo 'RELEASE_SIGNING_KEY is required for a release' >&2
+            exit 1
+          }
+          key_file="$(mktemp)"
+          trap 'rm -f "$key_file"' EXIT HUP INT TERM
+          printf '%s' "$RELEASE_SIGNING_KEY" > "$key_file"
+          ./scripts/release-sign.sh dist "$key_file"
       - name: Prepare OCI build context
         run: |
           mkdir -p image/amd64 image/arm64
@@ -124,4 +136,4 @@ jobs:
           if [[ "${RELEASE_TAG}" == *-* ]]; then
             options+=(--prerelease)
           fi
-          gh release create "${RELEASE_TAG}" dist/*.tar.gz --repo "$GITHUB_REPOSITORY" --generate-notes "${options[@]}"
+          gh release create "${RELEASE_TAG}" dist/*.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig --repo "$GITHUB_REPOSITORY" --generate-notes "${options[@]}"

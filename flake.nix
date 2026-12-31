@@ -55,6 +55,7 @@
               rustup
               just
               cargo-nextest
+              openssl
               pkg-config
             ];
           };
