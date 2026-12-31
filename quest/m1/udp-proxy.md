@@ -50,7 +50,7 @@ Implementation guidance:
      per-flow send queues.
    - Enforce directional `dial`/`accept` grants on both inbound (`Admission`)
      and outbound (`Peer::with_dial`/`with_accept`, defaulting to empty = none)
-     links, matching [tcp-proxy.md](/quest/m1/tcp-proxy.md).
+     links, matching tcp-proxy.md.
 
 Tests: integration tests across two peered `kixel` nodes (and through an
 embedded upstream `moq-relay --kixel`) verifying: bidirectional UDP packet
@@ -58,7 +58,3 @@ delivery, multiple distinct local UDP clients isolated into independent flows,
 idle session cleanup, max-session cap under flood, oversized-datagram handling,
 loopback-only enforcement across all bind forms, and `dial`/`accept` refusal in
 **both** connection directions.
-
-## Required
-
-- [Explicit 1:1 TCP proxying over kixel-net streams](/quest/m1/tcp-proxy.md) - establishes the `expose`/`dial` CLI, config grammar, and directional grant enforcement
