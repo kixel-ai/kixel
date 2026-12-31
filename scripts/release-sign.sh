@@ -6,6 +6,16 @@ die() {
     exit 1
 }
 
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1"
+    else
+        die "neither sha256sum nor shasum is available"
+    fi
+}
+
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
     die "usage: $0 DIST KEY [PUBLIC_KEY]"
 fi
@@ -34,7 +44,12 @@ files=$(
 sums="$dist/SHA256SUMS"
 signature="$dist/SHA256SUMS.sig"
 printf '%s\n' "$files" | while IFS= read -r filename; do
-    sha256sum "$dist/$filename" | awk -v name="$filename" '{ print $1 "  " name }'
+    hash_line=$(sha256 "$dist/$filename")
+    digest=${hash_line%% *}
+    case "$digest" in
+        ''|*[!0123456789abcdefABCDEF]*) die "invalid SHA-256 output for $filename" ;;
+    esac
+    printf '%s  %s\n' "$digest" "$filename"
 done > "$sums"
 
 temporary_public_key=$(mktemp)

@@ -8,6 +8,25 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1"
+    else
+        echo "release signing: neither sha256sum nor shasum is available" >&2
+        exit 1
+    fi
+}
+
+verify_checksums() {
+    while IFS='  ' read -r expected filename; do
+        actual_line=$(sha256 "$dist/$filename")
+        actual=${actual_line%% *}
+        [ "$actual" = "$expected" ] || return 1
+    done < "$dist/SHA256SUMS"
+}
+
 dist="$tmp/dist"
 mkdir -p "$dist"
 printf '%s\n' first > "$dist/kixel-v0.0.0-linux-aarch64.tar.gz"
@@ -31,13 +50,22 @@ actual=$(awk '{ print $2 }' "$dist/SHA256SUMS")
 
 openssl dgst -sha256 -verify "$tmp/public.pem" \
     -signature "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS" >/dev/null
-(cd "$dist" && sha256sum -c SHA256SUMS >/dev/null)
+verify_checksums
 
 printf '%s\n' tampered >> "$dist/kixel-v0.0.0-linux-x86_64.tar.gz"
-if (cd "$dist" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+if verify_checksums; then
     echo "release signing: tampered tarball unexpectedly passed checksum verification" >&2
     exit 1
 fi
+
+cp "$dist/SHA256SUMS" "$tmp/SHA256SUMS.valid"
+printf '%s\n' tampered >> "$dist/SHA256SUMS"
+if openssl dgst -sha256 -verify "$tmp/public.pem" \
+    -signature "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS" >/dev/null 2>&1; then
+    echo "release signing: tampered checksum file unexpectedly verified" >&2
+    exit 1
+fi
+cp "$tmp/SHA256SUMS.valid" "$dist/SHA256SUMS"
 
 printf '\000' | dd of="$dist/SHA256SUMS.sig" bs=1 count=1 conv=notrunc 2>/dev/null
 if openssl dgst -sha256 -verify "$tmp/public.pem" \
