@@ -77,6 +77,7 @@ jobs:
           tar -xzf "dist/kixel-${RELEASE_TAG}-linux-x86_64.tar.gz" -C image/amd64
           tar -xzf "dist/kixel-${RELEASE_TAG}-linux-aarch64.tar.gz" -C image/arm64
           version="${RELEASE_TAG#v}"
+          version="${version%%-*}"
           test "$(image/amd64/kixel --version)" = "kixel ${version}"
           cp /etc/ssl/certs/ca-certificates.crt certs/ca-certificates.crt
           cat > Dockerfile <<'EOF'
@@ -98,7 +99,9 @@ jobs:
             --platform linux/amd64 \
             --tag "kixel-smoke:${RELEASE_TAG}" \
             --load .
-          test "$(docker run --rm --platform linux/amd64 "kixel-smoke:${RELEASE_TAG}" --version)" = "kixel ${RELEASE_TAG#v}"
+          version="${RELEASE_TAG#v}"
+          version="${version%%-*}"
+          test "$(docker run --rm --platform linux/amd64 "kixel-smoke:${RELEASE_TAG}" --version)" = "kixel ${version}"
           tags=(--tag "ghcr.io/kixel-ai/kixel:${RELEASE_TAG}")
           if [[ "${RELEASE_TAG}" != *-* ]]; then
             tags+=(--tag ghcr.io/kixel-ai/kixel:latest)
