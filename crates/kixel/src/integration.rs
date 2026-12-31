@@ -178,6 +178,8 @@ fn peer_admission(id: &str, hash: &str) -> super::PeerAdmission {
         cert_hashes: [hash.into()].into_iter().collect(),
         publish: moq_net::Prefixes::all(),
         subscribe: moq_net::Prefixes::all(),
+        push: moq_net::Prefixes::all(),
+        listen: moq_net::Prefixes::all(),
         dial: moq_net::Prefixes::new(),
         accept: moq_net::Prefixes::new(),
     }
@@ -542,6 +544,8 @@ fn local_mtls_admission_rejects_wrong_ca_unlisted_and_revoked_chain() {
             cert_hashes: [leaf.clone()].into_iter().collect(),
             publish: prefixes(&["tenant-a"]),
             subscribe: prefixes(&["tenant-a"]),
+            push: moq_net::Prefixes::new(),
+            listen: moq_net::Prefixes::new(),
             dial: moq_net::Prefixes::new(),
             accept: moq_net::Prefixes::new(),
         }],
@@ -599,6 +603,8 @@ fn local_mtls_peer_grant_carries_a_broadcast_over_the_local_link() {
             cert_hashes: [leaf.clone()].into_iter().collect(),
             publish: prefixes(&["tenant-a"]),
             subscribe: prefixes(&["tenant-a"]),
+            push: moq_net::Prefixes::new(),
+            listen: moq_net::Prefixes::new(),
             dial: moq_net::Prefixes::new(),
             accept: moq_net::Prefixes::new(),
         }],
@@ -655,6 +661,8 @@ fn client_jwt_isolation_rejects_bad_tokens_and_never_grants_peer_or_tunnel_right
     let valid = Claims::default()
         .with_root("tenant-a")
         .with_subscribe(["cam".parse::<Prefix>().unwrap()])
+        .with_push(["cam".parse::<Prefix>().unwrap()])
+        .with_listen(["cam".parse::<Prefix>().unwrap()])
         .with_id(moq_auth::TokenId::decode("ordinary-jti").unwrap());
     let token = signing.sign(&valid).expect("token");
     let policy = Policy {
@@ -674,6 +682,8 @@ fn client_jwt_isolation_rejects_bad_tokens_and_never_grants_peer_or_tunnel_right
         "JWT prefixes stay relative to the dialed path"
     );
     assert!(grant.subscribe.path.iter().all(moq_auth::Prefix::is_empty));
+    assert!(grant.push.iter().all(moq_auth::Prefix::is_empty));
+    assert!(grant.listen.iter().all(moq_auth::Prefix::is_empty));
     assert!(grant.dial.is_empty() && grant.accept.is_empty());
 
     request.token = Some(Token::new(Token::OUT_OF_BAND, b"not-a-jwt"));

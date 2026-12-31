@@ -29,6 +29,12 @@ struct Cli {
     peer_key: Option<PathBuf>,
     token_file: Option<PathBuf>,
     kixel: Option<bool>,
+    kixel_client_pushes: Option<usize>,
+    kixel_client_push_groups: Option<usize>,
+    kixel_client_push_buffer: Option<String>,
+    kixel_peer_pushes: Option<usize>,
+    kixel_peer_push_groups: Option<usize>,
+    kixel_peer_push_buffer: Option<String>,
     upstreams: Vec<Endpoint>,
     peers: Vec<Endpoint>,
     revoked_certs: BTreeSet<String>,
@@ -52,6 +58,13 @@ struct Endpoint {
     cert_hashes: Vec<CertificateHash>,
     publish: PrefixInput,
     subscribe: PrefixInput,
+    /// Prefixes this outbound link may push to listeners on the peer.
+    /// An omitted value is intentionally empty. Push is a separate capability
+    /// from publishing a broadcast and must never be inherited implicitly.
+    push: PrefixInput,
+    /// Prefixes this outbound link may listen for pushes from the peer.
+    /// An omitted value is intentionally empty.
+    listen: PrefixInput,
     dial: PrefixInput,
     accept: PrefixInput,
 }
@@ -115,14 +128,21 @@ struct FileSettings {
 #[serde(untagged)]
 enum KixelSetting {
     Bool(bool),
-    Table { enabled: Option<bool> },
+    Table {
+        enabled: Option<bool>,
+        // The relay owns the complete [kixel] table. FileSettings only needs
+        // the optional enabled switch, while flattening keeps all relay-owned
+        // limits (including push limits) accepted here for policy resolution.
+        #[serde(flatten)]
+        _settings: std::collections::BTreeMap<String, toml::Value>,
+    },
 }
 
 impl KixelSetting {
     fn enabled(&self) -> bool {
         match self {
             Self::Bool(enabled) => *enabled,
-            Self::Table { enabled } => enabled.unwrap_or(false),
+            Self::Table { enabled, .. } => enabled.unwrap_or(false),
         }
     }
 }
@@ -143,6 +163,8 @@ struct PeerAdmission {
     cert_hashes: BTreeSet<String>,
     publish: moq_net::Prefixes,
     subscribe: moq_net::Prefixes,
+    push: moq_net::Prefixes,
+    listen: moq_net::Prefixes,
     dial: moq_net::Prefixes,
     accept: moq_net::Prefixes,
 }
@@ -200,6 +222,24 @@ impl Cli {
                         None => true,
                     });
                 }
+                "--kixel-client-pushes" => {
+                    cli.kixel_client_pushes = Some(parse_usize(&value(&mut args)?, name)?);
+                }
+                "--kixel-client-push-groups" => {
+                    cli.kixel_client_push_groups = Some(parse_usize(&value(&mut args)?, name)?);
+                }
+                "--kixel-client-push-buffer" => {
+                    cli.kixel_client_push_buffer = Some(value(&mut args)?);
+                }
+                "--kixel-peer-pushes" => {
+                    cli.kixel_peer_pushes = Some(parse_usize(&value(&mut args)?, name)?);
+                }
+                "--kixel-peer-push-groups" => {
+                    cli.kixel_peer_push_groups = Some(parse_usize(&value(&mut args)?, name)?);
+                }
+                "--kixel-peer-push-buffer" => {
+                    cli.kixel_peer_push_buffer = Some(value(&mut args)?);
+                }
                 name if name.starts_with('-') => {
                     return Err(format!("error: unrecognized argument: {name}"));
                 }
@@ -248,6 +288,28 @@ impl Cli {
         if self.kixel.is_some() {
             file.kixel = self.kixel.map(KixelSetting::Bool);
         }
+        if let Some(pushes) = self.kixel_client_pushes {
+            relay.kixel.client.pushes = pushes;
+        }
+        if let Some(push_groups) = self.kixel_client_push_groups {
+            relay.kixel.client.push_groups = push_groups;
+        }
+        if let Some(push_buffer) = self.kixel_client_push_buffer {
+            relay.kixel.client.push_buffer = push_buffer
+                .parse()
+                .context("invalid --kixel-client-push-buffer")?;
+        }
+        if let Some(pushes) = self.kixel_peer_pushes {
+            relay.kixel.peer.pushes = pushes;
+        }
+        if let Some(push_groups) = self.kixel_peer_push_groups {
+            relay.kixel.peer.push_groups = push_groups;
+        }
+        if let Some(push_buffer) = self.kixel_peer_push_buffer {
+            relay.kixel.peer.push_buffer = push_buffer
+                .parse()
+                .context("invalid --kixel-peer-push-buffer")?;
+        }
         if !self.upstreams.is_empty() {
             file.upstream.extend(
                 self.upstreams
@@ -275,7 +337,15 @@ impl Cli {
             .map(moq_auth::VerifyingKey::from_file)
             .transpose()
             .context("failed to load --auth-key")?;
-        let kixel = file.kixel.as_ref().is_some_and(KixelSetting::enabled);
+        // Push/listen links are part of kixel's node-wide transport. Enabling
+        // either direction on a configured endpoint must therefore turn the
+        // transport on even when the operator omitted the legacy bool switch.
+        let endpoint_push_routing = file
+            .upstream
+            .iter()
+            .chain(file.peer.iter())
+            .any(EndpointInput::has_push_routing);
+        let kixel = file.kixel.as_ref().is_some_and(KixelSetting::enabled) || endpoint_push_routing;
         if let Some(cert) = file.peer_cert.clone() {
             if relay.cluster.listen.bind.is_some() {
                 relay.cluster.listen.cert = vec![cert.clone()];
@@ -364,7 +434,12 @@ impl Cli {
             if kixel {
                 peer = peer
                     .with_dial(prefixes_or_empty(&endpoint.dial)?)
-                    .with_accept(prefixes_or_empty(&endpoint.accept)?);
+                    .with_accept(prefixes_or_empty(&endpoint.accept)?)
+                    // Push/listen are independent from broadcast import/export.
+                    // Always send explicit empty scopes so omitted settings
+                    // grant no push capability on an outbound link.
+                    .with_push(prefixes_or_empty(&endpoint.push)?)
+                    .with_listen(prefixes_or_empty(&endpoint.listen)?);
             }
             peer = peer
                 .with_import(prefixes_or_all(&endpoint.publish)?)
@@ -384,6 +459,8 @@ impl Cli {
             let id = endpoint.id.clone().unwrap_or_else(|| endpoint.url.clone());
             let publish = prefixes_or_all(&endpoint.publish)?;
             let subscribe = prefixes_or_all(&endpoint.subscribe)?;
+            let push = prefixes_or_empty(&endpoint.push)?;
+            let listen = prefixes_or_empty(&endpoint.listen)?;
             let dial = prefixes_or_empty(&endpoint.dial)?;
             let accept = prefixes_or_empty(&endpoint.accept)?;
             let cert_hashes: BTreeSet<String> = endpoint
@@ -397,7 +474,15 @@ impl Cli {
                 peer = peer.with_root(root);
             }
             if kixel {
-                peer = peer.with_dial(dial.clone()).with_accept(accept.clone());
+                peer = peer
+                    .with_dial(dial.clone())
+                    .with_accept(accept.clone())
+                    // Keep omitted outbound push/listen scopes explicit when
+                    // kixel is enabled. Disabled nodes must omit these fields
+                    // because moq-relay rejects any kixel peer scope without
+                    // its transport enabled.
+                    .with_push(push.clone())
+                    .with_listen(listen.clone());
             }
             peer = peer
                 .with_import(publish.clone())
@@ -417,6 +502,8 @@ impl Cli {
                     .collect::<Result<_>>()?,
                 publish,
                 subscribe,
+                push,
+                listen,
                 dial,
                 accept,
             });
@@ -469,6 +556,15 @@ impl EndpointInput {
         match self {
             Self::Url(url) => Endpoint::from_url(url),
             Self::Object(endpoint) => *endpoint,
+        }
+    }
+
+    fn has_push_routing(&self) -> bool {
+        match self {
+            Self::Url(_) => false,
+            Self::Object(endpoint) => {
+                !endpoint.push.values().is_empty() || !endpoint.listen.values().is_empty()
+            }
         }
     }
 }
@@ -526,6 +622,11 @@ fn parse_bool(value: &str) -> Result<bool, String> {
         "false" | "0" | "no" => Ok(false),
         _ => Err(format!("invalid boolean {value:?}")),
     }
+}
+fn parse_usize(value: &str, name: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .map_err(|error| format!("{name} needs a non-negative integer: {error}"))
 }
 fn read_token(path: &Path) -> Result<String> {
     let token = std::fs::read_to_string(path)
@@ -672,6 +773,11 @@ impl Policy {
             if self.kixel {
                 grant.dial = peer.dial.clone();
                 grant.accept = peer.accept.clone();
+                // mTLS peers receive only the directional scopes configured
+                // for their certificate. Client JWTs are never consulted on
+                // this branch, including during certificate revocation.
+                grant.push = peer.push.clone();
+                grant.listen = peer.listen.clone();
             }
             grant.expires = tls.expires.filter(|expires| {
                 // AUTH_OK carries a millisecond duration that the peer adds to its
@@ -758,7 +864,7 @@ fn refused(message: &str) -> moq_relay::auth::Error {
 }
 fn help() -> String {
     format!(
-        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nOptions:\n  --listen ADDR              Public MoQ client QUIC listener\n  --listen-cert FILE         Public listener certificate PEM\n  --listen-key FILE          Public listener private key PEM\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL[,cert=HASH]     Static mTLS peer and optional leaf pin (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
+        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nOptions:\n  --listen ADDR              Public MoQ client QUIC listener\n  --listen-cert FILE         Public listener certificate PEM\n  --listen-key FILE          Public listener private key PEM\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL[,cert=HASH]     Static mTLS peer and optional leaf pin (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels\n  --kixel-client-pushes N    Maximum pushed tracks per client\n  --kixel-client-push-groups N\n                             Maximum queued pushed groups per client\n  --kixel-client-push-buffer SIZE\n                             Maximum pushed bytes buffered per client\n  --kixel-peer-pushes N      Maximum pushed tracks per peer\n  --kixel-peer-push-groups N\n                             Maximum queued pushed groups per peer\n  --kixel-peer-push-buffer SIZE\n                             Maximum pushed bytes buffered per peer\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
     )
 }
 
@@ -798,6 +904,8 @@ mod test {
             cert_hashes: [leaf.into()].into_iter().collect(),
             publish: prefixes(&["pub"]),
             subscribe: prefixes(&["sub"]),
+            push: prefixes(&["push"]),
+            listen: prefixes(&["listen"]),
             dial: prefixes(&["dial"]),
             accept: prefixes(&["accept"]),
         }
@@ -865,6 +973,8 @@ mod test {
     #[test]
     fn peer_defaults_are_scoped() {
         let peer = Endpoint::from_url("moqt://127.0.0.1:443".into());
+        assert!(peer.push.values().is_empty());
+        assert!(peer.listen.values().is_empty());
         assert!(peer.dial.values().is_empty());
         assert!(peer.accept.values().is_empty());
         assert!(
@@ -923,7 +1033,14 @@ mod test {
         assert_eq!(grant.root.as_deref(), Some("tenant-a"));
         assert_eq!(grant.link, Some(moq_auth::Link::Peer));
         assert_eq!(grant.dial, prefixes(&["dial"]));
+        assert_eq!(grant.push, prefixes(&["push"]));
+        assert_eq!(grant.listen, prefixes(&["listen"]));
         assert!(lease.is_some());
+
+        let mut disabled = policy;
+        disabled.kixel = false;
+        let (grant, _) = disabled.admit(&tls_request(&leaf, &[&leaf])).unwrap();
+        assert!(grant.push.is_empty() && grant.listen.is_empty());
     }
     #[test]
     fn client_jwt_query_helpers_ignore_empty_values_but_detect_duplicates() {
@@ -968,6 +1085,8 @@ mod test {
         assert_eq!(upstream.cost(), Some(UPSTREAM_COST));
         assert_eq!(upstream.dial(), Some(&moq_net::Prefixes::new()));
         assert_eq!(upstream.accept(), Some(&moq_net::Prefixes::new()));
+        assert_eq!(upstream.push(), Some(&moq_net::Prefixes::new()));
+        assert_eq!(upstream.listen(), Some(&moq_net::Prefixes::new()));
         assert_eq!(upstream.import(), Some(&prefixes(&["tenant-a"])));
         assert_eq!(upstream.export(), Some(&prefixes(&["tenant-a"])));
         let peer = &config.relay.cluster.connect[1];
@@ -975,6 +1094,103 @@ mod test {
         assert_eq!(peer.cost(), Some(LOCAL_COST));
         assert_eq!(peer.dial(), Some(&moq_net::Prefixes::new()));
         assert_eq!(peer.accept(), Some(&moq_net::Prefixes::new()));
+        assert_eq!(peer.push(), Some(&moq_net::Prefixes::new()));
+        assert_eq!(peer.listen(), Some(&moq_net::Prefixes::new()));
+    }
+
+    #[test]
+    fn push_routing_enables_kixel_and_keeps_directional_peer_scopes() {
+        let mut peer = Endpoint::from_url("moqt://peer.example/".into());
+        peer.push = PrefixInput::One("ingest".into());
+        peer.listen = PrefixInput::One("collect".into());
+        let config = Cli {
+            peers: vec![peer],
+            listen_cert: Some(PathBuf::from("listen.pem")),
+            listen_key: Some(PathBuf::from("listen.key")),
+            mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
+            peer_cert: Some(PathBuf::from("peer.pem")),
+            peer_key: Some(PathBuf::from("peer.key")),
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap();
+        assert_eq!(config.relay.kixel.enabled, Some(true));
+        let peer = &config.relay.cluster.connect[0];
+        assert_eq!(peer.push(), Some(&prefixes(&["ingest"])));
+        assert_eq!(peer.listen(), Some(&prefixes(&["collect"])));
+    }
+
+    #[test]
+    fn kixel_push_limits_are_available_from_cli_and_config() {
+        let cli = Cli::parse([
+            OsString::from("--listen-cert"),
+            OsString::from("listen.pem"),
+            OsString::from("--listen-key"),
+            OsString::from("listen.key"),
+            OsString::from("--kixel-client-pushes"),
+            OsString::from("3"),
+            OsString::from("--kixel-client-push-groups"),
+            OsString::from("4"),
+            OsString::from("--kixel-client-push-buffer"),
+            OsString::from("2KiB"),
+            OsString::from("--kixel-peer-pushes"),
+            OsString::from("5"),
+            OsString::from("--kixel-peer-push-groups"),
+            OsString::from("6"),
+            OsString::from("--kixel-peer-push-buffer"),
+            OsString::from("3KiB"),
+        ])
+        .unwrap()
+        .resolve()
+        .unwrap();
+        assert_eq!(
+            (
+                cli.relay.kixel.client.pushes,
+                cli.relay.kixel.client.push_groups,
+                cli.relay.kixel.client.push_buffer.resolve().unwrap(),
+            ),
+            (3, 4, Some(2 << 10))
+        );
+        assert_eq!(
+            (
+                cli.relay.kixel.peer.pushes,
+                cli.relay.kixel.peer.push_groups,
+                cli.relay.kixel.peer.push_buffer.resolve().unwrap(),
+            ),
+            (5, 6, Some(3 << 10))
+        );
+
+        let path = std::env::temp_dir().join(format!(
+            "kixel-push-limits-{}-{}.toml",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::write(
+            &path,
+            "[kixel]\nenabled = true\n[kixel.client]\npushes = 7\npush_groups = 8\npush_buffer = \"4KiB\"\n[kixel.peer]\npushes = 9\npush_groups = 10\npush_buffer = \"5KiB\"\n",
+        )
+        .unwrap();
+        let config = Cli {
+            config: Some(path.clone()),
+            listen_cert: Some(PathBuf::from("listen.pem")),
+            listen_key: Some(PathBuf::from("listen.key")),
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(config.relay.kixel.client.pushes, 7);
+        assert_eq!(config.relay.kixel.client.push_groups, 8);
+        assert_eq!(
+            config.relay.kixel.client.push_buffer.resolve().unwrap(),
+            Some(4 << 10)
+        );
+        assert_eq!(config.relay.kixel.peer.pushes, 9);
+        assert_eq!(config.relay.kixel.peer.push_groups, 10);
+        assert_eq!(
+            config.relay.kixel.peer.push_buffer.resolve().unwrap(),
+            Some(5 << 10)
+        );
     }
 }
 
