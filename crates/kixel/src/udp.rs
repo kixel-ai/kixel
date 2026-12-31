@@ -56,7 +56,9 @@ pub(crate) fn with_protocol(endpoint: String, protocol: Option<&str>) -> Result<
         None => Ok(endpoint),
         Some("udp") if endpoint.starts_with("udp://") => Ok(endpoint),
         Some("udp") if !endpoint.contains("://") => Ok(format!("udp://{endpoint}")),
-        Some("tcp") if endpoint.starts_with("tcp://") => Ok(endpoint),
+        Some("tcp") if endpoint.starts_with("tcp://") => {
+            Ok(endpoint.trim_start_matches("tcp://").to_owned())
+        }
         Some("tcp") if !endpoint.contains("://") => Ok(endpoint),
         Some(protocol) => anyhow::bail!("unsupported proxy protocol {protocol:?}"),
     }
@@ -88,7 +90,7 @@ pub(crate) fn spawn_expose(mapping: ExposeMapping, flows: moq_relay::kixel::Flow
             let target = target.clone();
             tokio::spawn(async move {
                 if let Err(error) = run_expose_flow(flow, &target).await {
-                    tracing::debug!(%error, %target, "UDP expose flow stopped");
+                    tracing::warn!(%error, %target, "UDP expose flow stopped");
                 }
             });
         }
@@ -97,14 +99,40 @@ pub(crate) fn spawn_expose(mapping: ExposeMapping, flows: moq_relay::kixel::Flow
 }
 
 async fn run_expose_flow(flow: kixel_net::datagram::Flow, target: &str) -> Result<()> {
-    let socket = UdpSocket::bind("0.0.0.0:0")
-        .await
-        .context("bind UDP expose socket")?;
-    socket
-        .connect(target)
-        .await
-        .with_context(|| format!("connect UDP expose target {target}"))?;
+    let socket = connect_target(target).await?;
     bridge_flow_socket(flow, Arc::new(socket), None).await
+}
+
+async fn connect_target(target: &str) -> Result<UdpSocket> {
+    let mut addresses = tokio::net::lookup_host(target)
+        .await
+        .with_context(|| format!("resolve UDP expose target {target}"))?;
+    let mut last_error = None;
+    while let Some(address) = addresses.next() {
+        let bind = if address.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = match UdpSocket::bind(bind).await {
+            Ok(socket) => socket,
+            Err(error) => {
+                last_error = Some(anyhow::anyhow!(error).context("bind UDP expose socket"));
+                continue;
+            }
+        };
+        match socket.connect(address).await {
+            Ok(()) => return Ok(socket),
+            Err(error) => {
+                last_error = Some(
+                    anyhow::anyhow!(error)
+                        .context(format!("connect UDP expose target {target} at {address}")),
+                );
+            }
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| anyhow::anyhow!("UDP expose target {target} has no addresses")))
 }
 
 /// Start a local UDP bind. A single flow is retained for each local client
@@ -151,26 +179,20 @@ async fn run_dial(
                     tracing::warn!(%client, limit = UDP_MAX_SESSIONS, "dropping UDP packet at session limit");
                     continue;
                 }
-                let dial = kixel_net::stream::Dial::new(path.clone()).with_protocol("udp");
-                let mut dialing = tokio::time::timeout(PROXY_DIAL_TIMEOUT, flows.dial(dial, None))
-                    .await
-                    .context("UDP flow dial timed out")?
-                    .context("UDP flow dial failed")?;
-                let flow = tokio::time::timeout(
-                    PROXY_DIAL_TIMEOUT,
-                    kio::wait(|waiter| dialing.poll_accepted(waiter)),
-                )
-                .await
-                .context("UDP flow accept timed out")?
-                .context("UDP flow refused")?;
                 let (send, receive) = mpsc::channel(UDP_SESSION_QUEUE);
                 let closed = Arc::new(AtomicBool::new(false));
-                sessions.insert(client, Session { send: send.clone(), closed: closed.clone() });
+                sessions.insert(client, Session { send, closed: closed.clone() });
                 let first = packet[..size].to_vec();
                 let socket = socket.clone();
+                let path = path.clone();
+                let flows = flows.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = run_dial_session(flow, socket, client, first, receive).await {
-                        tracing::debug!(%error, %client, "UDP dial session stopped");
+                    if let Err(error) = run_dial_session(
+                        flows, path, socket, client, first, receive,
+                    )
+                    .await
+                    {
+                        tracing::warn!(%error, %client, "UDP dial session stopped");
                     }
                     closed.store(true, Ordering::Release);
                 });
@@ -183,12 +205,25 @@ async fn run_dial(
 }
 
 async fn run_dial_session(
-    flow: kixel_net::datagram::Flow,
+    flows: moq_relay::kixel::Flows,
+    path: moq_net::Path,
     socket: Arc<UdpSocket>,
     client: SocketAddr,
     first: Vec<u8>,
     local: mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
+    let dial = kixel_net::stream::Dial::new(path).with_protocol("udp");
+    let mut dialing = tokio::time::timeout(PROXY_DIAL_TIMEOUT, flows.dial(dial, None))
+        .await
+        .context("UDP flow dial timed out")?
+        .context("UDP flow dial failed")?;
+    let flow = tokio::time::timeout(
+        PROXY_DIAL_TIMEOUT,
+        kio::wait(|waiter| dialing.poll_accepted(waiter)),
+    )
+    .await
+    .context("UDP flow accept timed out")?
+    .context("UDP flow refused")?;
     let max = flow.max_datagram_size();
     send_to_flow(&flow, &first, max, client)?;
     bridge_flow_socket(flow, socket, Some((client, local))).await
@@ -229,12 +264,25 @@ async fn bridge_flow_socket(
                 if let Some((client, _)) = local.as_ref() {
                     socket.send_to(&received, *client).await.context("send UDP packet to local client")?;
                 } else {
-                    socket.send(&received).await.context("send UDP packet to exposed target")?;
+                    if let Err(error) = socket.send(&received).await {
+                        if error.kind() == std::io::ErrorKind::ConnectionRefused {
+                            tracing::warn!(%error, "UDP expose target refused a packet");
+                            continue;
+                        }
+                        return Err(error).context("send UDP packet to exposed target");
+                    }
                 }
                 idle.as_mut().reset(Instant::now() + UDP_IDLE_TIMEOUT);
             }
             received = socket.recv_from(&mut packet), if local.is_none() => {
-                let (size, _) = received.context("receive UDP target packet")?;
+                let (size, _) = match received {
+                    Ok(received) => received,
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        tracing::warn!(%error, "UDP expose target refused a packet");
+                        continue;
+                    }
+                    Err(error) => return Err(error).context("receive UDP target packet"),
+                };
                 if size > max {
                     tracing::warn!(size, max, "dropping oversized UDP packet for kixel datagram");
                     continue;
@@ -272,6 +320,10 @@ mod test {
         assert_eq!(
             with_protocol("127.0.0.1:1".into(), Some("udp")).unwrap(),
             "udp://127.0.0.1:1"
+        );
+        assert_eq!(
+            with_protocol("tcp://127.0.0.1:1".into(), Some("tcp")).unwrap(),
+            "127.0.0.1:1"
         );
         assert!(with_protocol("127.0.0.1:1".into(), Some("sctp")).is_err());
     }
