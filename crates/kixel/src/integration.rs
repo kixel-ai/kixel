@@ -236,6 +236,8 @@ fn peer_admission(id: &str, hash: &str) -> super::PeerAdmission {
         cert_hashes: [hash.into()].into_iter().collect(),
         publish: moq_net::Prefixes::all(),
         subscribe: moq_net::Prefixes::all(),
+        push: moq_net::Prefixes::new(),
+        listen: moq_net::Prefixes::new(),
         dial: moq_net::Prefixes::new(),
         accept: moq_net::Prefixes::new(),
     }
