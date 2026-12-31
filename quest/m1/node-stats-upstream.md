@@ -28,11 +28,15 @@ Implementation guidance:
 1. **Lazy aggregate stats broadcast:**
    - When `--control` is enabled, observe the embedded `moq-relay`'s drained
      stats reports via `moq_stats`'s `Observer` and publish a single broadcast
-     at `.kixel/node/<node id>` beneath the uplink `root` carrying one
-     `totals.json` track in the relay stats format (traffic in, traffic out,
-     and viewer totals).
-   - Never include per-path traffic breakdowns or session labels in the
-     published broadcast.
+     at `.kixel/node/<node id>` (using the node's own `id` from the control
+     snapshot in [control-client.md](/quest/m1/control-client.md)) beneath the
+     uplink `root` carrying one `totals.json` track in the relay stats format
+     (traffic in, traffic out, and viewer totals).
+   - Never leak per-path traffic breakdowns or session labels upstream: if
+     enabling `Observer` requires `stats.mode = "full"` (which also publishes
+     `.stats/node/<node>` on the cluster origin), explicitly exclude `.stats`
+     from uplink and peer exports so even an empty-root uplink cannot discover
+     or subscribe to per-path stats.
    - Keep publication demand-driven (zero subscribers = zero upstream traffic).
 2. **Viewer-count isolation and scoped publish grants:**
    - Configure `cluster.tier` on the embedded relay so cluster peer and
@@ -43,11 +47,11 @@ Implementation guidance:
      node still cannot publish other paths or another node's report.
 
 Tests: integration test with two peered `kixel` nodes and one upstream
-verifying: with one local viewer on each node, both report viewer count `1`;
-the upstream observes only `.kixel/node/<node id>` / `totals.json` (no other
-track or local broadcast path); nothing is transmitted upstream when
-unsubscribed; and a cache-only node's token cannot publish another node's
-report. Plus `just check`.
+(including a case with an empty uplink `root` and default exports) verifying:
+with one local viewer on each node, both report viewer count `1`; the upstream
+observes only `.kixel/node/<node id>` / `totals.json` (never `.stats` or any
+local broadcast path); nothing is transmitted upstream when unsubscribed; and a
+cache-only node's token cannot publish another node's report. Plus `just check`.
 
 ## Required
 

@@ -52,6 +52,8 @@ Implementation guidance:
      reload mechanism for new handshakes.
 2. **Control snapshot schema:**
    - Receive live snapshot updates carrying:
+     - `id`: this node's stable control-panel identifier (used to publish
+       node-scoped broadcasts such as `.kixel/node/<id>`).
      - `mesh_ca`: mesh CA certificate (PEM) for `[cluster.listen]` `root` and
        `[connect.tls]` `root` (with `system_roots = true`).
      - `auth_keys`: project `moq-auth` public verification key(s) for verifying
@@ -91,13 +93,17 @@ Implementation guidance:
        - **Inbound matching and zero-downtime renewal:** `kixel`'s in-process
          `Admission` matches `moq-relay`'s verified `tls.chain[0]` against
          active `peers[*].cert_hashes` (after rejecting any chain hash in
-         `revoked_certs`) and stores the peer's active `lease::Producer` keyed
-         by peer `id`. When a new snapshot adds a renewed `{ hash, expires }`
-         entry for that same peer `id`, `Admission` calls `lease.update(...)`
-         to advance the active grant deadline to the renewed leaf's `expires`
-         rather than dropping the link at the handshake's old `tls.expires` —
-         keeping live broadcasts and long-lived TCP tunnels open across
-         certificate renewals.
+         `revoked_certs`) and tracks each active inbound session's
+         `lease::Producer` in the per-session map from
+         [node-core-hardening.md](/quest/m1/node-core-hardening.md) (carrying
+         peer `id` and verified `tls.chain`, so overlapping reconnects never
+         drop a live session). When a new snapshot adds a renewed
+         `{ hash, expires }` entry for that peer `id`, `Admission` calls
+         `lease.update(...)` on **every** active session lease matching that
+         peer `id` to advance the grant deadline to the renewed leaf's
+         `expires` rather than dropping the link at the handshake's old
+         `tls.expires` — keeping live broadcasts and long-lived TCP tunnels
+         open across certificate renewals.
      - `revoked_certs`: explicit list of revoked SHA-256 certificate hashes
        (leaf, intermediate, or CA). Any verified `tls.chain` containing a hash
        in `revoked_certs` is **refused loudly** inbound even if still listed in
@@ -158,5 +164,9 @@ covering all cases above, plus `just check`.
 
 ## Waiting
 
-- kixel.ai: publish and deploy the node control endpoint (CSR signing under a per-site/LAN mesh CA accepting **only private IP SANs**, never DNS names, and rejecting any IP already advertised by another currently connected node in the same site/LAN; live snapshot carrying `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept }`, per-peer `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept }`, and `revoked_certs` — dropping affected leaves from `cert_hashes` on intermediate revocation), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
+- kixel.ai: publish and deploy the node control endpoint (CSR signing under a per-site/LAN mesh CA accepting **only private IP SANs**, never DNS names, and rejecting any IP already advertised by another currently connected node in the same site/LAN; live snapshot carrying the node's own `id`, `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept }` where each uplink `token` grants `publish` for `.kixel/node/<id>` in addition to any configured publish scopes, per-peer `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept }`, and `revoked_certs` — dropping affected leaves from `cert_hashes` on intermediate revocation), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
 - moq-dev/moq: [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) lands `Peer::with_fingerprints` on `moq_relay::cluster::Peer` (supporting 1+ allowed SHA-256 leaf hashes, updating the allowed set in place on a live dial without redialing, and closing the live link immediately if and only if the server's presented leaf is no longer in the set). Check: `Peer::with_fingerprints` with in-place pin updates and immediate close on presented-leaf removal exists on `moq-dev/moq` `main`.
+
+## Required
+
+- [Modularize kixel node, switch CLI to usage-rs, and fix peer lease/config gaps](/quest/m1/node-core-hardening.md) - provides the per-session peer lease map used for live renewal and revocation

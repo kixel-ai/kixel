@@ -37,8 +37,10 @@ Implementation guidance:
      distroless's own CA bundle rather than overwriting
      `/etc/ssl/certs/ca-certificates.crt` from the runner host.
    - Smoke-test the built image/binary natively on hosted runners (no
-     `qemu-user`/binfmt emulation): verify `kixel --version` against the
-     release tag (including prerelease suffixes) before pushing.
+     `qemu-user`/binfmt emulation): verify `kixel --version` matches the
+     release tag with its leading `v` and any `-suffix` stripped (preserving
+     commit `0ddb1e8` so prerelease tags like `v0.1.0-rc.1` pass against
+     `kixel 0.1.0`) before pushing.
 2. **Nix CI and bump hygiene (`.github/workflows/flake.yml`, `flake.nix`, `justfile`):**
    - Add a `concurrency` group (`cancel-in-progress: true`) to
      `.github/workflows/flake.yml` matching `.github/workflows/check.yml` so

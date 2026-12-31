@@ -20,8 +20,8 @@ Decided 2026-12-27 with the maintainer (`/quest-plan`):
   TCP proxying independently landable while reusing the exact same CLI/config
   grammar (`expose`/`dial`). Upstream
   [moq-dev/moq#14639](https://github.com/moq-dev/moq/issues/14639) has already
-  landed in the pinned `moq-relay` (`aaca78d6`, exposing `Datagrams`
-  accept/dial beside byte-stream `Tunnels`) (rejected: coupling TCP and UDP
+  landed in the pinned `moq-relay` (`aaca78d6`, exposing `moq_relay::kixel::Flows`
+  `accept`/`dial` beside byte-stream `Tunnels`) (rejected: coupling TCP and UDP
   into one `[L]` PR; improvising a loopback link around private
   `Tunnels::flows`).
 
@@ -30,7 +30,7 @@ Implementation guidance:
 1. **Expose (accept) side:**
    - Accept UDP targets on the same `expose` surface (e.g. `udp://<host:port>`
      scheme or `protocol = "udp"` in `[[expose]]`): claim `<path>` via
-     `moq-relay`'s public datagram accept method
+     `moq_relay::kixel::Flows::accept`
      ([moq-dev/moq#14639](https://github.com/moq-dev/moq/issues/14639)),
      allocate a dedicated connected/bound local UDP socket per accepted
      `kixel_net::datagram` flow, and forward datagrams bidirectionally until

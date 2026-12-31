@@ -45,8 +45,10 @@ Implementation guidance:
      pushing an outbound dial to `relay.cluster.connect`; when present,
      validate `ensure_secure_url` and dial outbound as before.
    - Deduplicate `normalize_hash` work in `resolve()`.
-   - Fail loud when a TOML config sets `[listen.tls] root` instead of silently
-     clearing it, keeping the public listener strictly JWT-only.
+   - Fail loud when a TOML config sets `[listen.tls] root` (or `[web]` /
+     `[web.https] root`, ensuring public HTTPS/WebSocket listeners cannot
+     re-enable client-CA mTLS if `web` is ever enabled) instead of silently
+     clearing it, keeping public listeners strictly JWT-only.
    - Update `integration.rs`'s `node_cli` helper to use distinct public
      listener and mesh peer certificates instead of reusing the mesh identity
      on `[listen]`, and configure inbound-only peers via `--config` / CLI
@@ -68,8 +70,9 @@ Implementation guidance:
      `--config` (without mutating `config.policy` in Rust).
    - Unit/integration tests for `load_file`: valid TOML covering all
      `FileSettings` keys, `[kixel]` bool vs table, rejection of `[auth]`,
-     `cluster.{connect,token,api,lan}`, and `[listen.tls] root`, plus CLI tests
-     for `--kixel false`, `--kixel=false`, and raw `--token` rejection.
+     `cluster.{connect,token,api,lan}`, `[listen.tls] root`, and
+     `[web.https] root`, plus CLI tests for `--kixel false`, `--kixel=false`,
+     and raw `--token` rejection.
    - `just check`.
 
 ## Related
