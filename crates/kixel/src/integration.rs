@@ -554,7 +554,7 @@ async fn start_anycast_node_with_limits(
     let mut cli = node_cli(identity, &mesh, &auth_key);
     cli.kixel = Some(true);
     let mut config = cli.resolve().expect("resolve anycast node");
-    config.relay.kixel.client.pushes = 4;
+    config.relay.kixel.client.pushes = 128;
     config.relay.kixel.client.push_groups = push_groups;
     config.relay.kixel.client.push_buffer = push_buffer;
     let node = start_node(config).await;
@@ -1205,7 +1205,7 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
 async fn anycast_push_buffer_bounds_pending_groups() {
     moq_tokio::crypto::install_default();
     kio::clock::host_time();
-    let node = start_anycast_node_with_limits(64, moq_relay::Size::from(4 << 10)).await;
+    let node = start_anycast_node_with_limits(128, moq_relay::Size::from(4 << 10)).await;
     let (_listener_link, _listener_port, listener_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, false, true))
             .await
@@ -1221,7 +1221,7 @@ async fn anycast_push_buffer_bounds_pending_groups() {
             .expect("producer link");
     let mut sources = Vec::new();
     let mut subscribers = Vec::new();
-    for index in 0..4u8 {
+    for index in 0..64u8 {
         let source = moq_net::broadcast::Info::new()
             .produce()
             .create_track(
@@ -1286,7 +1286,10 @@ async fn anycast_push_buffer_bounds_pending_groups() {
             .expect("buffered completion");
     }
     assert!(!seen.is_empty(), "push buffer dropped every group");
-    assert!(seen.len() < 4, "push buffer retained every group: {seen:?}");
+    assert!(
+        seen.len() < 64,
+        "push buffer retained every group: {seen:?}"
+    );
     stop_anycast_node(node).await;
 }
 

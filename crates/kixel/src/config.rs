@@ -249,7 +249,7 @@ impl Cli {
         let kixel = match file.kixel.as_ref().and_then(KixelSetting::enabled) {
             Some(enabled) => {
                 ensure!(
-                    enabled || (!endpoint_push_routing && !proxy_routing && !limit_routing),
+                    enabled || (!endpoint_push_routing && !proxy_routing),
                     "kixel.enabled=true is required when push/listen routing or TCP proxies are configured"
                 );
                 enabled

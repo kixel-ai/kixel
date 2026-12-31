@@ -68,9 +68,10 @@ Implementation guidance:
          scoped `moq-auth` `token` (`Peer::with_token`). When `kixel == true`,
          explicitly pass `Peer::with_dial`, `Peer::with_accept`,
          `Peer::with_push`, and `Peer::with_listen` (defaulting to empty =
-         none); when `kixel == false`, omit all four. A node rejects a
-         contradictory non-empty scope instead of silently changing transport
-         mode, so `Cluster::connect` stays on standard `moq-lite`.
+         none); when `kixel == false`, omit all four. A node rejects
+         contradictory non-empty push/listen scopes instead of silently
+         changing transport mode, so `Cluster::connect` stays on standard
+         `moq-lite`.
      - `peers`: local/private peer entries (no STUN), each with
        `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept, push, listen }`:
        - Authenticated mutually via `[cluster.listen]` / `[connect.tls]` mTLS
