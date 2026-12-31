@@ -38,6 +38,16 @@ Decided 2026-12-27 with the maintainer (`/quest-plan`):
   `kixel.ai` generating and shipping node private keys in the snapshot;
   per-peer JWTs).
 
+Decided 2026-12-31 with the maintainer (`/quest-plan`, read-only bug hunt):
+
+- **Wire outbound `Peer::with_fingerprints` for static `--peer URL,cert=HASH`
+  and `[[peer]] cert_hashes` peers as well once
+  [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) lands.** ✅
+  Closes the gap where static mode only enforces `cert_hashes` on inbound mTLS
+  admission while leaving outbound peer dials unpinned under `mesh_ca`
+  (rejected: leaving static `--peer` outbound unpinned until `--control`
+  replaces it).
+
 Implementation guidance:
 
 1. **Bootstrap, CSR enrollment, and cert renewal:**
@@ -140,7 +150,10 @@ Implementation guidance:
      `revoked_certs` — atomically (`0600`) in the node's state directory so a
      LAN mesh survives brief `kixel.ai` outages within cert validity while
      preserving all known revocations across restarts. Static
-     `--upstream`/`--peer` mode remains available for local dev and tests.
+     `--upstream`/`--peer` mode remains available for local dev and tests, and
+     also pins outbound `[[peer]]` / `--peer URL,cert=HASH` entries with
+     `Peer::with_fingerprints` (excluding `revoked_certs`) whenever
+     `cert_hashes` are configured.
 4. **Contract tests with an in-process mock control server:**
    - Test CSR enrollment (asserting the private key never leaves the node and
      the signed leaf carries only private IP SANs), live peer addition/removal,
@@ -158,8 +171,9 @@ Implementation guidance:
      live outbound link via `revoked_certs` while another hash for that peer
      stays allowed closes the live link immediately, and dialing a server at a
      peer's IP that presents a revoked or unlisted leaf under the same CA and
-     IP SAN is refused), and continuity from the cached snapshot during a mock
-     control server outage.
+     IP SAN is refused), static `--peer URL,cert=HASH` outbound leaf pinning
+     refusing an unlisted/revoked server leaf under the same CA, and continuity
+     from the cached snapshot during a mock control server outage.
 
 Tests: Rust integration tests against an in-process mock control server
 covering all cases above, plus `just check`.
