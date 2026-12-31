@@ -15,7 +15,9 @@ use std::{
 use anyhow::{Context, Result};
 use base64::Engine;
 use futures_util::StreamExt;
-use kixel_net::{Path as KixelPath, stream};
+use kixel_net::{
+    Path as KixelPath, stream, transport::poll::RecvStream as _, transport::poll::SendStream as _,
+};
 use moq_auth::{Algorithm, Claims, Prefix, SigningKey, Token, Transport};
 use moq_net::{frame::Frame, origin::RouteKind, track::Info};
 use moq_relay::{cluster, sim};
@@ -1162,6 +1164,116 @@ async fn tcp_proxy_bridge_preserves_large_payloads_and_half_close() {
     right.await.expect("expose bridge task");
 }
 
+#[tokio::test]
+async fn tcp_proxy_reports_reset_and_refused_expose_target() {
+    kio::clock::host_time();
+    let (switch, timers) = stream::Switch::new(None, kio::clock::now());
+    tokio::spawn(timers.run());
+    let path = KixelPath::new("tcp-refused").expect("test path");
+    let acceptor = switch
+        .accept(stream::Claim::new(path.clone()))
+        .expect("claim test path");
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target probe");
+    let target_addr = target.local_addr().expect("target address");
+    drop(target);
+    let task = tokio::spawn(super::run_expose(super::ExposeRuntime {
+        acceptor,
+        target: target_addr.to_string(),
+        permits: Arc::new(tokio::sync::Semaphore::new(1)),
+    }));
+
+    let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
+        .await
+        .expect("dial refused target");
+    let mut answer = dialed.answer;
+    let mut recv = answer
+        .accepted()
+        .await
+        .expect("accept refused target tunnel");
+    let error = tokio::time::timeout(Duration::from_secs(1), recv.read_chunk(16))
+        .await
+        .expect("refused target reset timeout")
+        .expect_err("refused target must reset the tunnel");
+    assert!(matches!(error, kixel_net::stream::Error::Reset(_)));
+    task.abort();
+
+    let (switch, timers) = stream::Switch::new(None, kio::clock::now());
+    tokio::spawn(timers.run());
+    let path = KixelPath::new("tcp-reset").expect("reset path");
+    let acceptor = switch
+        .accept(stream::Claim::new(path.clone()))
+        .expect("claim reset path");
+    let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
+        .await
+        .expect("dial reset tunnel");
+    let incoming = acceptor.accept().await;
+    let (mut far_send, _far_recv) = incoming.accept();
+    let mut answer = dialed.answer;
+    let mut recv = answer.accepted().await.expect("accept reset tunnel");
+    far_send.reset(7);
+    let error = recv
+        .read_chunk(16)
+        .await
+        .expect_err("remote reset must reach dialer");
+    assert!(matches!(error, kixel_net::stream::Error::Reset(_)));
+}
+
+#[tokio::test]
+async fn tcp_proxy_refuses_connections_over_the_mapping_limit() {
+    kio::clock::host_time();
+    let (switch, timers) = stream::Switch::new(None, kio::clock::now());
+    tokio::spawn(timers.run());
+    let path = KixelPath::new("tcp-capacity").expect("test path");
+    let acceptor = switch
+        .accept(stream::Claim::new(path.clone()))
+        .expect("claim test path");
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let target_task = tokio::spawn(async move {
+        let mut targets = Vec::with_capacity(super::PROXY_MAX_CONNECTIONS);
+        for _ in 0..super::PROXY_MAX_CONNECTIONS {
+            targets.push(target_listener.accept().await.expect("accept target").0);
+        }
+        std::future::pending::<()>().await;
+        #[allow(unreachable_code)]
+        targets
+    });
+    let task = tokio::spawn(super::run_expose(super::ExposeRuntime {
+        acceptor,
+        target: target_addr.to_string(),
+        permits: Arc::new(tokio::sync::Semaphore::new(super::PROXY_MAX_CONNECTIONS)),
+    }));
+
+    let mut held = Vec::with_capacity(super::PROXY_MAX_CONNECTIONS);
+    for _ in 0..super::PROXY_MAX_CONNECTIONS {
+        let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
+            .await
+            .expect("dial capacity tunnel");
+        let mut answer = dialed.answer;
+        let recv = answer.accepted().await.expect("capacity tunnel accepted");
+        held.push((dialed.send, recv));
+    }
+    let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
+        .await
+        .expect("dial over-capacity tunnel");
+    let mut answer = dialed.answer;
+    let error = answer
+        .accepted()
+        .await
+        .expect_err("over-capacity tunnel must be refused");
+    assert_eq!(
+        error,
+        kixel_net::stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)
+    );
+    drop(held);
+    task.abort();
+    target_task.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
     moq_tokio::crypto::install_default();
@@ -1267,5 +1379,279 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
     target_task.await.expect("target task");
 
     stop_node(edge).await;
+    stop_node(local).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
+    moq_tokio::crypto::install_default();
+    kio::clock::host_time();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mesh = mesh_files(dir.path());
+    let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
+    let auth_key = dir.path().join("auth.jwk");
+    signing
+        .verifying()
+        .expect("verifying key")
+        .to_file(&auth_key)
+        .expect("write auth key");
+
+    let path = "tcp-refuse";
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let (target_hit, target_seen) = tokio::sync::oneshot::channel();
+    let target_task = tokio::spawn(async move {
+        let _ = target_listener.accept().await;
+        let _ = target_hit.send(());
+    });
+    let local_identity = mesh.nodes.get("local").expect("local identity");
+    let edge_identity = mesh.nodes.get("edge").expect("edge identity");
+    let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
+    local_cli.expose.push(super::ExposeMapping {
+        path: path.into(),
+        target: target_addr.to_string(),
+    });
+    let mut local_config = local_cli.resolve().expect("resolve expose node");
+    let mut local_peer = peer_admission("edge", &edge_identity.hash);
+    local_peer.root = None;
+    local_config.policy.peers.push(local_peer);
+    let local = start_node(local_config).await;
+
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dial address");
+    let bind_addr = probe.local_addr().expect("dial address");
+    drop(probe);
+    let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
+    edge_cli.peers.push(super::Endpoint {
+        url: format!("moql://localhost:{}/", local.cluster.port()),
+        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
+        dial: super::PrefixInput::One(path.into()),
+        accept: super::PrefixInput::One(path.into()),
+        ..Default::default()
+    });
+    edge_cli.dial.push(super::DialMapping {
+        path: path.into(),
+        bind: bind_addr.to_string(),
+    });
+    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
+    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
+    edge_peer.root = None;
+    edge_config.policy.peers.push(edge_peer);
+    let edge = start_node(edge_config).await;
+    wait_for_peer(&edge).await;
+
+    let mut client = tokio::net::TcpStream::connect(bind_addr)
+        .await
+        .expect("connect dial listener");
+    let mut bytes = [0_u8; 1];
+    let result = tokio::time::timeout(Duration::from_secs(1), client.read(&mut bytes))
+        .await
+        .expect("scope refusal timeout");
+    assert!(
+        matches!(result, Ok(0) | Err(_)),
+        "scope refusal must close TCP"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), target_seen)
+            .await
+            .is_err(),
+        "refused peer reached target"
+    );
+
+    stop_node(edge).await;
+    stop_node(local).await;
+    target_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
+    moq_tokio::crypto::install_default();
+    kio::clock::host_time();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mesh = mesh_files(dir.path());
+    let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
+    let auth_key = dir.path().join("auth.jwk");
+    signing
+        .verifying()
+        .expect("verifying key")
+        .to_file(&auth_key)
+        .expect("write auth key");
+
+    let path = "tcp-default-scope";
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let (target_hit, target_seen) = tokio::sync::oneshot::channel();
+    let target_task = tokio::spawn(async move {
+        let _ = target_listener.accept().await;
+        let _ = target_hit.send(());
+    });
+    let local_identity = mesh.nodes.get("local").expect("local identity");
+    let edge_identity = mesh.nodes.get("edge").expect("edge identity");
+    let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
+    edge_cli.expose.push(super::ExposeMapping {
+        path: path.into(),
+        target: target_addr.to_string(),
+    });
+    let mut edge_config = edge_cli.resolve().expect("resolve expose node");
+    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
+    edge_peer.root = None;
+    edge_config.policy.peers.push(edge_peer);
+    let edge = start_node(edge_config).await;
+
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dial address");
+    let bind_addr = probe.local_addr().expect("dial address");
+    drop(probe);
+    let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
+    local_cli.peers.push(super::Endpoint {
+        url: format!("moql://localhost:{}/", edge.cluster.port()),
+        cert_hashes: vec![super::CertificateHash::Text(edge_identity.hash.clone())],
+        ..Default::default()
+    });
+    local_cli.dial.push(super::DialMapping {
+        path: path.into(),
+        bind: bind_addr.to_string(),
+    });
+    let local = start_node(local_cli.resolve().expect("resolve dial node")).await;
+    wait_for_peer(&local).await;
+
+    let mut client = tokio::net::TcpStream::connect(bind_addr)
+        .await
+        .expect("connect dial listener");
+    let mut bytes = [0_u8; 1];
+    let result = tokio::time::timeout(Duration::from_secs(1), client.read(&mut bytes))
+        .await
+        .expect("scope refusal timeout");
+    assert!(
+        matches!(result, Ok(0) | Err(_)),
+        "scope refusal must close TCP"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), target_seen)
+            .await
+            .is_err(),
+        "default outbound scope reached target"
+    );
+
+    stop_node(local).await;
+    stop_node(edge).await;
+    target_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
+    moq_tokio::crypto::install_default();
+    kio::clock::host_time();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mesh = mesh_files(dir.path());
+    let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
+    let auth_key = dir.path().join("auth.jwk");
+    signing
+        .verifying()
+        .expect("verifying key")
+        .to_file(&auth_key)
+        .expect("write auth key");
+
+    let path = "tcp-hop";
+    let payload = b"payload across embedded kixel relay";
+    let response = b"hop response";
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let target_task = tokio::spawn(async move {
+        loop {
+            let (mut target, _) = target_listener.accept().await.expect("accept target");
+            let mut received = Vec::new();
+            if target.read_to_end(&mut received).await.is_err() || received.is_empty() {
+                continue;
+            }
+            assert_eq!(received, payload);
+            target
+                .write_all(response)
+                .await
+                .expect("write target response");
+            target.shutdown().await.expect("half-close target");
+            break;
+        }
+    });
+
+    let local_identity = mesh.nodes.get("local").expect("local identity");
+    let middle_identity = mesh.nodes.get("upstream").expect("middle identity");
+    let edge_identity = mesh.nodes.get("edge").expect("edge identity");
+    let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
+    local_cli.expose.push(super::ExposeMapping {
+        path: path.into(),
+        target: target_addr.to_string(),
+    });
+    let mut local_config = local_cli.resolve().expect("resolve expose node");
+    let mut local_peer = tunnel_peer_admission("middle", &middle_identity.hash, path);
+    local_peer.root = None;
+    local_config.policy.peers.push(local_peer);
+    let local = start_node(local_config).await;
+
+    let mut middle_cli = node_cli(middle_identity, &mesh, &auth_key);
+    middle_cli.kixel = Some(true);
+    middle_cli.peers.push(super::Endpoint {
+        url: format!("moql://localhost:{}/", local.cluster.port()),
+        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
+        dial: super::PrefixInput::One(path.into()),
+        accept: super::PrefixInput::One(path.into()),
+        ..Default::default()
+    });
+    let mut middle_config = middle_cli.resolve().expect("resolve relay hop");
+    let mut middle_local_peer = tunnel_peer_admission("local", &local_identity.hash, path);
+    middle_local_peer.root = None;
+    middle_config.policy.peers.push(middle_local_peer);
+    let mut middle_edge_peer = tunnel_peer_admission("edge", &edge_identity.hash, path);
+    middle_edge_peer.root = None;
+    middle_config.policy.peers.push(middle_edge_peer);
+    let middle = start_node(middle_config).await;
+
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind dial address");
+    let bind_addr = probe.local_addr().expect("dial address");
+    drop(probe);
+    let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
+    edge_cli.peers.push(super::Endpoint {
+        url: format!("moql://localhost:{}/", middle.cluster.port()),
+        cert_hashes: vec![super::CertificateHash::Text(middle_identity.hash.clone())],
+        dial: super::PrefixInput::One(path.into()),
+        accept: super::PrefixInput::One(path.into()),
+        ..Default::default()
+    });
+    edge_cli.dial.push(super::DialMapping {
+        path: path.into(),
+        bind: bind_addr.to_string(),
+    });
+    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
+    let mut edge_peer = tunnel_peer_admission("middle", &middle_identity.hash, path);
+    edge_peer.root = None;
+    edge_config.policy.peers.push(edge_peer);
+    let edge = start_node(edge_config).await;
+    wait_for_peer(&middle).await;
+    wait_for_tunnel(&middle, path).await;
+    wait_for_peer(&edge).await;
+    wait_for_tunnel(&edge, path).await;
+
+    let mut client = tokio::net::TcpStream::connect(bind_addr)
+        .await
+        .expect("connect dial listener");
+    client.write_all(payload).await.expect("write payload");
+    client.shutdown().await.expect("half-close request");
+    let mut got = vec![0; response.len()];
+    client.read_exact(&mut got).await.expect("read response");
+    assert_eq!(got, response);
+    target_task.await.expect("target task");
+
+    stop_node(edge).await;
+    stop_node(middle).await;
     stop_node(local).await;
 }

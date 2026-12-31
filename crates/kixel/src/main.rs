@@ -763,6 +763,11 @@ async fn run_dial(runtime: DialRuntime, tunnels: moq_relay::kixel::Tunnels) -> R
                 tracing::warn!(%error, "transient local dial accept error");
                 continue;
             }
+            Err(error) if matches!(error.raw_os_error(), Some(23 | 24)) => {
+                tracing::warn!(%error, "local dial accept hit file descriptor limit");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
             Err(error) => return Err(error).context("accept local dial"),
         };
         let permit = match permits.clone().try_acquire_owned() {
