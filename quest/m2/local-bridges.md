@@ -49,6 +49,7 @@ Implementation guidance:
 ## Required
 
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - finish `m1` control-panel integration before starting `m2` bridges
+- [Explicit 1:1 UDP datagram proxying over kixel-net datagrams](/quest/m1/udp-proxy.md) - finish `m1` TCP/UDP proxying before starting `m2` bridges
 
 ## Waiting
 

@@ -10,7 +10,7 @@ TOML config loading and reconnect test coverage.
 
 Non-goals: dynamic `kixel.ai` control-plane sync or outbound leaf pinning
 (owned by [control-client.md](/quest/m1/control-client.md)); adding new proxy
-protocols (owned by udp-proxy.md); or exposing
+protocols (owned by [udp-proxy.md](/quest/m1/udp-proxy.md)); or exposing
 `moq-relay`'s full internal flag surface verbatim.
 
 ## Plan
@@ -78,3 +78,4 @@ Implementation guidance:
 ## Related
 
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - builds live renewal and revocation on top of per-session peer lease tracking
+- [Explicit 1:1 UDP datagram proxying over kixel-net datagrams](/quest/m1/udp-proxy.md) - extends the modularized CLI and proxy layer
