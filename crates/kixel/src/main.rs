@@ -58,12 +58,12 @@ struct Endpoint {
     cert_hashes: Vec<CertificateHash>,
     publish: PrefixInput,
     subscribe: PrefixInput,
-    /// Prefixes this outbound link may push to listeners on the peer.
+    /// Prefixes where this outbound peer may push tracks into this node.
     /// An omitted value is intentionally empty. Push is a separate capability
     /// from publishing a broadcast and must never be inherited implicitly.
     push: PrefixInput,
-    /// Prefixes this outbound link may listen for pushes from the peer.
-    /// An omitted value is intentionally empty.
+    /// Prefixes where this outbound peer may listen for tracks pushed into this
+    /// node. An omitted value is intentionally empty.
     listen: PrefixInput,
     dial: PrefixInput,
     accept: PrefixInput,
@@ -128,21 +128,14 @@ struct FileSettings {
 #[serde(untagged)]
 enum KixelSetting {
     Bool(bool),
-    Table {
-        enabled: Option<bool>,
-        // The relay owns the complete [kixel] table. FileSettings only needs
-        // the optional enabled switch, while flattening keeps all relay-owned
-        // limits (including push limits) accepted here for policy resolution.
-        #[serde(flatten)]
-        _settings: std::collections::BTreeMap<String, toml::Value>,
-    },
+    Table { enabled: Option<bool> },
 }
 
 impl KixelSetting {
     fn enabled(&self) -> bool {
         match self {
             Self::Bool(enabled) => *enabled,
-            Self::Table { enabled, .. } => enabled.unwrap_or(false),
+            Self::Table { enabled } => enabled.unwrap_or(false),
         }
     }
 }
@@ -345,7 +338,17 @@ impl Cli {
             .iter()
             .chain(file.peer.iter())
             .any(EndpointInput::has_push_routing);
-        let kixel = file.kixel.as_ref().is_some_and(KixelSetting::enabled) || endpoint_push_routing;
+        let kixel = match file.kixel.as_ref() {
+            Some(setting) => {
+                let enabled = setting.enabled();
+                ensure!(
+                    enabled || !endpoint_push_routing,
+                    "push/listen routing requires kixel.enabled=true"
+                );
+                enabled
+            }
+            None => endpoint_push_routing,
+        };
         if let Some(cert) = file.peer_cert.clone() {
             if relay.cluster.listen.bind.is_some() {
                 relay.cluster.listen.cert = vec![cert.clone()];
@@ -864,7 +867,7 @@ fn refused(message: &str) -> moq_relay::auth::Error {
 }
 fn help() -> String {
     format!(
-        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nOptions:\n  --listen ADDR              Public MoQ client QUIC listener\n  --listen-cert FILE         Public listener certificate PEM\n  --listen-key FILE          Public listener private key PEM\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL[,cert=HASH]     Static mTLS peer and optional leaf pin (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels\n  --kixel-client-pushes N    Maximum pushed tracks per client\n  --kixel-client-push-groups N\n                             Maximum queued pushed groups per client\n  --kixel-client-push-buffer SIZE\n                             Maximum pushed bytes buffered per client\n  --kixel-peer-pushes N      Maximum pushed tracks per peer\n  --kixel-peer-push-groups N\n                             Maximum queued pushed groups per peer\n  --kixel-peer-push-buffer SIZE\n                             Maximum pushed bytes buffered per peer\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
+        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nOptions:\n  --listen ADDR              Public MoQ client QUIC listener\n  --listen-cert FILE         Public listener certificate PEM\n  --listen-key FILE          Public listener private key PEM\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL[,cert=HASH]     Static mTLS peer and optional leaf pin (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels and push/listen routing\n  --kixel-client-pushes N    Maximum pushed tracks per client\n  --kixel-client-push-groups N\n                             Maximum queued pushed groups per client\n  --kixel-client-push-buffer SIZE\n                             Maximum pushed bytes buffered per client\n  --kixel-peer-pushes N      Maximum pushed tracks per peer\n  --kixel-peer-push-groups N\n                             Maximum queued pushed groups per peer\n  --kixel-peer-push-buffer SIZE\n                             Maximum pushed bytes buffered per peer\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
     )
 }
 
@@ -1118,6 +1121,23 @@ mod test {
         let peer = &config.relay.cluster.connect[0];
         assert_eq!(peer.push(), Some(&prefixes(&["ingest"])));
         assert_eq!(peer.listen(), Some(&prefixes(&["collect"])));
+
+        let mut disabled = Cli {
+            peers: vec![Endpoint {
+                push: PrefixInput::One("ingest".into()),
+                ..Endpoint::from_url("moqt://peer.example/".into())
+            }],
+            kixel: Some(false),
+            listen_cert: Some(PathBuf::from("listen.pem")),
+            listen_key: Some(PathBuf::from("listen.key")),
+            mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
+            peer_cert: Some(PathBuf::from("peer.pem")),
+            peer_key: Some(PathBuf::from("peer.key")),
+            ..Default::default()
+        };
+        assert!(disabled.clone().resolve().is_err());
+        disabled.kixel = Some(true);
+        assert!(disabled.resolve().is_ok());
     }
 
     #[test]
