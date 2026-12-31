@@ -6,11 +6,11 @@ Make `kixel`'s CLI, configuration, and admission policy fail closed and make
 their main bug classes unrepresentable: delete the brittle positional
 `expose`/`dial` CLI rewriter in favor of `--expose`/`--dial` flags, parse proxy
 endpoints into typed values once in `Cli::resolve()`, reject contradictory
-`kixel` configs and far-future certificate expiries instead of failing open or
-dropping scopes, unify `Policy` lease state for atomic revocation, align
-`moq-relay/web` feature behavior between tests and release builds, clean up
-small Nix/release drift, and prove core policy and config invariants
-mechanically with property tests.
+`kixel` configs and clamp far-future certificate expiries instead of failing
+open to `None` or dropping scopes, unify `Policy` lease state for atomic
+revocation, align `moq-relay/web` feature behavior between tests and release
+builds (rejecting `[web]` and `[internal]`), clean up small Nix/release drift,
+and prove core policy and config invariants mechanically with property tests.
 
 Non-goals: proxy runtime bounds/lifecycle/UDP fallback fixes (owned by
 [proxy-hardening.md](/quest/m1/proxy-hardening.md)); implementing the
@@ -33,12 +33,12 @@ Decided 2026-12-31 with the maintainer (`/quest-plan`, read-only bug hunt):
   the CLI simple per [VISION.md](/VISION.md) (rejected: keeping single
   subcommands via `usage-rs`; maintaining a custom flag-aware argv rewriter for
   multi-command chaining).
-- **Keep `moq-relay/web` disabled in `kixel` and explicitly reject `[web]` in
-  `load_file`.** ✅ Aligns with [VISION.md](/VISION.md) (small static binary,
-  no HTTP/WebTransport relay surface) and prevents `[dev-dependencies]`
-  `moq-relay/_test` feature unification from hiding `[web]` rejections in
-  release binaries (rejected: enabling `moq-relay/web` in production
-  `[dependencies]`).
+- **Keep `moq-relay/web` disabled in `kixel` and explicitly reject `[web]` and
+  `[internal]` in `load_file`.** ✅ Aligns with [VISION.md](/VISION.md) (small
+  static binary, no HTTP/WebTransport relay surface) and prevents
+  `[dev-dependencies]` `moq-relay/_test` feature unification from hiding
+  `[web]`/`[internal]` rejections in release binaries (rejected: enabling
+  `moq-relay/web` in production `[dependencies]`).
 
 Implementation guidance:
 
@@ -47,8 +47,11 @@ Implementation guidance:
      `DialCommand`, keeping repeatable `--expose PATH=TARGET` and
      `--dial BIND=PATH` flags as the sole CLI surface.
    - Add `num_args = 0..=1, require_equals = true` to `--kixel` and
-     `--allow-non-loopback` (matching `moq-relay`) so bare flags never consume
-     adjacent tokens.
+     `--allow-non-loopback` (matching `moq-relay`) so only `--flag` and
+     `--flag=BOOL` are accepted and bare flags never consume adjacent tokens.
+     Replace `kixel_bool_accepts_detached_and_equals_values` in
+     `crates/kixel/src/main.rs` with a test asserting that the detached form
+     (`--kixel false`) is rejected.
    - Treat an empty `KIXEL_TOKEN_FILE=""` env var as unset instead of
      overriding `config.toml` with an empty path.
    - Return `Parsed::Run(Cli) | Parsed::Answer(String)` from `Cli::parse`
@@ -63,7 +66,10 @@ Implementation guidance:
    - Fail loud during `Cli::resolve()` on unknown schemes (`http://...`), empty
      addresses after schemes (`udp://`), conflicting `protocol` vs. URL scheme
      (with a clear conflict error rather than `"unsupported proxy protocol"`),
-     duplicate `expose` paths, and duplicate `dial` bind addresses.
+     duplicate `(protocol, path)` `expose` entries, and duplicate
+     `(protocol, bind)` `dial` entries (exempting ephemeral port `0` so
+     multiple port-0 binds and dual TCP+UDP configs like DNS on port 53 remain
+     valid).
 3. **Fail-closed `kixel` and peer/upstream config resolution (`config.rs`):**
    - Include `endpoint.dial` and `endpoint.accept` in
      `EndpointInput::has_kixel_routing`, detect non-default TOML
@@ -79,10 +85,13 @@ Implementation guidance:
      normalize `endpoint.root = Some("")` consistently between upstreams and
      peers.
 4. **Fail-closed `Policy::admit` and atomic lease state (`policy.rs`):**
-   - Refuse an unrepresentable far-future `tls.expires` (`Err(refused(...))`)
-     instead of using `.filter(...)` to turn it into `grant.expires = None`,
-     leaving a clock-skew margin below `u64::MAX` ns so `kixel-net`'s peer-side
-     `checked_add` cannot overflow.
+   - Clamp any far-future `tls.expires` to a safe representable maximum below
+     `u64::MAX` ns (leaving a clock-skew margin so `kixel-net`'s peer-side
+     `checked_add` cannot overflow) instead of using `.filter(...)` to turn it
+     into `grant.expires = None`. This ensures `grant.expires` is never
+     silently dropped while still admitting RFC 5280 `99991231235959Z` and
+     `rcgen` default-expiry certificates (such as `mesh_files` in
+     `integration.rs`).
    - Refuse `request.tls.is_some() && request.event.auth().is_some()` instead
      of returning an untracked `Consumer::fixed(grant)`.
    - Gate client JWT `grant.push` and `grant.listen` consistently on
@@ -95,10 +104,12 @@ Implementation guidance:
      arguments return `Result` instead of being silently swallowed via `.ok()`.
      Remove blanket `#[allow(dead_code)]` where superseded.
 5. **Align `moq-relay/web` feature surface (`config.rs`, `main.rs`):**
-   - Keep `moq-relay` without `web` in `[dependencies]`, explicitly reject any
-     `[web]` section in `load_file` so `cargo test` (where dev-dependency
-     `moq-relay/_test` unifies `web`) behaves identically to release binaries,
-     and remove `[web.http]` from `load_file_covers_wrapper_and_relay_settings`.
+   - Keep `moq-relay` without `web` in `[dependencies]`, explicitly reject
+     both `[web]` and `[internal]` sections in `load_file` (both live behind
+     `moq-relay`'s `web` feature, so `cargo test` with dev-dependency `_test`
+     feature unification now matches release binaries), cover both rejections
+     in tests, and remove `[web.http]` from
+     `load_file_covers_wrapper_and_relay_settings`.
 6. **Small Nix and release housekeeping (`flake.nix`, `nix/test.nix`,
    `justfile`, `.github/workflows/release.yml`):**
    - Pass `outputHashes` from `flake.nix` into `nix/test.nix` so `kio` hashes
@@ -113,8 +124,8 @@ Tests and mechanical proofs:
     receive `Link::Peer` or `dial`/`accept`; any revoked hash anywhere in
     `tls.chain` is always refused; mTLS + JWT combinations are always refused;
     `kixel == false` never grants `dial`/`accept`/`push`/`listen`; peer grants
-    never exceed configured scopes; far-future `tls.expires` is refused and
-    never promoted to `None`.
+    never exceed configured scopes; far-future `tls.expires` is clamped to the
+    safe maximum and never promoted to `None`.
   - `Cli::parse` + `Cli::resolve`: raw `--token=...` never echoes the secret;
     non-loopback `--dial` is never accepted without `allow_non_loopback`;
     `kixel = false` never silently drops `dial`/`accept`/`push`/`listen`,
@@ -127,5 +138,5 @@ Tests and mechanical proofs:
 
 ## Related
 
-- [Harden TCP and UDP proxy bounds, lifecycle, and target handling](/quest/m1/proxy-hardening.md) - runtime proxy fixes that consume the typed proxy mappings
+- [Harden TCP and UDP proxy bounds, lifecycle, and target handling](/quest/m1/proxy-hardening.md) - parallel quest; either order works (if this lands first it introduces the typed proxy mappings before runtime hardening, otherwise it adapts the hardened runtime)
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - builds live revocations on the unified `Policy` lease state

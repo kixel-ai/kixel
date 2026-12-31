@@ -79,9 +79,9 @@ Implementation guidance:
          explicitly pass `Peer::with_dial`, `Peer::with_accept`,
          `Peer::with_push`, and `Peer::with_listen` (defaulting to empty =
          none); when `kixel == false`, omit all four. A node rejects
-         contradictory non-empty push/listen scopes instead of silently
-         changing transport mode, so `Cluster::connect` stays on standard
-         `moq-lite`.
+         contradictory non-empty `dial`, `accept`, `push`, or `listen` scopes
+         instead of silently changing transport mode or dropping scopes, so
+         `Cluster::connect` stays on standard `moq-lite`.
      - `peers`: local/private peer entries (no STUN), each with
        `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept, push, listen }`:
        - Authenticated mutually via `[cluster.listen]` / `[connect.tls]` mTLS
