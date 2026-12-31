@@ -40,8 +40,6 @@ Release procedure:
 
 ## Required
 
-- [Explicit 1:1 UDP datagram proxying over kixel-net datagrams](/quest/m1/udp-proxy.md) - ships complete TCP+UDP proxy surface in v0.1.0
-- [Add NixOS services.kixel module and VM boot check](/quest/m1/nixos-service.md) - ships NixOS daemon module in v0.1.0
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - supplies `--control` and `--control-token-file` needed by kixel.ai Mesh
 - [Report node relay totals upstream for kixel.ai Mesh](/quest/m1/node-stats-upstream.md) - publishes `.kixel/node/<id>` totals read by the Mesh dashboard
 - [Publish P-256 signed SHA256SUMS on GitHub Releases](/quest/m1/signed-github-releases.md) - signs `SHA256SUMS.sig` on tag releases
