@@ -132,10 +132,10 @@ enum KixelSetting {
 }
 
 impl KixelSetting {
-    fn enabled(&self) -> bool {
+    fn enabled(&self) -> Option<bool> {
         match self {
-            Self::Bool(enabled) => *enabled,
-            Self::Table { enabled } => enabled.unwrap_or(false),
+            Self::Bool(enabled) => Some(*enabled),
+            Self::Table { enabled } => *enabled,
         }
     }
 }
@@ -338,9 +338,8 @@ impl Cli {
             .iter()
             .chain(file.peer.iter())
             .any(EndpointInput::has_push_routing);
-        let kixel = match file.kixel.as_ref() {
-            Some(setting) => {
-                let enabled = setting.enabled();
+        let kixel = match file.kixel.as_ref().and_then(KixelSetting::enabled) {
+            Some(enabled) => {
                 ensure!(
                     enabled || !endpoint_push_routing,
                     "push/listen routing requires kixel.enabled=true"
