@@ -37,7 +37,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Linux musl toolchain
-        if: startsWith(matrix.target, 'linux-')
+        if: startsWith(matrix.name, 'linux-')
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
       - name: Build binary
         env:
@@ -47,10 +47,10 @@ jobs:
           rustup target add "${{ matrix.target }}"
           cargo build --locked --release --package kixel --target "${{ matrix.target }}"
       - name: Verify Linux binary is static and smoke-test it
-        if: startsWith(matrix.target, 'linux-')
+        if: startsWith(matrix.name, 'linux-')
         run: |
           binary="target/${{ matrix.target }}/release/kixel"
-          file "$binary" | grep -q 'statically linked'
+          file "$binary" | grep -Eq 'statically linked|static-pie linked'
           ldd_output="$(ldd "$binary" 2>&1 || true)"
           grep -Eq 'not a dynamic executable|statically linked' <<<"$ldd_output"
           version="${RELEASE_TAG#v}"
