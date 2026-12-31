@@ -32,7 +32,7 @@ Release procedure:
    complete, and confirm the GitHub Release contains all three `.tar.gz`
    archives plus `SHA256SUMS` and `SHA256SUMS.sig`.
 3. Verify all three v0.1 install channels end to end:
-   - `KIXEL_INSTALL_DIR="$(mktemp -d)" curl -fsSL https://kixel.ai/install | sh`
+   - `curl -fsSL https://kixel.ai/install | KIXEL_INSTALL_DIR="$(mktemp -d)" sh`
      verifies `SHA256SUMS.sig` against `RELEASE_KEYS` and prints `kixel 0.1.0`.
    - `docker run --rm ghcr.io/kixel-ai/kixel:v0.1.0 --version` prints
      `kixel 0.1.0`.
@@ -46,5 +46,5 @@ Release procedure:
 
 ## Waiting
 
-- Maintainer (action): configure the `RELEASE_SIGNING_KEY` GitHub Actions secret on `kixel-ai/kixel` (P-256 private key PEM matching `RELEASE_KEYS` in `moq-dev/moq.pro`'s `app/wrangler.jsonc`) and push tag `v0.1.0` once prerequisites merge. Check: `gh secret list -R kixel-ai/kixel` includes `RELEASE_SIGNING_KEY` and `gh release view v0.1.0 -R kixel-ai/kixel` lists `SHA256SUMS.sig` and all tarballs.
+- Maintainer (action): configure the `RELEASE_SIGNING_KEY` GitHub Actions secret on `kixel-ai/kixel` (P-256 private key PEM matching `RELEASE_KEYS` in `moq-dev/moq.pro`'s `app/wrangler.jsonc`). Check: `gh secret list -R kixel-ai/kixel` includes `RELEASE_SIGNING_KEY`. The tag push and release asset check remain in step 2 of the Plan after prerequisites merge.
 - moq-dev/moq.pro: update `kixel.ai/install` and `/releases/*` to download signed tarballs from public GitHub Releases (`quest/m2/kixel-control/install-from-github.md`). Check: `curl -fsSL https://kixel.ai/install` fetches from `github.com/kixel-ai/kixel/releases` and supports static musl Linux and macOS tarballs.
