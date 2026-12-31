@@ -41,6 +41,8 @@ where
 struct IdentityFiles {
     cert: PathBuf,
     key: PathBuf,
+    public_cert: PathBuf,
+    public_key: PathBuf,
     hash: String,
 }
 
@@ -83,6 +85,24 @@ fn mesh_files(dir: &Path) -> MeshFiles {
             pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
         )
         .expect("write leaf key");
+        let public_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("public key");
+        let mut public_params =
+            CertificateParams::new(["localhost".to_owned()]).expect("public params");
+        public_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, format!("{name} public"));
+        public_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let public_cert = public_params
+            .signed_by(&public_key, &issuer)
+            .expect("public cert");
+        let public_cert_path = dir.join(format!("{name}-public.pem"));
+        let public_key_path = dir.join(format!("{name}-public.key"));
+        std::fs::write(&public_cert_path, public_cert.pem()).expect("write public cert");
+        std::fs::write(
+            &public_key_path,
+            pem::encode(&pem::Pem::new("PRIVATE KEY", public_key.serialized_der())),
+        )
+        .expect("write public key");
         let hash = moq_tokio::tls::Certificates::from_pem(cert_pem.as_bytes())
             .expect("parse leaf")
             .fingerprints()
@@ -94,6 +114,8 @@ fn mesh_files(dir: &Path) -> MeshFiles {
             IdentityFiles {
                 cert: cert_path,
                 key: key_path,
+                public_cert: public_cert_path,
+                public_key: public_key_path,
                 hash,
             },
         );
@@ -144,8 +166,10 @@ fn mesh_files(dir: &Path) -> MeshFiles {
     nodes.insert(
         "revoked-intermediate".into(),
         IdentityFiles {
-            cert: cert_path,
-            key: key_path,
+            cert: cert_path.clone(),
+            key: key_path.clone(),
+            public_cert: cert_path,
+            public_key: key_path,
             hash,
         },
     );
@@ -167,8 +191,8 @@ fn mesh_files(dir: &Path) -> MeshFiles {
 fn node_cli(identity: &IdentityFiles, mesh: &MeshFiles, auth_key: &Path) -> super::Cli {
     super::Cli {
         listen: Some("127.0.0.1:0".into()),
-        listen_cert: Some(identity.cert.clone()),
-        listen_key: Some(identity.key.clone()),
+        listen_cert: Some(identity.public_cert.clone()),
+        listen_key: Some(identity.public_key.clone()),
         cluster_listen: Some("127.0.0.1:0".into()),
         auth_key: Some(auth_key.to_owned()),
         mesh_ca: vec![mesh.root.clone()],
@@ -178,23 +202,26 @@ fn node_cli(identity: &IdentityFiles, mesh: &MeshFiles, auth_key: &Path) -> supe
     }
 }
 
-fn peer_admission(id: &str, hash: &str) -> super::PeerAdmission {
-    super::PeerAdmission {
-        id: id.into(),
+fn inbound_endpoint(id: &str, hash: &str) -> super::Endpoint {
+    super::Endpoint {
+        url: None,
+        id: Some(id.into()),
         root: Some("tenant-a".into()),
-        cert_hashes: [hash.into()].into_iter().collect(),
-        publish: moq_net::Prefixes::all(),
-        subscribe: moq_net::Prefixes::all(),
-        dial: moq_net::Prefixes::new(),
-        accept: moq_net::Prefixes::new(),
+        cert_hashes: vec![super::CertificateHash::Text(hash.into())],
+        ..Default::default()
     }
 }
 
-fn tunnel_peer_admission(id: &str, hash: &str, path: &str) -> super::PeerAdmission {
-    let mut peer = peer_admission(id, hash);
-    peer.dial = prefixes(&[path]);
-    peer.accept = prefixes(&[path]);
-    peer
+fn inbound_tunnel_endpoint(id: &str, hash: &str, path: &str) -> super::Endpoint {
+    super::Endpoint {
+        url: None,
+        id: Some(id.into()),
+        root: None,
+        cert_hashes: vec![super::CertificateHash::Text(hash.into())],
+        dial: super::PrefixInput::One(path.into()),
+        accept: super::PrefixInput::One(path.into()),
+        ..Default::default()
+    }
 }
 
 struct RunningNode {
@@ -849,7 +876,7 @@ fn upstream_token_root_is_checked_against_the_url_without_being_doubled() {
 
     let mut explicit = base();
     explicit.upstreams.push(super::Endpoint {
-        url: "https://relay.example/tenant-a/room".into(),
+        url: Some("https://relay.example/tenant-a/room".into()),
         root: Some("tenant-a".into()),
         ..Default::default()
     });
@@ -894,54 +921,64 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         .get("revoked-intermediate")
         .expect("revoked intermediate identity");
 
-    let local_cli = node_cli(local_identity, &mesh, &auth_key);
-    let mut local_config = local_cli.resolve().expect("resolve local node");
-    local_config
-        .policy
-        .peers
-        .push(peer_admission("edge", &edge_identity.hash));
+    let local_config_path = dir.path().join("local-inbound.toml");
+    std::fs::write(
+        &local_config_path,
+        format!(
+            "auth_key = {auth_key:?}\nmesh_ca = [{mesh_root:?}]\npeer_cert = {peer_cert:?}\npeer_key = {peer_key:?}\ncluster_listen = \"127.0.0.1:0\"\n\n[listen]\nbind = \"127.0.0.1:0\"\n[listen.tls]\ncert = [{public_cert:?}]\nkey = [{public_key:?}]\n\n[[peer]]\nid = \"edge\"\nroot = \"tenant-a\"\ncert_hashes = [{edge_hash:?}]\n",
+            auth_key = auth_key.display(),
+            mesh_root = mesh.root.display(),
+            peer_cert = local_identity.cert.display(),
+            peer_key = local_identity.key.display(),
+            public_cert = local_identity.public_cert.display(),
+            public_key = local_identity.public_key.display(),
+            edge_hash = edge_identity.hash,
+        ),
+    )
+    .expect("write inbound-only node config");
+    let local_cli = super::Cli {
+        config: Some(local_config_path),
+        ..Default::default()
+    };
+    let local_config = local_cli.resolve().expect("resolve local node");
     let local = start_node(local_config).await;
 
-    let upstream_cli = node_cli(upstream_identity, &mesh, &auth_key);
-    let mut upstream_config = upstream_cli.resolve().expect("resolve upstream node");
-    upstream_config
-        .policy
+    let mut upstream_cli = node_cli(upstream_identity, &mesh, &auth_key);
+    upstream_cli
         .peers
-        .push(peer_admission("edge", &edge_identity.hash));
+        .push(inbound_endpoint("edge", &edge_identity.hash));
+    let upstream_config = upstream_cli.resolve().expect("resolve upstream node");
     let upstream = start_node(upstream_config).await;
 
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.token_file = Some(token_file);
     edge_cli.upstreams.push(super::Endpoint {
-        url: format!("https://localhost:{}/tenant-a", upstream.public.port()),
+        url: Some(format!(
+            "https://localhost:{}/tenant-a",
+            upstream.public.port()
+        )),
         cost: Some(10),
         ..Default::default()
     });
     edge_cli.peers.push(super::Endpoint {
-        url: format!("moql://localhost:{}/", local.cluster.port()),
+        url: Some(format!("moql://localhost:{}/", local.cluster.port())),
         root: Some("tenant-a".into()),
         cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
         ..Default::default()
     });
-    let mut edge_config = edge_cli.resolve().expect("resolve edge node");
-    edge_config
-        .policy
-        .revoked_certs
-        .insert(revoked_identity.hash.clone());
-    edge_config
-        .policy
+    edge_cli.revoked_certs.insert(revoked_identity.hash.clone());
+    edge_cli
         .revoked_certs
         .insert(mesh.intermediate_hash.clone());
-    // List the revoked leaves as peers so their refusals prove revocation,
-    // rather than merely the unlisted-leaf policy.
-    edge_config
-        .policy
+    // Configure inbound-only admissions through the normal CLI/config path.
+    edge_cli
         .peers
-        .push(peer_admission("revoked", &revoked_identity.hash));
-    edge_config.policy.peers.push(peer_admission(
+        .push(inbound_endpoint("revoked", &revoked_identity.hash));
+    edge_cli.peers.push(inbound_endpoint(
         "revoked-intermediate",
         &revoked_intermediate.hash,
     ));
+    let edge_config = edge_cli.resolve().expect("resolve edge node");
     let edge = start_node(edge_config).await;
 
     // TLS rejects a client signed by another CA before admission sees it.
@@ -963,8 +1000,10 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         )
         .expect("write wrong leaf key");
         IdentityFiles {
-            cert: cert_path,
-            key: key_path,
+            cert: cert_path.clone(),
+            key: key_path.clone(),
+            public_cert: cert_path,
+            public_key: key_path,
             hash: String::new(),
         }
     };
@@ -983,6 +1022,12 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     let listed = connect_cluster(&mesh.root, local_identity, edge.cluster)
         .await
         .expect("listed, unrevoked leaf is admitted");
+    let overlapping = connect_cluster(&mesh.root, local_identity, edge.cluster)
+        .await
+        .expect("overlapping reconnect is admitted");
+    assert!(listed.poll_closed(&kio::Waiter::noop()).is_pending());
+    assert!(overlapping.poll_closed(&kio::Waiter::noop()).is_pending());
+    drop(overlapping);
     drop(listed);
     assert!(
         connect_cluster(&mesh.root, revoked_identity, edge.cluster)
@@ -1359,11 +1404,10 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
         path: path.into(),
         target: target_addr.to_string(),
     });
-    let mut local_config = local_cli.resolve().expect("resolve expose node");
-    let mut local_peer = tunnel_peer_admission("edge", &edge_identity.hash, path);
-    local_peer.root = None;
-    local_config.policy.peers.push(local_peer);
-    let local = start_node(local_config).await;
+    local_cli
+        .peers
+        .push(inbound_tunnel_endpoint("edge", &edge_identity.hash, path));
+    let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1372,7 +1416,7 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
     drop(probe);
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.peers.push(super::Endpoint {
-        url: format!("moql://localhost:{}/", local.cluster.port()),
+        url: Some(format!("moql://localhost:{}/", local.cluster.port())),
         cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
         dial: super::PrefixInput::One(path.into()),
         accept: super::PrefixInput::One(path.into()),
@@ -1382,11 +1426,7 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
         path: path.into(),
         bind: bind_addr.to_string(),
     });
-    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
-    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
-    edge_peer.root = None;
-    edge_config.policy.peers.push(edge_peer);
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
     wait_for_peer(&edge).await;
     wait_for_tunnel(&edge, path).await;
 
@@ -1453,13 +1493,12 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
         path: ready_path.into(),
         target: target_addr.to_string(),
     });
-    let mut local_config = local_cli.resolve().expect("resolve expose node");
-    let mut local_peer = peer_admission("edge", &edge_identity.hash);
-    local_peer.root = None;
-    local_peer.dial = prefixes(&[ready_path]);
-    local_peer.accept = prefixes(&[ready_path]);
-    local_config.policy.peers.push(local_peer);
-    let local = start_node(local_config).await;
+    local_cli.peers.push(inbound_tunnel_endpoint(
+        "edge",
+        &edge_identity.hash,
+        ready_path,
+    ));
+    let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1468,7 +1507,7 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
     drop(probe);
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.peers.push(super::Endpoint {
-        url: format!("moql://localhost:{}/", local.cluster.port()),
+        url: Some(format!("moql://localhost:{}/", local.cluster.port())),
         cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
         dial: super::PrefixInput::Many(vec![path.into(), ready_path.into()]),
         accept: super::PrefixInput::Many(vec![path.into(), ready_path.into()]),
@@ -1478,11 +1517,7 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
         path: path.into(),
         bind: bind_addr.to_string(),
     });
-    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
-    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
-    edge_peer.root = None;
-    edge_config.policy.peers.push(edge_peer);
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
     wait_for_peer(&edge).await;
     wait_for_tunnel(&edge, ready_path).await;
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -1553,11 +1588,10 @@ async fn tcp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
         path: path.into(),
         bind: bind_addr.to_string(),
     });
-    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
-    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
-    edge_peer.root = None;
-    edge_config.policy.peers.push(edge_peer);
-    let edge = start_node(edge_config).await;
+    edge_cli
+        .peers
+        .push(inbound_tunnel_endpoint("local", &local_identity.hash, path));
+    let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
 
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
     local_cli.expose.push(super::ExposeMapping {
@@ -1565,7 +1599,7 @@ async fn tcp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
         target: target_addr.to_string(),
     });
     local_cli.peers.push(super::Endpoint {
-        url: format!("moql://localhost:{}/", edge.cluster.port()),
+        url: Some(format!("moql://localhost:{}/", edge.cluster.port())),
         cert_hashes: vec![super::CertificateHash::Text(edge_identity.hash.clone())],
         ..Default::default()
     });
@@ -1642,29 +1676,26 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
         path: path.into(),
         target: target_addr.to_string(),
     });
-    let mut local_config = local_cli.resolve().expect("resolve expose node");
-    let mut local_peer = tunnel_peer_admission("middle", &middle_identity.hash, path);
-    local_peer.root = None;
-    local_config.policy.peers.push(local_peer);
-    let local = start_node(local_config).await;
+    local_cli.peers.push(inbound_tunnel_endpoint(
+        "middle",
+        &middle_identity.hash,
+        path,
+    ));
+    let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
     let mut middle_cli = node_cli(middle_identity, &mesh, &auth_key);
     middle_cli.kixel = Some(true);
     middle_cli.peers.push(super::Endpoint {
-        url: format!("moql://localhost:{}/", local.cluster.port()),
+        url: Some(format!("moql://localhost:{}/", local.cluster.port())),
         cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
         dial: super::PrefixInput::One(path.into()),
         accept: super::PrefixInput::One(path.into()),
         ..Default::default()
     });
-    let mut middle_config = middle_cli.resolve().expect("resolve relay hop");
-    let mut middle_local_peer = tunnel_peer_admission("local", &local_identity.hash, path);
-    middle_local_peer.root = None;
-    middle_config.policy.peers.push(middle_local_peer);
-    let mut middle_edge_peer = tunnel_peer_admission("edge", &edge_identity.hash, path);
-    middle_edge_peer.root = None;
-    middle_config.policy.peers.push(middle_edge_peer);
-    let middle = start_node(middle_config).await;
+    middle_cli
+        .peers
+        .push(inbound_tunnel_endpoint("edge", &edge_identity.hash, path));
+    let middle = start_node(middle_cli.resolve().expect("resolve relay hop")).await;
 
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1673,7 +1704,7 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
     drop(probe);
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.peers.push(super::Endpoint {
-        url: format!("moql://localhost:{}/", middle.cluster.port()),
+        url: Some(format!("moql://localhost:{}/", middle.cluster.port())),
         cert_hashes: vec![super::CertificateHash::Text(middle_identity.hash.clone())],
         dial: super::PrefixInput::One(path.into()),
         accept: super::PrefixInput::One(path.into()),
@@ -1683,11 +1714,7 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
         path: path.into(),
         bind: bind_addr.to_string(),
     });
-    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
-    let mut edge_peer = tunnel_peer_admission("middle", &middle_identity.hash, path);
-    edge_peer.root = None;
-    edge_config.policy.peers.push(edge_peer);
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
     wait_for_peer(&middle).await;
     wait_for_tunnel(&middle, path).await;
     wait_for_peer(&edge).await;
