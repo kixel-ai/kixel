@@ -104,7 +104,7 @@ async fn run_expose_flow(flow: kixel_net::datagram::Flow, target: &str) -> Resul
 }
 
 async fn connect_target(target: &str) -> Result<UdpSocket> {
-    let mut addresses = tokio::net::lookup_host(target)
+    let addresses = tokio::net::lookup_host(target)
         .await
         .with_context(|| format!("resolve UDP expose target {target}"))?;
     let mut last_error = None;
