@@ -2,6 +2,9 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 check: fmt clippy test
 
+ci: check
+    quest check
+
 fmt:
     cargo fmt --all -- --check
 

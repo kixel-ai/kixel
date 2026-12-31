@@ -57,8 +57,8 @@ Implementation guidance:
      example `kixel-net` if still unreferenced).
 3. **Replace hand-rolled CLI with `usage-rs` (`cli` module):**
    - Define `kixel`'s compact CLI surface (preserving any subcommands and flags
-     already landed by [tcp-proxy.md](/quest/m1/tcp-proxy.md) or the anycast
-     push/listen work) with `usage-rs = "7"`
+     already landed by the TCP proxy or the anycast push/listen work) with
+     `usage-rs = "7"`
      (already locked in `Cargo.lock`).
    - Fix `--kixel false` alongside `--kixel=false`, remove the
      `Err(answer) if answer.starts_with("kixel ")` exit hack, and preserve
@@ -78,5 +78,4 @@ Implementation guidance:
 ## Related
 
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - builds live renewal and revocation on top of per-session peer lease tracking
-- [Explicit 1:1 TCP proxying over kixel-net streams](/quest/m1/tcp-proxy.md) - shares `crates/kixel/src/` CLI and config surface
 - [Explicit 1:1 UDP datagram proxying over kixel-net datagrams](/quest/m1/udp-proxy.md) - extends the modularized CLI and proxy layer
