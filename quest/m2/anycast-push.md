@@ -22,9 +22,10 @@ Decided 2026-12-27 with the maintainer (`/quest-plan`, superseded below):
 Decided 2026-12-30 (maintainer, `/quest-run`):
 
 - **Unblock and build `N:1` anycast exposure in `m2` once
-  [in-network-cache.md](/quest/m1/in-network-cache.md) lands.** ✅ Expose
-  `moq-relay`'s `PUBLISH`/`LISTEN` routing on `kixel` nodes without waiting
-  for a further workload gate (rejected: keeping this quest parked).
+  in-network-cache.md lands.** ✅ The
+  in-network cache is landed and ready to build in `m2`. Expose `moq-relay`'s
+  `PUBLISH`/`LISTEN` routing on `kixel` nodes without waiting for a further
+  workload gate (rejected: keeping this quest parked).
 
 Implementation guidance:
 
@@ -41,6 +42,3 @@ Implementation guidance:
 Tests: Rust integration tests covering anycast routing, failover, bounded
 buffers, and grant enforcement, plus `just check`.
 
-## Required
-
-- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the `kixel` node embedding `moq-relay` (`_kixel`)
