@@ -19,6 +19,8 @@ const UPSTREAM_COST: u64 = 2;
 struct Cli {
     config: Option<PathBuf>,
     listen: Option<String>,
+    listen_cert: Option<PathBuf>,
+    listen_key: Option<PathBuf>,
     cluster_listen: Option<String>,
     auth_key: Option<PathBuf>,
     mesh_ca: Vec<PathBuf>,
@@ -178,6 +180,8 @@ impl Cli {
                 "-V" | "--version" => return Err(format!("kixel {VERSION}")),
                 "--config" | "--file" => cli.config = Some(PathBuf::from(value(&mut args)?)),
                 "--listen" => cli.listen = Some(value(&mut args)?),
+                "--listen-cert" => cli.listen_cert = Some(PathBuf::from(value(&mut args)?)),
+                "--listen-key" => cli.listen_key = Some(PathBuf::from(value(&mut args)?)),
                 "--cluster-listen" => cli.cluster_listen = Some(value(&mut args)?),
                 "--auth-key" => cli.auth_key = Some(PathBuf::from(value(&mut args)?)),
                 "--mesh-ca" => cli.mesh_ca.push(PathBuf::from(value(&mut args)?)),
@@ -210,14 +214,20 @@ impl Cli {
         } else {
             (moq_relay::Config::default(), FileSettings::default())
         };
+        if let Some(value) = file.cluster_listen.take() {
+            relay.cluster.listen.bind = Some(parse_bind(&value)?);
+        }
         if let Some(value) = self.listen {
             relay.listen.config.bind = Some(parse_bind(&value)?);
         }
         if let Some(value) = self.cluster_listen {
             relay.cluster.listen.bind = Some(parse_bind(&value)?);
         }
-        if let Some(value) = file.cluster_listen.take() {
-            relay.cluster.listen.bind = Some(parse_bind(&value)?);
+        if let Some(cert) = self.listen_cert {
+            relay.listen.config.tls.cert = vec![cert];
+        }
+        if let Some(key) = self.listen_key {
+            relay.listen.config.tls.key = vec![key];
         }
         if self.auth_key.is_some() {
             file.auth_key = self.auth_key;
@@ -291,6 +301,10 @@ impl Cli {
         relay.cluster.connect.clear();
         relay.cluster.token = None;
         relay.kixel.enabled = Some(kixel);
+        ensure!(
+            !relay.listen.config.tls.cert.is_empty() && !relay.listen.config.tls.key.is_empty(),
+            "public listener needs [listen.tls] cert/key or --listen-cert and --listen-key"
+        );
         if !file.peer.is_empty() {
             ensure!(
                 !relay.connect.tls.root.is_empty()
@@ -319,16 +333,30 @@ impl Cli {
                 endpoint.url
             );
             let root_from_token = token.as_deref().map(token_root).transpose()?;
+            let url_root = url::Url::parse(&endpoint.url)
+                .with_context(|| format!("invalid upstream URL {:?}", endpoint.url))?
+                .path()
+                .trim_matches('/')
+                .to_owned();
+            let local_root = endpoint.root.clone().unwrap_or(url_root);
+            if let Some(token_root) = root_from_token
+                .as_deref()
+                .filter(|root| !root.is_empty())
+                && !local_root.is_empty()
+            {
+                let token_root = token_root
+                    .parse::<moq_auth::Prefix>()
+                    .with_context(|| format!("invalid token root {token_root:?}"))?;
+                ensure!(
+                    token_root.overlaps(&local_root),
+                    "upstream token root {token_root} does not overlap local root {local_root:?}"
+                );
+            }
             let mut peer = moq_relay::cluster::Peer::new(endpoint.url.clone())
                 .with_upstream(true)
                 .with_cost(endpoint.cost.unwrap_or(UPSTREAM_COST));
-            if let Some(root) = endpoint
-                .root
-                .clone()
-                .or(root_from_token)
-                .filter(|root| !root.is_empty())
-            {
-                peer = peer.with_root(root);
+            if !local_root.is_empty() {
+                peer = peer.with_root(local_root);
             }
             if let Some(token) = token {
                 peer = peer.with_token(token);
@@ -644,7 +672,12 @@ impl Policy {
         let Some(key) = &self.auth_key else {
             return Err(refused("client JWT authentication is not configured"));
         };
-        let query_token = query_jwts(request.query.as_deref());
+        let attached = request.event.auth().is_some();
+        let query_token = if attached {
+            Vec::new()
+        } else {
+            query_jwts(request.query.as_deref())
+        };
         if query_token.len() > 1 {
             return Err(refused("client query carries multiple JWTs"));
         }
@@ -659,6 +692,9 @@ impl Policy {
         } else {
             None
         };
+        if attached && setup_token.is_none() {
+            return Err(refused("attached client JWT is required"));
+        }
         if let (Some(setup), Some(query)) = (setup_token, query_token.first())
             && setup != query
         {
@@ -675,7 +711,6 @@ impl Policy {
             .authorize(&request.path)
             .map_err(|_| refused("client JWT does not cover this path"))?;
         let mut grant = moq_auth::Grant::new(permissions.publish, permissions.subscribe);
-        grant.root = Some(claims.root.clone());
         grant.publish.rate = claims.publish.rate;
         grant.subscribe.rate = claims.subscribe.rate;
         grant.push = permissions.push;
@@ -705,7 +740,7 @@ fn refused(message: &str) -> moq_relay::auth::Error {
 }
 fn help() -> String {
     format!(
-        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nOptions:\n  --listen ADDR              Public MoQ client QUIC listener\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL[,cert=HASH]     Static mTLS peer and optional leaf pin (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
+        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nOptions:\n  --listen ADDR              Public MoQ client QUIC listener\n  --listen-cert FILE         Public listener certificate PEM\n  --listen-key FILE          Public listener private key PEM\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL[,cert=HASH]     Static mTLS peer and optional leaf pin (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
     )
 }
 
@@ -853,6 +888,8 @@ mod test {
             kixel: Some(true),
             upstreams: vec![upstream],
             peers: vec![peer],
+            listen_cert: Some(PathBuf::from("listen.pem")),
+            listen_key: Some(PathBuf::from("listen.key")),
             mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
             peer_cert: Some(PathBuf::from("peer.pem")),
             peer_key: Some(PathBuf::from("peer.key")),

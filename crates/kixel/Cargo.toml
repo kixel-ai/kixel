@@ -20,12 +20,13 @@ toml = "0.9"
 kixel-net = { git = "https://github.com/moq-dev/moq.git", branch = "main", features = ["_kixel"] }
 moq-auth = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["client"] }
 moq-net = { git = "https://github.com/moq-dev/moq.git", branch = "main", features = ["_kixel"] }
-moq-relay = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["_kixel", "_test"] }
+moq-relay = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["_kixel"] }
 moq-tokio = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["_kixel"] }
 
 [dev-dependencies]
 futures-util = "0.3"
 kio = { git = "https://github.com/moq-dev/moq.git", branch = "main" }
+moq-relay = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["_kixel", "_test"] }
 
 [lints]
 workspace = true

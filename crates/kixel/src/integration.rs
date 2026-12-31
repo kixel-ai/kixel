@@ -10,13 +10,14 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use base64::Engine;
 use futures_util::StreamExt;
 use moq_auth::{Algorithm, Claims, Prefix, SigningKey, Token, Transport};
 use moq_net::{frame::Frame, origin::RouteKind, track::Info};
 use moq_relay::{cluster, sim};
 
 use super::test::{prefixes, tls_request};
-use super::{Endpoint, KixelSetting, PeerAdmission, Policy, PrefixInput};
+use super::{Endpoint, KixelSetting, LOCAL_COST, PeerAdmission, Policy, PrefixInput};
 
 fn sim_run<F>(test: F)
 where
@@ -250,6 +251,8 @@ fn local_mtls_admission_rejects_wrong_ca_unlisted_and_revoked_chain() {
         .push(super::CertificateHash::Text(leaf));
     endpoint.root = Some("tenant-a".into());
     let node = super::Cli {
+        listen_cert: Some("listen.pem".into()),
+        listen_key: Some("listen.key".into()),
         cluster_listen: Some("127.0.0.1:0".into()),
         mesh_ca: vec!["ca.pem".into()],
         peer_cert: Some("cert.pem".into()),
@@ -261,6 +264,67 @@ fn local_mtls_admission_rejects_wrong_ca_unlisted_and_revoked_chain() {
         node.resolve().is_ok(),
         "mTLS listener and connect policy resolve together"
     );
+}
+
+#[test]
+fn local_mtls_peer_grant_carries_a_broadcast_over_the_local_link() {
+    let leaf = "11".repeat(32);
+    let root = "33".repeat(32);
+    let policy = Policy {
+        auth_key: None,
+        peers: vec![PeerAdmission {
+            id: "edge-a".into(),
+            root: Some("tenant-a".into()),
+            cert_hashes: [leaf.clone()].into_iter().collect(),
+            publish: prefixes(&["tenant-a"]),
+            subscribe: prefixes(&["tenant-a"]),
+            dial: moq_net::Prefixes::new(),
+            accept: moq_net::Prefixes::new(),
+        }],
+        revoked_certs: BTreeSet::new(),
+        kixel: false,
+        active: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let (grant, lease) = policy
+        .admit(&tls_request(&leaf, &[&leaf, &root]))
+        .expect("peer admission");
+    assert_eq!(grant.link, Some(moq_auth::Link::Peer));
+    assert!(lease.is_some(), "peer admission keeps a renewable lease");
+
+    sim_run(async {
+        let net = sim::Net::new();
+        let peer_origin = sim::relay_origin();
+        let mut accepted = net.upstream("peer", &peer_origin);
+        let edge = edge_cluster(
+            &net,
+            "edge-mtls",
+            vec![cluster::Peer::new(net.url("peer")).with_cost(LOCAL_COST)],
+        )
+        .await;
+        let (_route, track) = publish_track(&peer_origin, "tenant-a/cam");
+        let mut viewer = hold_track(&edge.origin, "tenant-a/cam").await;
+        let group = track
+            .append_group(Frame::new(
+                moq_net::Timestamp::from_millis(1).unwrap(),
+                b"local-peer",
+            ))
+            .expect("group");
+        #[allow(deprecated)]
+        group.finish().expect("finish group");
+        let mut group = viewer
+            .recv_group()
+            .await
+            .expect("receive group")
+            .expect("published group");
+        let frame = group
+            .read_frame()
+            .await
+            .expect("read frame")
+            .expect("published frame");
+        assert_eq!(&frame.payload[..], b"local-peer");
+        assert_eq!(net.accepted("peer"), 1);
+        drop(accepted.next().await.expect("peer connection"));
+    });
 }
 
 #[test]
@@ -284,6 +348,11 @@ fn client_jwt_isolation_rejects_bad_tokens_and_never_grants_peer_or_tunnel_right
     let (grant, lease) = policy.admit(&request).expect("ordinary JWT admitted");
     assert!(lease.is_none());
     assert_eq!(grant.link, None);
+    assert!(
+        grant.root.is_none(),
+        "JWT prefixes stay relative to the dialed path"
+    );
+    assert!(grant.subscribe.path.iter().all(moq_auth::Prefix::is_empty));
     assert!(grant.dial.is_empty() && grant.accept.is_empty());
 
     request.token = Some(Token::new(Token::OUT_OF_BAND, b"not-a-jwt"));
@@ -315,4 +384,55 @@ fn explicit_scopes_keep_kixel_tunnels_empty_by_default() {
     assert!(super::prefixes_or_all(&peer.publish).unwrap().is_empty());
     assert!(super::prefixes_or_empty(&peer.dial).unwrap().is_empty());
     assert!(!KixelSetting::Bool(false).enabled());
+}
+
+#[test]
+fn upstream_token_root_is_checked_against_the_url_without_being_doubled() {
+    let token_path = std::env::temp_dir().join(format!(
+        "kixel-upstream-root-{}-{}.jwt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let payload = serde_json::to_string(&Claims::default().with_root("tenant-a")).expect("claims");
+    let token = format!(
+        "e30.{}.sig",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+    );
+    std::fs::write(&token_path, token).expect("token file");
+    let base = || super::Cli {
+        listen_cert: Some("listen.pem".into()),
+        listen_key: Some("listen.key".into()),
+        token_file: Some(token_path.clone()),
+        ..Default::default()
+    };
+
+    let mut rootless = base();
+    rootless
+        .upstreams
+        .push(super::Endpoint::from_url("https://relay.example/".into()));
+    let rootless = rootless.resolve().expect("rootless upstream");
+    assert_eq!(rootless.relay.cluster.connect[0].root(), None);
+
+    let mut nested = base();
+    nested.upstreams.push(super::Endpoint::from_url(
+        "https://relay.example/tenant-a/room".into(),
+    ));
+    let nested = nested.resolve().expect("nested upstream");
+    assert_eq!(
+        nested.relay.cluster.connect[0].root(),
+        Some("tenant-a/room")
+    );
+
+    let mut mismatch = base();
+    mismatch.upstreams.push(super::Endpoint::from_url(
+        "https://relay.example/other".into(),
+    ));
+    assert!(
+        mismatch.resolve().is_err(),
+        "mismatched roots refuse startup"
+    );
+    std::fs::remove_file(token_path).expect("remove token file");
 }
