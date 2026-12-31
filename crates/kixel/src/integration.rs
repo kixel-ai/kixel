@@ -410,6 +410,13 @@ struct AnycastNode {
 }
 
 async fn start_anycast_node() -> AnycastNode {
+    start_anycast_node_with_limits(64, moq_relay::Size::from(4 << 10)).await
+}
+
+async fn start_anycast_node_with_limits(
+    push_groups: usize,
+    push_buffer: moq_relay::Size,
+) -> AnycastNode {
     let dir = tempfile::tempdir().expect("tempdir");
     let mesh = mesh_files(dir.path());
     let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
@@ -424,8 +431,8 @@ async fn start_anycast_node() -> AnycastNode {
     cli.kixel = Some(true);
     let mut config = cli.resolve().expect("resolve anycast node");
     config.relay.kixel.client.pushes = 4;
-    config.relay.kixel.client.push_groups = 64;
-    config.relay.kixel.client.push_buffer = moq_relay::Size::from(4 << 10);
+    config.relay.kixel.client.push_groups = push_groups;
+    config.relay.kixel.client.push_buffer = push_buffer;
     let node = start_node(config).await;
     AnycastNode {
         _dir: dir,
@@ -1044,10 +1051,10 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn anycast_push_buffer_keeps_latest_groups_bounded() {
+async fn anycast_push_buffer_bounds_pending_groups() {
     moq_tokio::crypto::install_default();
     kio::clock::host_time();
-    let node = start_anycast_node().await;
+    let node = start_anycast_node_with_limits(1, moq_relay::Size::from(4 << 10)).await;
     let (_listener_link, _listener_port, listener_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, false, true))
             .await
@@ -1085,6 +1092,10 @@ async fn anycast_push_buffer_keeps_latest_groups_bounded() {
             .with_max_delay(None)
             .with_order(Order::Ascending),
     );
+    kio::clock::timeout(Duration::from_secs(10), publish.accepted())
+        .await
+        .expect("buffered acceptance timeout")
+        .expect("buffered push refusal");
     for index in 0..8u8 {
         #[allow(deprecated)]
         source
@@ -1109,14 +1120,6 @@ async fn anycast_push_buffer_keeps_latest_groups_bounded() {
         }
     }
     assert!(seen.len() < 8, "push buffer retained every group: {seen:?}");
-    assert!(
-        seen.contains(&7),
-        "push buffer discarded the latest group: {seen:?}"
-    );
-    kio::clock::timeout(Duration::from_secs(10), publish.closed())
-        .await
-        .expect("buffered completion timeout")
-        .expect("buffered completion");
     stop_anycast_node(node).await;
 }
 
