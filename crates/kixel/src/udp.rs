@@ -327,4 +327,44 @@ mod test {
         );
         assert!(with_protocol("127.0.0.1:1".into(), Some("sctp")).is_err());
     }
+
+    #[tokio::test]
+    async fn oversized_packets_are_dropped_before_flow_send() {
+        kio::clock::host_time();
+        let (switch, timers) = kixel_net::datagram::Switch::new(None, kio::clock::now());
+        tokio::spawn(timers.run());
+        let path = moq_net::Path::new("oversized").expect("path");
+        let acceptor = switch
+            .accept(kixel_net::stream::Claim::new(path.clone()))
+            .expect("claim");
+        let mut dialing = kio::wait(|waiter| {
+            switch.poll_dial(
+                &kixel_net::stream::Dial::new(path).with_protocol("udp"),
+                waiter,
+            )
+        })
+        .await
+        .expect("dial");
+        let incoming = acceptor.accept().await;
+        let accepted = incoming.accept();
+        let dialed = kio::wait(|waiter| dialing.poll_accepted(waiter))
+            .await
+            .expect("accepted");
+        send_to_flow(
+            &dialed,
+            &[0_u8; 2],
+            1,
+            "127.0.0.1:1".parse().expect("client address"),
+        )
+        .expect("oversized packets are dropped cleanly");
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                kio::wait(|waiter| accepted.poll_recv(waiter)),
+            )
+            .await
+            .is_err(),
+            "oversized packet reached the flow"
+        );
+    }
 }
