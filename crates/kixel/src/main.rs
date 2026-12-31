@@ -817,6 +817,52 @@ mod test {
         assert!(error.contains("unrecognized argument"));
     }
     #[test]
+    fn public_listener_never_reuses_mesh_identity() {
+        let cli = Cli {
+            listen: Some("127.0.0.1:0".into()),
+            listen_cert: Some("public.pem".into()),
+            listen_key: Some("public.key".into()),
+            cluster_listen: Some("127.0.0.1:0".into()),
+            mesh_ca: vec!["mesh-ca.pem".into()],
+            peer_cert: Some("mesh.pem".into()),
+            peer_key: Some("mesh.key".into()),
+            ..Default::default()
+        };
+        let config = cli
+            .clone()
+            .resolve()
+            .expect("separate public and mesh identities");
+        assert_eq!(
+            config.relay.listen.config.tls.cert,
+            [PathBuf::from("public.pem")]
+        );
+        assert_eq!(
+            config.relay.listen.config.tls.key,
+            [PathBuf::from("public.key")]
+        );
+        assert_eq!(
+            config.relay.cluster.listen.cert,
+            [PathBuf::from("mesh.pem")]
+        );
+        assert_eq!(config.relay.cluster.listen.key, [PathBuf::from("mesh.key")]);
+        assert_eq!(
+            config.relay.connect.tls.cert,
+            Some(PathBuf::from("mesh.pem"))
+        );
+        assert_eq!(
+            config.relay.connect.tls.key,
+            Some(PathBuf::from("mesh.key"))
+        );
+
+        let mut missing_public = cli;
+        missing_public.listen_cert = None;
+        missing_public.listen_key = None;
+        assert!(
+            missing_public.resolve().is_err(),
+            "mesh identity does not silently become the public certificate"
+        );
+    }
+    #[test]
     fn peer_defaults_are_scoped() {
         let peer = Endpoint::from_url("moqt://127.0.0.1:443".into());
         assert!(peer.dial.values().is_empty());
