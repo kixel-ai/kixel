@@ -15,10 +15,12 @@ use std::{
 use anyhow::{Context, Result};
 use base64::Engine;
 use futures_util::StreamExt;
+use kixel_net::{Path as KixelPath, stream};
 use moq_auth::{Algorithm, Claims, Prefix, SigningKey, Token, Transport};
 use moq_net::{frame::Frame, origin::RouteKind, track::Info};
 use moq_relay::{cluster, sim};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::test::{prefixes, tls_request};
 use super::{Endpoint, KixelSetting, LOCAL_COST, PeerAdmission, Policy, PrefixInput};
@@ -202,7 +204,9 @@ async fn start_node(config: super::NodeConfig) -> RunningNode {
     let cluster = relay.cluster_addr().expect("cluster listener");
     let trigger = relay.shutdown_trigger().clone();
     let admissions = relay.admissions().expect("embedded admissions");
-    super::spawn_proxies(&config.proxy, &relay).expect("start TCP proxies");
+    super::spawn_proxies(&config.proxy, &relay)
+        .await
+        .expect("start TCP proxies");
     let relay_task = tokio::spawn(relay.run());
     ready.wait().await.expect("relay ready");
     let admissions_task = tokio::spawn(super::admit_loop(admissions, config.policy));
@@ -1015,4 +1019,84 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     stop_node(edge).await;
     stop_node(upstream).await;
     stop_node(local).await;
+}
+
+#[tokio::test]
+async fn tcp_proxy_bridge_preserves_large_payloads_and_half_close() {
+    kio::clock::host_time();
+    let (switch, timers) = stream::Switch::new(None, kio::clock::now());
+    tokio::spawn(timers.run());
+    let path = KixelPath::new("tcp-test").expect("test path");
+    let acceptor = switch
+        .accept(stream::Claim::new(path.clone()))
+        .expect("claim test path");
+    let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
+        .await
+        .expect("dial test tunnel");
+    let incoming = acceptor.accept().await;
+    let (far_send, far_recv) = incoming.accept();
+    let mut answer = dialed.answer;
+    let dial_recv = answer.accepted().await.expect("accept test tunnel");
+
+    let bind_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test dial listener");
+    let dial_user = tokio::net::TcpStream::connect(bind_listener.local_addr().unwrap())
+        .await
+        .expect("connect test dial listener");
+    let (proxy_client, _) = bind_listener
+        .accept()
+        .await
+        .expect("accept test dial client");
+
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test target listener");
+    let target_connector = tokio::net::TcpStream::connect(target_listener.local_addr().unwrap())
+        .await
+        .expect("connect test target");
+    let (target_user, _) = target_listener.accept().await.expect("accept test target");
+
+    let left = tokio::spawn(super::bridge_tcp_tunnel(
+        proxy_client,
+        dialed.send,
+        dial_recv,
+    ));
+    let right = tokio::spawn(super::bridge_tcp_tunnel(
+        target_connector,
+        far_send,
+        far_recv,
+    ));
+
+    let payload = vec![0x5a; 1024 * 1024];
+    let response = b"response after request EOF";
+    let (mut dial_user, mut target_user) = (dial_user, target_user);
+    dial_user
+        .write_all(&payload)
+        .await
+        .expect("write large payload");
+    dial_user.shutdown().await.expect("half-close request");
+    let mut received = vec![0; payload.len()];
+    target_user
+        .read_exact(&mut received)
+        .await
+        .expect("read large payload");
+    assert_eq!(received, payload);
+    let mut eof = Vec::new();
+    target_user
+        .read_to_end(&mut eof)
+        .await
+        .expect("read request EOF");
+    assert!(eof.is_empty());
+    target_user
+        .write_all(response)
+        .await
+        .expect("write response");
+    target_user.shutdown().await.expect("half-close response");
+    let mut got = vec![0; response.len()];
+    dial_user.read_exact(&mut got).await.expect("read response");
+    assert_eq!(got, response);
+
+    left.await.expect("dial bridge task");
+    right.await.expect("expose bridge task");
 }

@@ -274,7 +274,12 @@ impl Cli {
                 "--revoked-cert" => {
                     cli.revoked_certs.insert(value(&mut args)?);
                 }
-                "--allow-non-loopback" => cli.allow_non_loopback = true,
+                "--allow-non-loopback" => {
+                    cli.allow_non_loopback = match inline {
+                        Some(value) => parse_bool(value)?,
+                        None => true,
+                    };
+                }
                 "--expose" => {
                     let mapping = value(&mut args)?;
                     let (path, target) = mapping
@@ -597,7 +602,7 @@ struct NodeConfig {
 }
 
 async fn proxy_tcp_to_tunnel(
-    mut tcp: tokio::net::tcp::OwnedReadHalf,
+    mut tcp: tokio::net::tcp::ReadHalf<'_>,
     mut tunnel: kixel_net::stream::SendStream,
 ) -> Result<()> {
     let mut buffer = vec![0_u8; 16 * 1024];
@@ -623,7 +628,7 @@ async fn proxy_tcp_to_tunnel(
 
 async fn proxy_tunnel_to_tcp(
     mut tunnel: kixel_net::stream::RecvStream,
-    mut tcp: tokio::net::tcp::OwnedWriteHalf,
+    mut tcp: tokio::net::tcp::WriteHalf<'_>,
 ) -> Result<()> {
     while let Some(bytes) = tunnel
         .read_chunk(16 * 1024)
@@ -641,28 +646,49 @@ async fn proxy_tunnel_to_tcp(
 }
 
 async fn bridge_tcp_tunnel(
-    tcp: tokio::net::TcpStream,
+    mut tcp: tokio::net::TcpStream,
     send: kixel_net::stream::SendStream,
     recv: kixel_net::stream::RecvStream,
 ) {
-    let (read, write) = tcp.into_split();
+    let (read, write) = tcp.split();
     let result = tokio::try_join!(
         proxy_tcp_to_tunnel(read, send),
         proxy_tunnel_to_tcp(recv, write),
     );
     if let Err(error) = result {
         tracing::debug!(%error, "TCP proxy stopped");
+        let _ = tcp.set_zero_linger();
     }
 }
 
-async fn run_expose(mapping: ExposeMapping, tunnels: moq_relay::kixel::Tunnels) -> Result<()> {
+struct ExposeRuntime {
+    acceptor: kixel_net::stream::Acceptor,
+    target: String,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+fn prepare_expose(
+    mapping: ExposeMapping,
+    tunnels: moq_relay::kixel::Tunnels,
+) -> Result<ExposeRuntime> {
     ensure!(!mapping.target.is_empty(), "expose target cannot be empty");
-    let target = mapping.target;
     let path = moq_net::Path::new(&mapping.path).context("invalid expose path")?;
     let acceptor = tunnels
         .accept(kixel_net::stream::Claim::new(path))
         .context("claim exposed TCP path")?;
-    let permits = Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS));
+    Ok(ExposeRuntime {
+        acceptor,
+        target: mapping.target,
+        permits: Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS)),
+    })
+}
+
+async fn run_expose(runtime: ExposeRuntime) {
+    let ExposeRuntime {
+        acceptor,
+        target,
+        permits,
+    } = runtime;
     loop {
         let incoming = acceptor.accept().await;
         let permit = match permits.clone().try_acquire_owned() {
@@ -672,7 +698,6 @@ async fn run_expose(mapping: ExposeMapping, tunnels: moq_relay::kixel::Tunnels) 
                 continue;
             }
         };
-        let tunnels = tunnels.clone();
         let target = target.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -684,15 +709,27 @@ async fn run_expose(mapping: ExposeMapping, tunnels: moq_relay::kixel::Tunnels) 
             .await
             {
                 Ok(Ok(tcp)) => tcp,
-                _ => return,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, %target, "exposed TCP target refused");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(%target, "exposed TCP target dial timed out");
+                    return;
+                }
             };
             bridge_tcp_tunnel(tcp, send, recv).await;
-            drop(tunnels);
         });
     }
 }
 
-async fn run_dial(mapping: DialMapping, tunnels: moq_relay::kixel::Tunnels) -> Result<()> {
+struct DialRuntime {
+    listener: tokio::net::TcpListener,
+    path: moq_net::Path,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+async fn prepare_dial(mapping: DialMapping) -> Result<DialRuntime> {
     let bind: std::net::SocketAddr = mapping
         .bind
         .parse()
@@ -701,12 +738,40 @@ async fn run_dial(mapping: DialMapping, tunnels: moq_relay::kixel::Tunnels) -> R
         .await
         .with_context(|| format!("bind dial listener {bind}"))?;
     let path = moq_net::Path::new(&mapping.path).context("invalid dial path")?;
-    let permits = Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS));
+    Ok(DialRuntime {
+        listener,
+        path,
+        permits: Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS)),
+    })
+}
+
+async fn run_dial(runtime: DialRuntime, tunnels: moq_relay::kixel::Tunnels) -> Result<()> {
+    let DialRuntime {
+        listener,
+        path,
+        permits,
+    } = runtime;
     loop {
-        let (tcp, _) = listener.accept().await.context("accept local dial")?;
+        let (tcp, _) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                tracing::warn!(%error, "transient local dial accept error");
+                continue;
+            }
+            Err(error) => return Err(error).context("accept local dial"),
+        };
         let permit = match permits.clone().try_acquire_owned() {
             Ok(permit) => permit,
-            Err(_) => continue,
+            Err(_) => {
+                tracing::warn!("local dial connection limit reached");
+                drop(tcp);
+                continue;
+            }
         };
         let tunnels = tunnels.clone();
         let path = path.clone();
@@ -716,19 +781,33 @@ async fn run_dial(mapping: DialMapping, tunnels: moq_relay::kixel::Tunnels) -> R
             let dialed =
                 match tokio::time::timeout(PROXY_DIAL_TIMEOUT, tunnels.dial(dial, None)).await {
                     Ok(Ok(dialed)) => dialed,
-                    _ => return,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "TCP tunnel was refused");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("TCP tunnel dial timed out");
+                        return;
+                    }
                 };
             let mut answer = dialed.answer;
             let recv = match tokio::time::timeout(PROXY_DIAL_TIMEOUT, answer.accepted()).await {
                 Ok(Ok(recv)) => recv,
-                _ => return,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "TCP tunnel answer was refused");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("TCP tunnel answer timed out");
+                    return;
+                }
             };
             bridge_tcp_tunnel(tcp, dialed.send, recv).await;
         });
     }
 }
 
-fn spawn_proxies(proxy: &ProxyConfig, relay: &moq_relay::Relay) -> Result<()> {
+async fn spawn_proxies(proxy: &ProxyConfig, relay: &moq_relay::Relay) -> Result<()> {
     if proxy.expose.is_empty() && proxy.dial.is_empty() {
         return Ok(());
     }
@@ -738,10 +817,17 @@ fn spawn_proxies(proxy: &ProxyConfig, relay: &moq_relay::Relay) -> Result<()> {
         .context("kixel tunnels are not enabled")?
         .tunnels();
     for mapping in proxy.expose.clone() {
-        tokio::spawn(run_expose(mapping, tunnels.clone()));
+        let runtime = prepare_expose(mapping, tunnels.clone())?;
+        tokio::spawn(async move { run_expose(runtime).await });
     }
     for mapping in proxy.dial.clone() {
-        tokio::spawn(run_dial(mapping, tunnels.clone()));
+        let runtime = prepare_dial(mapping).await?;
+        let tunnels = tunnels.clone();
+        tokio::spawn(async move {
+            if let Err(error) = run_dial(runtime, tunnels).await {
+                tracing::error!(%error, "TCP dial listener stopped");
+            }
+        });
     }
     Ok(())
 }
@@ -1090,7 +1176,7 @@ async fn main() -> Result<()> {
     } = cli.resolve()?;
     relay.log.init()?;
     let mut relay = moq_relay::Relay::load(relay).await?;
-    spawn_proxies(&proxy, &relay)?;
+    spawn_proxies(&proxy, &relay).await?;
     let admissions = relay
         .admissions()
         .context("kixel relay did not expose embedded admissions")?;
@@ -1181,10 +1267,12 @@ mod test {
             OsString::from("0.0.0.0:2222"),
         ])
         .unwrap();
-        assert!(command.resolve().is_err());
+        let error = command.resolve().err().unwrap().to_string();
+        assert!(error.contains("not loopback"));
 
         let option = Cli::parse([OsString::from("--dial=0.0.0.0:2222=ssh")]).unwrap();
-        assert!(option.resolve().is_err());
+        let error = option.resolve().err().unwrap().to_string();
+        assert!(error.contains("not loopback"));
 
         let path =
             std::env::temp_dir().join(format!("kixel-loopback-config-{}", std::process::id()));
@@ -1193,8 +1281,9 @@ mod test {
             config: Some(path.clone()),
             ..Default::default()
         };
+        let error = config.resolve().err().unwrap().to_string();
         std::fs::remove_file(path).unwrap();
-        assert!(config.resolve().is_err());
+        assert!(error.contains("not loopback"));
     }
     #[test]
     fn dial_config_is_loaded_as_kixel_settings() {
