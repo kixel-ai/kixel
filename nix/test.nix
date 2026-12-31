@@ -32,7 +32,7 @@ pkgs.testers.nixosTest {
     start_all()
     machine.wait_for_unit("kixel.service")
     machine.wait_for_open_port(4444)
-    machine.succeed("ss -H -lun 'sport = :4443'")
+    machine.succeed("ss -H -lun 'sport = :4443' | grep -q .")
     machine.succeed("systemctl is-active --quiet kixel.service")
   '';
 }

@@ -11,7 +11,8 @@ let
     ++ lib.optional (value != null) value;
 
   command = lib.escapeShellArgs (
-    [ "${cfg.package}/bin/kixel" "--config" cfg.configFile ]
+    [ "${cfg.package}/bin/kixel" ]
+    ++ optionalFlag "--config" cfg.configFile
     ++ optionalFlag "--listen" cfg.listen
     ++ optionalFlag "--listen-cert" cfg.listenCert
     ++ optionalFlag "--listen-key" cfg.listenKey
@@ -42,9 +43,9 @@ in
     # store, which is unsuitable for configuration that refers to private keys
     # or token files managed outside of Nix.
     configFile = mkOption {
-      type = types.str;
-      default = "/etc/kixel/config.toml";
-      description = "Absolute path to the kixel TOML configuration file.";
+      type = types.nullOr types.str;
+      default = null;
+      description = "Optional absolute path to the kixel TOML configuration file.";
     };
 
     environmentFile = mkOption {
@@ -70,7 +71,7 @@ in
 
   config = mkIf cfg.enable {
     assertions = [
-      { assertion = lib.hasPrefix "/" cfg.configFile; message = "services.kixel.configFile must be an absolute path"; }
+      { assertion = cfg.configFile == null || lib.hasPrefix "/" cfg.configFile; message = "services.kixel.configFile must be an absolute path"; }
       { assertion = cfg.environmentFile == null || lib.hasPrefix "/" cfg.environmentFile; message = "services.kixel.environmentFile must be an absolute path"; }
     ];
 
@@ -99,7 +100,8 @@ in
         ProtectHome = true;
         PrivateTmp = true;
         PrivateDevices = true;
-        CapabilityBoundingSet = "";
+        CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+        AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
         Restart = "on-failure";
         RestartSec = 2;
