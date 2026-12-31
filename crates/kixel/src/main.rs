@@ -10,11 +10,34 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
+use moq_net::transport::poll::{RecvStream as _, SendStream as _};
 use serde::Deserialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LOCAL_COST: u64 = 1;
 const UPSTREAM_COST: u64 = 2;
+const PROXY_MAX_CONNECTIONS: usize = 128;
+const PROXY_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug)]
+struct ExposeMapping {
+    path: String,
+    target: String,
+}
+
+#[derive(Clone, Debug)]
+struct DialMapping {
+    path: String,
+    bind: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProxyConfig {
+    expose: Vec<ExposeMapping>,
+    dial: Vec<DialMapping>,
+    allow_non_loopback: bool,
+}
 
 #[derive(Clone, Debug, Default)]
 struct Cli {
@@ -32,6 +55,9 @@ struct Cli {
     upstreams: Vec<Endpoint>,
     peers: Vec<Endpoint>,
     revoked_certs: BTreeSet<String>,
+    expose: Vec<ExposeMapping>,
+    dial: Vec<DialMapping>,
+    allow_non_loopback: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -109,6 +135,24 @@ struct FileSettings {
     peer: Vec<EndpointInput>,
     revoked_certs: Vec<String>,
     cluster_listen: Option<String>,
+    expose: Vec<ExposeMappingFile>,
+    dial: Vec<DialMappingFile>,
+    allow_non_loopback: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExposeMappingFile {
+    path: String,
+    #[serde(alias = "host")]
+    target: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DialMappingFile {
+    path: String,
+    bind: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -177,6 +221,42 @@ impl Cli {
                     .ok_or_else(|| format!("{name} needs a value"))
             };
             match name {
+                "expose" => {
+                    let path = args
+                        .next()
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .ok_or_else(|| "expose needs a path".to_owned())?;
+                    let target = args
+                        .next()
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .ok_or_else(|| "expose needs a host:port".to_owned())?;
+                    cli.expose.push(ExposeMapping { path, target });
+                }
+                "dial" => {
+                    let path = args
+                        .next()
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .ok_or_else(|| "dial needs a path".to_owned())?;
+                    let bind_flag = args
+                        .next()
+                        .map(|value| value.to_string_lossy().into_owned())
+                        .ok_or_else(|| "dial needs --bind BIND_ADDR".to_owned())?;
+                    let bind_name = bind_flag
+                        .split_once('=')
+                        .map_or(bind_flag.as_str(), |(name, _)| name);
+                    if bind_name != "--bind" {
+                        return Err("dial needs --bind BIND_ADDR".into());
+                    }
+                    let bind = bind_flag
+                        .split_once('=')
+                        .map(|(_, value)| value.to_owned())
+                        .or_else(|| {
+                            args.next()
+                                .map(|value| value.to_string_lossy().into_owned())
+                        })
+                        .ok_or_else(|| "--bind needs an address".to_owned())?;
+                    cli.dial.push(DialMapping { path, bind });
+                }
                 "-h" | "--help" => return Err(help()),
                 "-V" | "--version" => return Err(format!("kixel {VERSION}")),
                 "--config" | "--file" => cli.config = Some(PathBuf::from(value(&mut args)?)),
@@ -193,6 +273,34 @@ impl Cli {
                 "--peer" => cli.peers.push(Endpoint::from_cli_peer(value(&mut args)?)?),
                 "--revoked-cert" => {
                     cli.revoked_certs.insert(value(&mut args)?);
+                }
+                "--allow-non-loopback" => {
+                    cli.allow_non_loopback = match inline {
+                        Some(value) => parse_bool(value)?,
+                        None => true,
+                    };
+                }
+                "--expose" => {
+                    let mapping = value(&mut args)?;
+                    let (path, target) = mapping
+                        .split_once('=')
+                        .filter(|(path, target)| !path.is_empty() && !target.is_empty())
+                        .ok_or_else(|| "--expose needs PATH=HOST:PORT".to_owned())?;
+                    cli.expose.push(ExposeMapping {
+                        path: path.to_owned(),
+                        target: target.to_owned(),
+                    });
+                }
+                "--dial" => {
+                    let mapping = value(&mut args)?;
+                    let (bind, path) = mapping
+                        .split_once('=')
+                        .filter(|(bind, path)| !bind.is_empty() && !path.is_empty())
+                        .ok_or_else(|| "--dial needs BIND_ADDR=PATH".to_owned())?;
+                    cli.dial.push(DialMapping {
+                        path: path.to_owned(),
+                        bind: bind.to_owned(),
+                    });
                 }
                 "--kixel" => {
                     cli.kixel = Some(match inline {
@@ -248,6 +356,17 @@ impl Cli {
         if self.kixel.is_some() {
             file.kixel = self.kixel.map(KixelSetting::Bool);
         }
+        file.allow_non_loopback |= self.allow_non_loopback;
+        file.expose
+            .extend(self.expose.into_iter().map(|mapping| ExposeMappingFile {
+                path: mapping.path,
+                target: mapping.target,
+            }));
+        file.dial
+            .extend(self.dial.into_iter().map(|mapping| DialMappingFile {
+                path: mapping.path,
+                bind: mapping.bind,
+            }));
         if !self.upstreams.is_empty() {
             file.upstream.extend(
                 self.upstreams
@@ -275,7 +394,48 @@ impl Cli {
             .map(moq_auth::VerifyingKey::from_file)
             .transpose()
             .context("failed to load --auth-key")?;
-        let kixel = file.kixel.as_ref().is_some_and(KixelSetting::enabled);
+        let kixel = file.kixel.as_ref().is_some_and(KixelSetting::enabled)
+            || !file.expose.is_empty()
+            || !file.dial.is_empty();
+        let proxy = ProxyConfig {
+            expose: file
+                .expose
+                .iter()
+                .map(|mapping| ExposeMapping {
+                    path: mapping.path.clone(),
+                    target: mapping.target.clone(),
+                })
+                .collect(),
+            dial: file
+                .dial
+                .iter()
+                .map(|mapping| DialMapping {
+                    path: mapping.path.clone(),
+                    bind: mapping.bind.clone(),
+                })
+                .collect(),
+            allow_non_loopback: file.allow_non_loopback,
+        };
+        for mapping in &proxy.expose {
+            ensure!(!mapping.path.is_empty(), "proxy path cannot be empty");
+            ensure!(!mapping.target.is_empty(), "expose target cannot be empty");
+            moq_net::Path::new(&mapping.path)
+                .with_context(|| format!("invalid proxy path {:?}", mapping.path))?;
+        }
+        for mapping in &proxy.dial {
+            ensure!(!mapping.path.is_empty(), "proxy path cannot be empty");
+            moq_net::Path::new(&mapping.path)
+                .with_context(|| format!("invalid proxy path {:?}", mapping.path))?;
+            let bind: std::net::SocketAddr = mapping
+                .bind
+                .parse()
+                .with_context(|| format!("invalid dial bind address {:?}", mapping.bind))?;
+            ensure!(
+                proxy.allow_non_loopback || bind.ip().is_loopback(),
+                "dial bind address {} is not loopback; pass --allow-non-loopback or set allow_non_loopback = true",
+                bind
+            );
+        }
         if let Some(cert) = file.peer_cert.clone() {
             if relay.cluster.listen.bind.is_some() {
                 relay.cluster.listen.cert = vec![cert.clone()];
@@ -430,6 +590,7 @@ impl Cli {
                 kixel,
                 active: Arc::new(Mutex::new(HashMap::new())),
             },
+            proxy,
         })
     }
 }
@@ -437,6 +598,243 @@ impl Cli {
 struct NodeConfig {
     relay: moq_relay::Config,
     policy: Policy,
+    proxy: ProxyConfig,
+}
+
+async fn proxy_tcp_to_tunnel(
+    mut tcp: tokio::net::tcp::ReadHalf<'_>,
+    mut tunnel: kixel_net::stream::SendStream,
+) -> Result<()> {
+    let mut buffer = vec![0_u8; 16 * 1024];
+    loop {
+        let size = tcp
+            .read(&mut buffer)
+            .await
+            .context("read TCP proxy input")?;
+        if size == 0 {
+            tunnel.finish().map_err(|error| anyhow::anyhow!(error))?;
+            return Ok(());
+        }
+        let mut offset = 0;
+        while offset < size {
+            let written = tunnel
+                .write(&buffer[offset..size])
+                .await
+                .map_err(|error| anyhow::anyhow!(error))?;
+            offset += written;
+        }
+    }
+}
+
+async fn proxy_tunnel_to_tcp(
+    mut tunnel: kixel_net::stream::RecvStream,
+    mut tcp: tokio::net::tcp::WriteHalf<'_>,
+) -> Result<()> {
+    while let Some(bytes) = tunnel
+        .read_chunk(16 * 1024)
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?
+    {
+        tcp.write_all(&bytes)
+            .await
+            .context("write TCP proxy output")?;
+    }
+    tcp.shutdown()
+        .await
+        .context("half-close TCP proxy output")?;
+    Ok(())
+}
+
+async fn bridge_tcp_tunnel(
+    mut tcp: tokio::net::TcpStream,
+    send: kixel_net::stream::SendStream,
+    recv: kixel_net::stream::RecvStream,
+) {
+    let (read, write) = tcp.split();
+    let result = tokio::try_join!(
+        proxy_tcp_to_tunnel(read, send),
+        proxy_tunnel_to_tcp(recv, write),
+    );
+    if let Err(error) = result {
+        tracing::debug!(%error, "TCP proxy stopped");
+        let _ = tcp.set_zero_linger();
+    }
+}
+
+struct ExposeRuntime {
+    acceptor: kixel_net::stream::Acceptor,
+    target: String,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+fn prepare_expose(
+    mapping: ExposeMapping,
+    tunnels: moq_relay::kixel::Tunnels,
+) -> Result<ExposeRuntime> {
+    ensure!(!mapping.target.is_empty(), "expose target cannot be empty");
+    let path = moq_net::Path::new(&mapping.path).context("invalid expose path")?;
+    let acceptor = tunnels
+        .accept(kixel_net::stream::Claim::new(path))
+        .context("claim exposed TCP path")?;
+    Ok(ExposeRuntime {
+        acceptor,
+        target: mapping.target,
+        permits: Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS)),
+    })
+}
+
+async fn run_expose(runtime: ExposeRuntime) {
+    let ExposeRuntime {
+        acceptor,
+        target,
+        permits,
+    } = runtime;
+    loop {
+        let incoming = acceptor.accept().await;
+        let permit = match permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                incoming.refuse(kixel_net::stream::RefuseCode::NO_CAPACITY);
+                continue;
+            }
+        };
+        let target = target.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let (send, recv) = incoming.accept();
+            let tcp = match tokio::time::timeout(
+                PROXY_DIAL_TIMEOUT,
+                tokio::net::TcpStream::connect(&target),
+            )
+            .await
+            {
+                Ok(Ok(tcp)) => tcp,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, %target, "exposed TCP target refused");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!(%target, "exposed TCP target dial timed out");
+                    return;
+                }
+            };
+            bridge_tcp_tunnel(tcp, send, recv).await;
+        });
+    }
+}
+
+struct DialRuntime {
+    listener: tokio::net::TcpListener,
+    path: moq_net::Path,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+async fn prepare_dial(mapping: DialMapping) -> Result<DialRuntime> {
+    let bind: std::net::SocketAddr = mapping
+        .bind
+        .parse()
+        .with_context(|| format!("invalid dial bind address {:?}", mapping.bind))?;
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("bind dial listener {bind}"))?;
+    let path = moq_net::Path::new(&mapping.path).context("invalid dial path")?;
+    Ok(DialRuntime {
+        listener,
+        path,
+        permits: Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS)),
+    })
+}
+
+async fn run_dial(runtime: DialRuntime, tunnels: moq_relay::kixel::Tunnels) -> Result<()> {
+    let DialRuntime {
+        listener,
+        path,
+        permits,
+    } = runtime;
+    loop {
+        let (tcp, _) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                tracing::warn!(%error, "transient local dial accept error");
+                continue;
+            }
+            Err(error) if matches!(error.raw_os_error(), Some(23 | 24)) => {
+                tracing::warn!(%error, "local dial accept hit file descriptor limit");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(error) => return Err(error).context("accept local dial"),
+        };
+        let permit = match permits.clone().try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                tracing::warn!("local dial connection limit reached");
+                drop(tcp);
+                continue;
+            }
+        };
+        let tunnels = tunnels.clone();
+        let path = path.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let dial = kixel_net::stream::Dial::new(path);
+            let dialed =
+                match tokio::time::timeout(PROXY_DIAL_TIMEOUT, tunnels.dial(dial, None)).await {
+                    Ok(Ok(dialed)) => dialed,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "TCP tunnel was refused");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("TCP tunnel dial timed out");
+                        return;
+                    }
+                };
+            let mut answer = dialed.answer;
+            let recv = match tokio::time::timeout(PROXY_DIAL_TIMEOUT, answer.accepted()).await {
+                Ok(Ok(recv)) => recv,
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "TCP tunnel answer was refused");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("TCP tunnel answer timed out");
+                    return;
+                }
+            };
+            bridge_tcp_tunnel(tcp, dialed.send, recv).await;
+        });
+    }
+}
+
+async fn spawn_proxies(proxy: &ProxyConfig, relay: &moq_relay::Relay) -> Result<()> {
+    if proxy.expose.is_empty() && proxy.dial.is_empty() {
+        return Ok(());
+    }
+    let tunnels = relay
+        .cluster()
+        .kixel()
+        .context("kixel tunnels are not enabled")?
+        .tunnels();
+    for mapping in proxy.expose.clone() {
+        let runtime = prepare_expose(mapping, tunnels.clone())?;
+        tokio::spawn(async move { run_expose(runtime).await });
+    }
+    for mapping in proxy.dial.clone() {
+        let runtime = prepare_dial(mapping).await?;
+        let tunnels = tunnels.clone();
+        tokio::spawn(async move {
+            if let Err(error) = run_dial(runtime, tunnels).await {
+                tracing::error!(%error, "TCP dial listener stopped");
+            }
+        });
+    }
+    Ok(())
 }
 impl Endpoint {
     fn from_url(url: String) -> Self {
@@ -491,6 +889,9 @@ fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)> {
             "peer",
             "revoked_certs",
             "cluster_listen",
+            "expose",
+            "dial",
+            "allow_non_loopback",
         ] {
             table.remove(key);
         }
@@ -758,7 +1159,7 @@ fn refused(message: &str) -> moq_relay::auth::Error {
 }
 fn help() -> String {
     format!(
-        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nOptions:\n  --listen ADDR              Public MoQ client QUIC listener\n  --listen-cert FILE         Public listener certificate PEM\n  --listen-key FILE          Public listener private key PEM\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL[,cert=HASH]     Static mTLS peer and optional leaf pin (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
+        "kixel {VERSION}\n\nUsage: kixel [OPTIONS]\n\nCommands:\n  expose PATH HOST:PORT     Expose a local TCP service\n  dial PATH --bind ADDR     Bind a local TCP listener\n\nOptions:\n  --expose PATH=HOST:PORT   Expose a local TCP service (repeatable)\n  --dial ADDR=PATH          Bind a local TCP listener (repeatable)\n  --allow-non-loopback      Allow dial listeners outside loopback\n  --listen ADDR              Public MoQ client QUIC listener\n  --listen-cert FILE         Public listener certificate PEM\n  --listen-key FILE          Public listener private key PEM\n  --cluster-listen ADDR      mTLS-only peer QUIC listener\n  --config FILE              TOML configuration file\n  --upstream URL             Static upstream relay (repeatable)\n  --peer URL[,cert=HASH]     Static mTLS peer and optional leaf pin (repeatable)\n  --auth-key FILE            JWT verification JWK\n  --mesh-ca FILE             Mesh CA PEM (repeatable)\n  --peer-cert FILE           Mesh leaf certificate PEM\n  --peer-key FILE            Mesh leaf private key PEM\n  --token-file FILE          JWT file for upstream links\n  --kixel[=BOOL]             Enable kixel-00-wip tunnels\n  --revoked-cert HASH        Revoke a certificate chain hash\n  -h, --help                 Print this help\n  -V, --version              Print version"
     )
 }
 
@@ -773,9 +1174,14 @@ async fn main() -> Result<()> {
         }
         Err(error) => bail!(error),
     };
-    let NodeConfig { relay, policy } = cli.resolve()?;
+    let NodeConfig {
+        relay,
+        policy,
+        proxy,
+    } = cli.resolve()?;
     relay.log.init()?;
     let mut relay = moq_relay::Relay::load(relay).await?;
+    spawn_proxies(&proxy, &relay).await?;
     let admissions = relay
         .admissions()
         .context("kixel relay did not expose embedded admissions")?;
@@ -815,6 +1221,87 @@ mod test {
     fn raw_tokens_are_not_a_cli_option() {
         let error = Cli::parse([OsString::from("--token"), OsString::from("jwt")]).unwrap_err();
         assert!(error.contains("unrecognized argument"));
+    }
+    #[test]
+    fn proxy_cli_forms_are_explicit_and_distinct_from_quic_listen() {
+        let cli = Cli::parse([
+            OsString::from("expose"),
+            OsString::from("ssh"),
+            OsString::from("127.0.0.1:22"),
+            OsString::from("dial"),
+            OsString::from("ssh"),
+            OsString::from("--bind"),
+            OsString::from("127.0.0.1:2222"),
+            OsString::from("--listen"),
+            OsString::from("0.0.0.0:443"),
+        ])
+        .unwrap();
+        assert_eq!(cli.expose[0].path, "ssh");
+        assert_eq!(cli.expose[0].target, "127.0.0.1:22");
+        assert_eq!(cli.dial[0].bind, "127.0.0.1:2222");
+        assert_eq!(cli.listen.as_deref(), Some("0.0.0.0:443"));
+
+        let cli = Cli::parse([
+            OsString::from("--expose=echo=127.0.0.1:9000"),
+            OsString::from("--dial=127.0.0.1:9001=echo"),
+            OsString::from("--allow-non-loopback"),
+        ])
+        .unwrap();
+        assert_eq!(cli.expose[0].path, "echo");
+        assert_eq!(cli.dial[0].path, "echo");
+        assert!(cli.allow_non_loopback);
+    }
+    #[test]
+    fn dial_rejects_non_loopback_by_default() {
+        let cli = Cli {
+            dial: vec![DialMapping {
+                path: "ssh".into(),
+                bind: "0.0.0.0:2222".into(),
+            }],
+            ..Default::default()
+        };
+        let error = cli.resolve().err().unwrap().to_string();
+        assert!(error.contains("not loopback"));
+    }
+    #[test]
+    fn every_dial_bind_form_rejects_non_loopback_by_default() {
+        let command = Cli::parse([
+            OsString::from("dial"),
+            OsString::from("ssh"),
+            OsString::from("--bind"),
+            OsString::from("0.0.0.0:2222"),
+        ])
+        .unwrap();
+        let error = command.resolve().err().unwrap().to_string();
+        assert!(error.contains("not loopback"));
+
+        let option = Cli::parse([OsString::from("--dial=0.0.0.0:2222=ssh")]).unwrap();
+        let error = option.resolve().err().unwrap().to_string();
+        assert!(error.contains("not loopback"));
+
+        let path =
+            std::env::temp_dir().join(format!("kixel-loopback-config-{}", std::process::id()));
+        std::fs::write(&path, "[[dial]]\npath = \"ssh\"\nbind = \"0.0.0.0:2222\"\n").unwrap();
+        let config = Cli {
+            config: Some(path.clone()),
+            ..Default::default()
+        };
+        let error = config.resolve().err().unwrap().to_string();
+        std::fs::remove_file(path).unwrap();
+        assert!(error.contains("not loopback"));
+    }
+    #[test]
+    fn dial_config_is_loaded_as_kixel_settings() {
+        let path = std::env::temp_dir().join(format!("kixel-dial-config-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            "[[dial]]\npath = \"ssh\"\nbind = \"127.0.0.1:2222\"\n",
+        )
+        .unwrap();
+        let (_, settings) = load_file(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(settings.dial[0].path, "ssh");
+        assert_eq!(settings.dial[0].bind, "127.0.0.1:2222");
     }
     #[test]
     fn public_listener_never_reuses_mesh_identity() {
