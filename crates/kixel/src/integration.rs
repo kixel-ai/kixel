@@ -973,8 +973,8 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         Duration::from_secs(10),
         kio::wait(|waiter| backup_port.poll_synced(waiter)),
     )
-        .await
-        .expect("backup listener sync timeout");
+    .await
+    .expect("backup listener sync timeout");
     drop(listener);
     listener_link.close(CloseCode::NO_ERROR, "failover");
     kio::clock::timeout(Duration::from_secs(10), listener_link.closed())
