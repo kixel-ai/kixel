@@ -12,7 +12,7 @@ non-core bridge units.
 ## Plan
 
 `services.kixel` targets the real daemon CLI and `--config` format landed in
-[in-network-cache.md](/quest/m1/in-network-cache.md) rather than a stub.
+in-network-cache.md rather than a stub.
 
 Implementation guidance:
 

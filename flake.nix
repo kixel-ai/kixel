@@ -30,6 +30,10 @@
           };
           cargoBuildFlags = [ "--package" "kixel" ];
           nativeBuildInputs = [ pkgs.pkg-config ];
+          nativeCheckInputs = [ pkgs.cacert ];
+          preCheck = ''
+            export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+          '';
         };
     in
     {
