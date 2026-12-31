@@ -30,7 +30,6 @@ moq-relay = { git = "https://github.com/moq-dev/moq.git", branch = "main", defau
 rcgen = { version = "0.14.12", features = ["pem"] }
 tempfile = "3"
 pem = "3"
-tracing-subscriber = "0.3"
 
 [lints]
 workspace = true

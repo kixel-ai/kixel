@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::{Context, Result};
 use base64::Engine;
 use futures_util::StreamExt;
 use moq_auth::{Algorithm, Claims, Prefix, SigningKey, Token, Transport};
@@ -39,6 +40,7 @@ struct IdentityFiles {
 struct MeshFiles {
     root: PathBuf,
     nodes: HashMap<String, IdentityFiles>,
+    intermediate_hash: String,
 }
 
 fn mesh_files(dir: &Path) -> MeshFiles {
@@ -54,7 +56,7 @@ fn mesh_files(dir: &Path) -> MeshFiles {
     std::fs::write(&root, root_cert.pem()).expect("write root");
 
     let mut nodes = HashMap::new();
-    for name in ["local", "upstream", "edge"] {
+    for name in ["local", "upstream", "edge", "unlisted", "revoked"] {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
         let mut params = CertificateParams::new(["localhost".to_owned()]).expect("leaf params");
         params.extended_key_usages = vec![
@@ -89,7 +91,70 @@ fn mesh_files(dir: &Path) -> MeshFiles {
             },
         );
     }
-    MeshFiles { root, nodes }
+
+    // Keep one client chain with a revoked intermediate so the socket test
+    // exercises both leaf and chain revocation after the TLS handshake.
+    let intermediate_key =
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("intermediate key");
+    let mut intermediate_params = CertificateParams::new(Vec::new()).expect("intermediate params");
+    intermediate_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    intermediate_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "kixel test intermediate");
+    let intermediate_cert = intermediate_params
+        .clone()
+        .signed_by(&intermediate_key, &issuer)
+        .expect("intermediate cert");
+    let intermediate_issuer = Issuer::new(intermediate_params, intermediate_key);
+    let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("chain leaf key");
+    let mut leaf_params =
+        CertificateParams::new(["localhost".to_owned()]).expect("chain leaf params");
+    leaf_params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    leaf_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "revoked-intermediate");
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &intermediate_issuer)
+        .expect("chain leaf cert");
+    let cert_pem = format!("{}{}", leaf_cert.pem(), intermediate_cert.pem());
+    let cert_path = dir.join("revoked-intermediate.pem");
+    let key_path = dir.join("revoked-intermediate.key");
+    std::fs::write(&cert_path, &cert_pem).expect("write chain leaf");
+    std::fs::write(
+        &key_path,
+        pem::encode(&pem::Pem::new("PRIVATE KEY", leaf_key.serialized_der())),
+    )
+    .expect("write chain leaf key");
+    let hash = moq_tokio::tls::Certificates::from_pem(cert_pem.as_bytes())
+        .expect("parse chain leaf")
+        .fingerprints()
+        .into_iter()
+        .next()
+        .expect("chain leaf fingerprint");
+    nodes.insert(
+        "revoked-intermediate".into(),
+        IdentityFiles {
+            cert: cert_path,
+            key: key_path,
+            hash,
+        },
+    );
+    // The intermediate fingerprint is the second certificate in the chain.
+    let intermediate_hash =
+        moq_tokio::tls::Certificates::from_pem(intermediate_cert.pem().as_bytes())
+            .expect("parse intermediate")
+            .fingerprints()
+            .into_iter()
+            .next()
+            .expect("intermediate fingerprint");
+    MeshFiles {
+        root,
+        nodes,
+        intermediate_hash,
+    }
 }
 
 fn node_cli(identity: &IdentityFiles, mesh: &MeshFiles, auth_key: &Path) -> super::Cli {
@@ -169,6 +234,63 @@ fn tenant_jwt(signing: &SigningKey) -> String {
         )
         .expect("sign tenant JWT")
         .to_string()
+}
+
+async fn connect_cluster(
+    root: &Path,
+    identity: &IdentityFiles,
+    addr: std::net::SocketAddr,
+) -> Result<moq_tokio::Connection> {
+    let mut config = moq_tokio::connect::Config::default();
+    config.version = vec!["moq-lite-07".parse().expect("lite-07")];
+    config.tls.root = vec![root.to_owned()];
+    config.tls.system_roots = Some(false);
+    config.tls.cert = Some(identity.cert.clone());
+    config.tls.key = Some(identity.key.clone());
+    let client = config
+        .init(Default::default())
+        .context("init cluster mTLS client")?
+        .with_reconnect(false);
+    let url: url::Url = format!("moql://localhost:{}/tenant-a", addr.port())
+        .parse()
+        .expect("cluster URL");
+    let connection = kio::clock::timeout(Duration::from_secs(10), client.connect(url))
+        .await
+        .context("cluster connect timeout")?
+        .context("cluster connect")?;
+    Ok(connection)
+}
+
+async fn connect_viewer(
+    root: &Path,
+    jwt: &str,
+    public: std::net::SocketAddr,
+) -> Result<(
+    moq_tokio::Connection,
+    moq_net::origin::Producer,
+    moq_net::track::Subscriber,
+)> {
+    let origin = moq_tokio::origin::spawn();
+    let client = tenant_client(root, jwt).with_subscriber(origin.clone());
+    let url: url::Url = format!("https://localhost:{}/tenant-a", public.port())
+        .parse()
+        .expect("viewer URL");
+    let session = kio::clock::timeout(Duration::from_secs(10), client.connect(url))
+        .await
+        .context("viewer connect timeout")?
+        .context("viewer connect")?;
+    let broadcast = origin
+        .consume()
+        .request("cam", None)
+        .await
+        .context("viewer request")?;
+    let subscriber = broadcast
+        .track("video")
+        .context("viewer video track")?
+        .subscribe(None)
+        .await
+        .context("viewer subscribe")?;
+    Ok((session, origin, subscriber))
 }
 
 fn tenant_client(root: &Path, jwt: &str) -> moq_tokio::Client {
@@ -665,6 +787,12 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     let local_identity = mesh.nodes.get("local").expect("local identity");
     let upstream_identity = mesh.nodes.get("upstream").expect("upstream identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
+    let unlisted_identity = mesh.nodes.get("unlisted").expect("unlisted identity");
+    let revoked_identity = mesh.nodes.get("revoked").expect("revoked identity");
+    let revoked_intermediate = mesh
+        .nodes
+        .get("revoked-intermediate")
+        .expect("revoked intermediate identity");
 
     let local_cli = node_cli(local_identity, &mesh, &auth_key);
     let mut local_config = local_cli.resolve().expect("resolve local node");
@@ -695,21 +823,78 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
         ..Default::default()
     });
-    let edge_config = edge_cli.resolve().expect("resolve edge node");
+    let mut edge_config = edge_cli.resolve().expect("resolve edge node");
+    edge_config
+        .policy
+        .revoked_certs
+        .insert(revoked_identity.hash.clone());
+    edge_config
+        .policy
+        .revoked_certs
+        .insert(mesh.intermediate_hash.clone());
     let edge = start_node(edge_config).await;
 
+    // TLS rejects a client signed by another CA before admission sees it.
+    let wrong_ca = {
+        let mut root_params = CertificateParams::new(Vec::new()).expect("wrong root params");
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let root_key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("wrong root key");
+        let issuer = Issuer::new(root_params, root_key);
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("wrong leaf key");
+        let params = CertificateParams::new(["localhost".to_owned()]).expect("wrong leaf params");
+        let cert = params.signed_by(&key, &issuer).expect("wrong leaf cert");
+        let cert_path = dir.path().join("wrong-ca.pem");
+        let key_path = dir.path().join("wrong-ca.key");
+        std::fs::write(&cert_path, cert.pem()).expect("write wrong leaf");
+        std::fs::write(
+            &key_path,
+            pem::encode(&pem::Pem::new("PRIVATE KEY", key.serialized_der())),
+        )
+        .expect("write wrong leaf key");
+        IdentityFiles {
+            cert: cert_path,
+            key: key_path,
+            hash: String::new(),
+        }
+    };
+    assert!(
+        connect_cluster(&mesh.root, &wrong_ca, edge.cluster)
+            .await
+            .is_err(),
+        "wrong-CA client is rejected by the mTLS listener"
+    );
+    assert!(
+        connect_cluster(&mesh.root, unlisted_identity, edge.cluster)
+            .await
+            .is_err(),
+        "unlisted leaf is rejected by in-process admission"
+    );
+    assert!(
+        connect_cluster(&mesh.root, revoked_identity, edge.cluster)
+            .await
+            .is_err(),
+        "revoked leaf is rejected by in-process admission"
+    );
+    assert!(
+        connect_cluster(&mesh.root, revoked_intermediate, edge.cluster)
+            .await
+            .is_err(),
+        "revoked intermediate is rejected by in-process admission"
+    );
+
     let mut routes = edge.origin.consume().routes();
-    let local_client = tenant_client(&mesh.root, &jwt);
     let upstream_client = tenant_client(&mesh.root, &jwt);
-    let (_local_session, _local_route, _local_track) =
-        publish_live(local_client, local.public, b"local-route").await;
-    let (_upstream_session, _upstream_route, _upstream_track) =
+    let (_upstream_session, _upstream_route, upstream_track) =
         publish_live(upstream_client, upstream.public, b"upstream-route").await;
 
-    let selected = kio::clock::timeout(Duration::from_secs(10), async {
+    let upstream_cost = kio::clock::timeout(Duration::from_secs(10), async {
         while let Some(event) = routes.next().await {
             if event.announce.prefix.as_str() == "tenant-a/cam"
-                && matches!(event.kind, RouteKind::Start | RouteKind::Update)
+                && matches!(
+                    event.kind,
+                    RouteKind::Start | RouteKind::Update | RouteKind::Restart
+                )
             {
                 return Some(event.announce.route.cost().value());
             }
@@ -720,22 +905,95 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     .expect("edge route timeout")
     .expect("edge route announcement");
     assert_eq!(
-        selected,
-        LOCAL_COST + 1,
-        "local mTLS route wins the higher-cost upstream"
+        upstream_cost, 11,
+        "the edge is connected to the configured higher-cost upstream route"
     );
 
-    let mut viewer = hold_track(&edge.origin, "tenant-a/cam").await;
+    // Three real JWT subscribers consume the same cached upstream broadcast.
+    let mut viewers = Vec::new();
+    for _ in 0..3 {
+        viewers.push(
+            connect_viewer(&mesh.root, &jwt, edge.public)
+                .await
+                .expect("connect tenant viewer"),
+        );
+    }
+    let mut upstream_demand = upstream_track.clone();
+    let demand = kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter))
+        .await
+        .expect("upstream demand");
+    assert!(
+        demand.is_some(),
+        "three JWT subscribers share one upstream subscription"
+    );
+    for (_, _, subscriber) in &mut viewers {
+        let mut group = subscriber
+            .recv_group()
+            .await
+            .expect("viewer group")
+            .expect("viewer track open");
+        let frame = group
+            .read_frame()
+            .await
+            .expect("viewer frame")
+            .expect("frame");
+        assert_eq!(&frame.payload[..], b"upstream-route");
+    }
+    drop(viewers);
+    let idle = kio::clock::timeout(Duration::from_secs(10), async {
+        loop {
+            if kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter))
+                .await
+                .expect("idle demand")
+                .is_none()
+            {
+                return true;
+            }
+        }
+    })
+    .await
+    .expect("idle demand timeout");
+    assert!(idle, "idle viewers close the upstream subscription");
+
+    let local_client = tenant_client(&mesh.root, &jwt);
+    let (_local_session, _local_route, _local_track) =
+        publish_live(local_client, local.public, b"local-route").await;
+    let local_cost = kio::clock::timeout(Duration::from_secs(10), async {
+        while let Some(event) = routes.next().await {
+            if event.announce.prefix.as_str() == "tenant-a/cam"
+                && matches!(
+                    event.kind,
+                    RouteKind::Start | RouteKind::Update | RouteKind::Restart
+                )
+                && event.announce.route.cost().value() == LOCAL_COST + 1
+            {
+                return Some(event.announce.route.cost().value());
+            }
+        }
+        None
+    })
+    .await
+    .expect("local route timeout")
+    .expect("local route announcement");
+    assert_eq!(
+        local_cost,
+        LOCAL_COST + 1,
+        "the cheaper local mTLS route replaces the upstream route"
+    );
+
+    let (_, _, mut viewer) = connect_viewer(&mesh.root, &jwt, edge.public)
+        .await
+        .expect("connect local viewer");
     let mut group = viewer
         .recv_group()
         .await
-        .expect("viewer group")
-        .expect("viewer track open");
+        .expect("local viewer group")
+        .expect("local viewer track open");
     let frame = group
         .read_frame()
         .await
-        .expect("viewer frame")
-        .expect("frame");
+        .expect("local viewer frame")
+        .expect("local frame");
     assert_eq!(&frame.payload[..], b"local-route");
 
     stop_node(edge).await;
