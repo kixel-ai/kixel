@@ -18,18 +18,19 @@ Decided 2026-12-27 with the maintainer (`/quest-plan`):
 
 - **Split UDP datagram proxying into its own `m1` quest after TCP.** ✅ Keeps
   TCP proxying independently landable while reusing the exact same CLI/config
-  grammar (`expose`/`dial`) and waiting cleanly on `moq-relay` exposing public
-  datagram accept/dial methods on `kixel::Tunnels`
-  ([moq-dev/moq#14639](https://github.com/moq-dev/moq/issues/14639)) (rejected:
-  coupling TCP and UDP into one `[L]` PR; improvising a loopback link around
-  private `Tunnels::flows`).
+  grammar (`expose`/`dial`). Upstream
+  [moq-dev/moq#14639](https://github.com/moq-dev/moq/issues/14639) has already
+  landed in the pinned `moq-relay` (`aaca78d6`, exposing `moq_relay::kixel::Flows`
+  `accept`/`dial` beside byte-stream `Tunnels`) (rejected: coupling TCP and UDP
+  into one `[L]` PR; improvising a loopback link around private
+  `Tunnels::flows`).
 
 Implementation guidance:
 
 1. **Expose (accept) side:**
    - Accept UDP targets on the same `expose` surface (e.g. `udp://<host:port>`
      scheme or `protocol = "udp"` in `[[expose]]`): claim `<path>` via
-     `Tunnels`'s public datagram accept method
+     `moq_relay::kixel::Flows::accept`
      ([moq-dev/moq#14639](https://github.com/moq-dev/moq/issues/14639)),
      allocate a dedicated connected/bound local UDP socket per accepted
      `kixel_net::datagram` flow, and forward datagrams bidirectionally until
@@ -57,10 +58,6 @@ delivery, multiple distinct local UDP clients isolated into independent flows,
 idle session cleanup, max-session cap under flood, oversized-datagram handling,
 loopback-only enforcement across all bind forms, and `dial`/`accept` refusal in
 **both** connection directions.
-
-## Waiting
-
-- moq-dev/moq: [moq-dev/moq#14639](https://github.com/moq-dev/moq/issues/14639) exposes public datagram `accept`/`dial` methods on `moq_relay::kixel::Tunnels` (beside byte-stream `accept`/`dial`). Check: public datagram accept/dial API exists on `moq_relay::kixel::Tunnels` on `moq-dev/moq` `main`.
 
 ## Required
 
