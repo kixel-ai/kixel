@@ -12,10 +12,11 @@ base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "net", "io-util", "rt-multi-thread", "sync", "time"] }
-kio = { git = "https://github.com/moq-dev/moq.git", branch = "main" }
 tracing = "0.1"
 url = "2"
 toml = "0.9"
+usage-rs = "7"
+kio = { git = "https://github.com/moq-dev/moq.git", branch = "main" }
 # `_kixel` exposes the unpublished kixel-00-wip wire used by the future node
 # implementation. It is intentionally exempt from upstream semver guarantees.
 kixel-net = { git = "https://github.com/moq-dev/moq.git", branch = "main", features = ["_kixel"] }

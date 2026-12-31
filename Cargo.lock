@@ -1299,6 +1299,7 @@ dependencies = [
  "toml",
  "tracing",
  "url",
+ "usage-rs",
 ]
 
 [[package]]

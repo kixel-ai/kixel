@@ -17,7 +17,7 @@ use tokio::{
     time::{self, Instant},
 };
 
-use super::{DialMapping, ExposeMapping, PROXY_DIAL_TIMEOUT};
+use crate::proxy::{DialMapping, ExposeMapping, PROXY_DIAL_TIMEOUT};
 
 const UDP_MAX_SESSIONS: usize = 128;
 const UDP_SESSION_QUEUE: usize = 64;
