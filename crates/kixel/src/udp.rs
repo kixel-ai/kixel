@@ -339,7 +339,7 @@ mod test {
             .expect("claim");
         let mut dialing = kio::wait(|waiter| {
             switch.poll_dial(
-                &kixel_net::stream::Dial::new(path).with_protocol("udp"),
+                &kixel_net::stream::Dial::new(path.clone()).with_protocol("udp"),
                 waiter,
             )
         })
