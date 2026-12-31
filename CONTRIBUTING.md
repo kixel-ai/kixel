@@ -1,12 +1,15 @@
 # Contributing
 
-Keep pull requests focused on one quest or a small, clearly related fix.
-Format Rust with `cargo fmt`, treat Clippy warnings as errors, and run
-`just check` before opening a pull request. Run `quest check` after editing
-quest files. Describe the checks you ran in the pull request body.
+Keep pull requests focused on one quest or a small, clearly related fix. Run
+`just ci` (`cargo fmt`, Clippy with `-D warnings`, workspace tests, the
+release-signing smoke test, and `quest check`) before opening a pull request,
+and describe the checks you ran in the pull request body.
 
-Enable the pre-push hook once per clone so every push runs `just ci`
-(`just check` plus `quest check`):
+GitHub Actions workflows run on `push` to `main` only. When changing
+`Cargo.lock`, `flake.nix`, or `nix/`, also run `nix build .#kixel --no-link`
+(and `nix flake check` on Linux) locally before pushing.
+
+Enable the pre-push hook once per clone so every push runs `just ci`:
 
 ```sh
 git config core.hooksPath .githooks
