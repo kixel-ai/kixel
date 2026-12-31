@@ -1066,28 +1066,26 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         producers.push((link, source, _finished));
     }
 
-    let (backup_link, backup_port, backup_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, false, true))
-            .await
-            .expect("backup listener link");
-    let backup = backup_switch
-        .listen(push::Claim::new(
-            moq_net::Path::new("ingest").expect("backup path"),
-        ))
-        .expect("backup claim");
-    kio::clock::timeout(
-        Duration::from_secs(10),
-        kio::wait(|waiter| backup_port.poll_synced(waiter)),
-    )
-    .await
-    .expect("backup listener sync timeout");
     drop(listener);
     listener_link.close(CloseCode::NO_ERROR, "failover");
     kio::clock::timeout(Duration::from_secs(10), listener_link.closed())
         .await
         .expect("listener link close timeout");
     drop(listener_link);
-    let (producer_link, producer_port, producer_switch) =
+    let (backup_link, backup_port, backup_switch) =
+        anycast_link(&node, &anycast_jwt(&node.signing, false, true))
+            .await
+            .expect("backup listener link");
+    let backup_claim = push::Claim::new(moq_net::Path::new("ingest").expect("backup path"));
+    let backup_identity = backup_claim.identity.clone();
+    let backup = backup_switch.listen(backup_claim).expect("backup claim");
+    kio::clock::timeout(
+        Duration::from_secs(10),
+        kio::wait(|waiter| backup_port.poll_synced(waiter)),
+    )
+    .await
+    .expect("backup listener sync timeout");
+    let (producer_link, _producer_port, producer_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, true, false))
             .await
             .expect("failover producer link");
@@ -1099,10 +1097,14 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
     )
     .await
     .expect("failover route sync timeout");
-    let offer = push::Offer::new(failover_path, source.name());
-    let publish = producer_port
-        .publish(offer, &source)
-        .expect("publish failover");
+    let offer = push::Offer::new(failover_path, source.name()).with_listener(backup_identity);
+    let publish = kio::clock::timeout(
+        Duration::from_secs(10),
+        kio::wait(|waiter| producer_switch.poll_publish(&offer, &source, waiter)),
+    )
+    .await
+    .expect("failover route publish timeout")
+    .expect("publish failover");
     let incoming = kio::clock::timeout(Duration::from_secs(10), backup.accept())
         .await
         .expect("backup listener timeout");
