@@ -57,8 +57,8 @@ Implementation guidance:
      example `kixel-net` if still unreferenced).
 3. **Replace hand-rolled CLI with `usage-rs` (`cli` module):**
    - Define `kixel`'s compact CLI surface (preserving any subcommands and flags
-     already landed by [tcp-proxy.md](/quest/m1/tcp-proxy.md) or
-     [anycast-push.md](/quest/m2/anycast-push.md)) with `usage-rs = "7"`
+     already landed by [tcp-proxy.md](/quest/m1/tcp-proxy.md) or the anycast
+     push/listen work) with `usage-rs = "7"`
      (already locked in `Cargo.lock`).
    - Fix `--kixel false` alongside `--kixel=false`, remove the
      `Err(answer) if answer.starts_with("kixel ")` exit hack, and preserve
