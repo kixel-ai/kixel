@@ -35,6 +35,12 @@ pub(crate) struct Endpoint {
     pub(crate) cert_hashes: Vec<CertificateHash>,
     pub(crate) publish: PrefixInput,
     pub(crate) subscribe: PrefixInput,
+    /// Prefixes where this outbound peer may push tracks into this node.
+    /// Omission is intentionally empty because push is a separate capability.
+    pub(crate) push: PrefixInput,
+    /// Prefixes where this outbound peer may listen for pushed tracks.
+    /// Omission is intentionally empty because listen is a separate capability.
+    pub(crate) listen: PrefixInput,
     pub(crate) dial: PrefixInput,
     pub(crate) accept: PrefixInput,
 }
@@ -124,10 +130,10 @@ pub(crate) enum KixelSetting {
 }
 
 impl KixelSetting {
-    pub(crate) fn enabled(&self) -> bool {
+    pub(crate) fn enabled(&self) -> Option<bool> {
         match self {
-            Self::Bool(enabled) => *enabled,
-            Self::Table { enabled } => enabled.unwrap_or(false),
+            Self::Bool(enabled) => Some(*enabled),
+            Self::Table { enabled } => *enabled,
         }
     }
 }
@@ -172,6 +178,34 @@ impl Cli {
         if self.kixel.is_some() {
             file.kixel = self.kixel.map(KixelSetting::Bool);
         }
+        let limit_routing = self.kixel_client_pushes.is_some()
+            || self.kixel_client_push_groups.is_some()
+            || self.kixel_client_push_buffer.is_some()
+            || self.kixel_peer_pushes.is_some()
+            || self.kixel_peer_push_groups.is_some()
+            || self.kixel_peer_push_buffer.is_some();
+        if let Some(pushes) = self.kixel_client_pushes {
+            relay.kixel.client.pushes = pushes;
+        }
+        if let Some(push_groups) = self.kixel_client_push_groups {
+            relay.kixel.client.push_groups = push_groups;
+        }
+        if let Some(push_buffer) = self.kixel_client_push_buffer {
+            relay.kixel.client.push_buffer = push_buffer
+                .parse()
+                .context("invalid --kixel-client-push-buffer")?;
+        }
+        if let Some(pushes) = self.kixel_peer_pushes {
+            relay.kixel.peer.pushes = pushes;
+        }
+        if let Some(push_groups) = self.kixel_peer_push_groups {
+            relay.kixel.peer.push_groups = push_groups;
+        }
+        if let Some(push_buffer) = self.kixel_peer_push_buffer {
+            relay.kixel.peer.push_buffer = push_buffer
+                .parse()
+                .context("invalid --kixel-peer-push-buffer")?;
+        }
         file.allow_non_loopback |= self.allow_non_loopback;
         file.expose
             .extend(self.expose.into_iter().map(|mapping| ExposeMappingFile {
@@ -212,9 +246,22 @@ impl Cli {
             .map(moq_auth::VerifyingKey::from_file)
             .transpose()
             .context("failed to load --auth-key")?;
-        let kixel = file.kixel.as_ref().is_some_and(KixelSetting::enabled)
-            || !file.expose.is_empty()
-            || !file.dial.is_empty();
+        let endpoint_push_routing = file
+            .upstream
+            .iter()
+            .chain(file.peer.iter())
+            .any(EndpointInput::has_push_routing);
+        let proxy_routing = !file.expose.is_empty() || !file.dial.is_empty();
+        let kixel = match file.kixel.as_ref().and_then(KixelSetting::enabled) {
+            Some(enabled) => {
+                ensure!(
+                    enabled || (!endpoint_push_routing && !proxy_routing),
+                    "kixel.enabled=true is required when push/listen routing or TCP proxies are configured"
+                );
+                enabled
+            }
+            None => endpoint_push_routing || proxy_routing || limit_routing,
+        };
         let proxy = ProxyConfig {
             expose: file
                 .expose
@@ -359,7 +406,9 @@ impl Cli {
             if kixel {
                 peer = peer
                     .with_dial(prefixes_or_empty(&endpoint.dial)?)
-                    .with_accept(prefixes_or_empty(&endpoint.accept)?);
+                    .with_accept(prefixes_or_empty(&endpoint.accept)?)
+                    .with_push(prefixes_or_empty(&endpoint.push)?)
+                    .with_listen(prefixes_or_empty(&endpoint.listen)?);
             }
             peer = peer
                 .with_import(prefixes_or_all(&endpoint.publish)?)
@@ -397,6 +446,8 @@ impl Cli {
                 .context("peer needs id or URL")?;
             let publish = prefixes_or_all(&endpoint.publish)?;
             let subscribe = prefixes_or_all(&endpoint.subscribe)?;
+            let push = prefixes_or_empty(&endpoint.push)?;
+            let listen = prefixes_or_empty(&endpoint.listen)?;
             let dial = prefixes_or_empty(&endpoint.dial)?;
             let accept = prefixes_or_empty(&endpoint.accept)?;
             if let Some(url) = url {
@@ -406,7 +457,11 @@ impl Cli {
                     peer = peer.with_root(root);
                 }
                 if kixel {
-                    peer = peer.with_dial(dial.clone()).with_accept(accept.clone());
+                    peer = peer
+                        .with_dial(dial.clone())
+                        .with_accept(accept.clone())
+                        .with_push(push.clone())
+                        .with_listen(listen.clone());
                 }
                 peer = peer
                     .with_import(publish.clone())
@@ -423,6 +478,8 @@ impl Cli {
                 cert_hashes,
                 publish,
                 subscribe,
+                push,
+                listen,
                 dial,
                 accept,
             });
@@ -478,6 +535,15 @@ impl EndpointInput {
         match self {
             Self::Url(url) => Endpoint::from_url(url),
             Self::Object(endpoint) => *endpoint,
+        }
+    }
+
+    fn has_push_routing(&self) -> bool {
+        match self {
+            Self::Url(_) => false,
+            Self::Object(endpoint) => {
+                !endpoint.push.values().is_empty() || !endpoint.listen.values().is_empty()
+            }
         }
     }
 }

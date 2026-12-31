@@ -31,6 +31,8 @@ pub(crate) struct PeerAdmission {
     pub(crate) cert_hashes: BTreeSet<String>,
     pub(crate) publish: moq_net::Prefixes,
     pub(crate) subscribe: moq_net::Prefixes,
+    pub(crate) push: moq_net::Prefixes,
+    pub(crate) listen: moq_net::Prefixes,
     pub(crate) dial: moq_net::Prefixes,
     pub(crate) accept: moq_net::Prefixes,
 }
@@ -207,6 +209,10 @@ impl Policy {
             if self.kixel {
                 grant.dial = peer.dial.clone();
                 grant.accept = peer.accept.clone();
+                // mTLS peers receive only the directional scopes configured for
+                // their certificate. Client JWTs are never consulted here.
+                grant.push = peer.push.clone();
+                grant.listen = peer.listen.clone();
             }
             grant.expires = tls.expires.filter(|expires| {
                 // AUTH_OK carries a millisecond duration that the peer adds to its
