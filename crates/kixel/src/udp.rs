@@ -69,6 +69,40 @@ struct Session {
     closed: Arc<AtomicBool>,
 }
 
+struct Sessions {
+    entries: HashMap<SocketAddr, Session>,
+}
+
+impl Sessions {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+
+    fn retain_open(&mut self) {
+        self.entries
+            .retain(|_, session| !session.closed.load(Ordering::Acquire));
+    }
+
+    fn get(&self, client: &SocketAddr) -> Option<&Session> {
+        self.entries.get(client)
+    }
+
+    fn insert(&mut self, client: SocketAddr, session: Session) -> bool {
+        if self.entries.len() >= UDP_MAX_SESSIONS {
+            return false;
+        }
+        self.entries.insert(client, session);
+        true
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Start an exposed UDP target. Every accepted flow gets its own connected
 /// local socket, so packets cannot cross between independent flows.
 pub(crate) fn spawn_expose(mapping: ExposeMapping, flows: moq_relay::kixel::Flows) -> Result<()> {
@@ -100,7 +134,7 @@ pub(crate) fn spawn_expose(mapping: ExposeMapping, flows: moq_relay::kixel::Flow
 
 async fn run_expose_flow(flow: kixel_net::datagram::Flow, target: &str) -> Result<()> {
     let socket = connect_target(target).await?;
-    bridge_flow_socket(flow, Arc::new(socket), None).await
+    bridge_flow_socket(flow, Arc::new(socket), None, UDP_IDLE_TIMEOUT).await
 }
 
 async fn connect_target(target: &str) -> Result<UdpSocket> {
@@ -161,27 +195,26 @@ async fn run_dial(
     path: moq_net::Path,
     flows: moq_relay::kixel::Flows,
 ) -> Result<()> {
-    let mut sessions: HashMap<SocketAddr, Session> = HashMap::new();
+    let mut sessions = Sessions::new();
     let mut cleanup = time::interval(UDP_IDLE_TIMEOUT / 2);
     let mut packet = vec![0; UDP_MAX_PACKET];
     loop {
         tokio::select! {
             received = socket.recv_from(&mut packet) => {
                 let (size, client) = received.context("receive local UDP packet")?;
-                sessions.retain(|_, session| !session.closed.load(Ordering::Acquire));
+                sessions.retain_open();
                 if let Some(session) = sessions.get(&client) {
                     if session.send.try_send(packet[..size].to_vec()).is_err() {
                         tracing::warn!(%client, "dropping UDP packet for a full proxy session queue");
                     }
                     continue;
                 }
-                if sessions.len() >= UDP_MAX_SESSIONS {
+                let (send, receive) = mpsc::channel(UDP_SESSION_QUEUE);
+                let closed = Arc::new(AtomicBool::new(false));
+                if !sessions.insert(client, Session { send, closed: closed.clone() }) {
                     tracing::warn!(%client, limit = UDP_MAX_SESSIONS, "dropping UDP packet at session limit");
                     continue;
                 }
-                let (send, receive) = mpsc::channel(UDP_SESSION_QUEUE);
-                let closed = Arc::new(AtomicBool::new(false));
-                sessions.insert(client, Session { send, closed: closed.clone() });
                 let first = packet[..size].to_vec();
                 let socket = socket.clone();
                 let path = path.clone();
@@ -198,7 +231,7 @@ async fn run_dial(
                 });
             }
             _ = cleanup.tick() => {
-                sessions.retain(|_, session| !session.closed.load(Ordering::Acquire));
+                sessions.retain_open();
             }
         }
     }
@@ -226,7 +259,7 @@ async fn run_dial_session(
     .context("UDP flow refused")?;
     let max = flow.max_datagram_size();
     send_to_flow(&flow, &first, max, client)?;
-    bridge_flow_socket(flow, socket, Some((client, local))).await
+    bridge_flow_socket(flow, socket, Some((client, local)), UDP_IDLE_TIMEOUT).await
 }
 
 fn send_to_flow(
@@ -248,10 +281,11 @@ async fn bridge_flow_socket(
     flow: kixel_net::datagram::Flow,
     socket: Arc<UdpSocket>,
     local: Option<(SocketAddr, mpsc::Receiver<Vec<u8>>)>,
+    idle_timeout: Duration,
 ) -> Result<()> {
     let max = flow.max_datagram_size();
     let mut packet = vec![0; UDP_MAX_PACKET];
-    let mut idle = std::pin::pin!(time::sleep(UDP_IDLE_TIMEOUT));
+    let mut idle = std::pin::pin!(time::sleep(idle_timeout));
     let mut local = local;
     loop {
         tokio::select! {
@@ -272,7 +306,7 @@ async fn bridge_flow_socket(
                         return Err(error).context("send UDP packet to exposed target");
                     }
                 }
-                idle.as_mut().reset(Instant::now() + UDP_IDLE_TIMEOUT);
+                idle.as_mut().reset(Instant::now() + idle_timeout);
             }
             received = socket.recv_from(&mut packet), if local.is_none() => {
                 let (size, _) = match received {
@@ -288,7 +322,7 @@ async fn bridge_flow_socket(
                     continue;
                 }
                 flow.send(packet[..size].to_vec()).map_err(|error| anyhow::anyhow!(error)).context("send target UDP packet to kixel")?;
-                idle.as_mut().reset(Instant::now() + UDP_IDLE_TIMEOUT);
+                idle.as_mut().reset(Instant::now() + idle_timeout);
             }
             received = async {
                 match local.as_mut() {
@@ -300,7 +334,7 @@ async fn bridge_flow_socket(
                 if let Some((client, _)) = local.as_ref() {
                     send_to_flow(&flow, &received, max, *client)?;
                 }
-                idle.as_mut().reset(Instant::now() + UDP_IDLE_TIMEOUT);
+                idle.as_mut().reset(Instant::now() + idle_timeout);
             }
             _ = &mut idle => return Ok(()),
         }
@@ -366,5 +400,61 @@ mod test {
             .is_err(),
             "oversized packet reached the flow"
         );
+    }
+
+    #[tokio::test]
+    async fn idle_flow_is_evicted_without_local_traffic() {
+        kio::clock::host_time();
+        let (switch, timers) = kixel_net::datagram::Switch::new(None, kio::clock::now());
+        tokio::spawn(timers.run());
+        let path = moq_net::Path::new("idle").expect("path");
+        let acceptor = switch
+            .accept(kixel_net::stream::Claim::new(path.clone()))
+            .expect("claim");
+        let mut dialing = kio::wait(|waiter| {
+            switch.poll_dial(
+                &kixel_net::stream::Dial::new(path.clone()).with_protocol("udp"),
+                waiter,
+            )
+        })
+        .await
+        .expect("dial");
+        let incoming = acceptor.accept().await;
+        let accepted = incoming.accept();
+        let dialed = kio::wait(|waiter| dialing.poll_accepted(waiter))
+            .await
+            .expect("accepted");
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
+        bridge_flow_socket(dialed, socket, None, Duration::from_millis(1))
+            .await
+            .expect("idle flow closes cleanly");
+        drop(accepted);
+    }
+
+    #[test]
+    fn session_table_caps_clients_and_reclaims_closed_flows() {
+        let mut sessions = Sessions::new();
+        let mut closed = Vec::new();
+        for port in 0..UDP_MAX_SESSIONS {
+            let (send, _receive) = mpsc::channel(UDP_SESSION_QUEUE);
+            let done = Arc::new(AtomicBool::new(false));
+            closed.push(done.clone());
+            assert!(sessions.insert(
+                SocketAddr::from(([127, 0, 0, 1], port as u16)),
+                Session { send, closed: done },
+            ));
+        }
+        assert_eq!(sessions.len(), UDP_MAX_SESSIONS);
+        let (send, _receive) = mpsc::channel(UDP_SESSION_QUEUE);
+        assert!(!sessions.insert(
+            SocketAddr::from(([127, 0, 0, 1], 65_535)),
+            Session {
+                send,
+                closed: Arc::new(AtomicBool::new(false)),
+            },
+        ));
+        closed[0].store(true, Ordering::Release);
+        sessions.retain_open();
+        assert_eq!(sessions.len(), UDP_MAX_SESSIONS - 1);
     }
 }

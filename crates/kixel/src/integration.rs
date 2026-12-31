@@ -323,6 +323,47 @@ async fn wait_for_refused_tunnel(node: &RunningNode, path: &str) {
     assert!(saw_refusal, "scope refusal did not return a refusal");
 }
 
+async fn wait_for_refused_flow(node: &RunningNode, path: &str) {
+    let path = KixelPath::new(path).expect("refusal path");
+    let flows = node.flows.clone().expect("kixel enabled");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut saw_refusal = false;
+    while tokio::time::Instant::now() < deadline {
+        let dial = kixel_net::stream::Dial::new(path.clone()).with_protocol("udp");
+        match flows.dial(dial, None).await {
+            Ok(mut dialing) => match kio::wait(|waiter| dialing.poll_accepted(waiter)).await {
+                Ok(_) => panic!("scope refusal unexpectedly opened a UDP flow"),
+                Err(kixel_net::stream::Error::Refused(code)) => {
+                    assert!(
+                        matches!(
+                            code,
+                            kixel_net::stream::RefuseCode::UNROUTABLE
+                                | kixel_net::stream::RefuseCode::UNAUTHORIZED
+                        ),
+                        "unexpected UDP refusal code {code:?}"
+                    );
+                    saw_refusal = true;
+                }
+                Err(error) => panic!("UDP scope refusal failed unexpectedly: {error}"),
+            },
+            Err(kixel_net::stream::Error::Refused(code)) => {
+                assert!(
+                    matches!(
+                        code,
+                        kixel_net::stream::RefuseCode::UNROUTABLE
+                            | kixel_net::stream::RefuseCode::UNAUTHORIZED
+                    ),
+                    "unexpected UDP refusal code {code:?}"
+                );
+                saw_refusal = true;
+            }
+            Err(error) => panic!("UDP scope refusal failed unexpectedly: {error}"),
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(saw_refusal, "UDP scope refusal did not return a refusal");
+}
+
 async fn stop_node(node: RunningNode) {
     node.trigger.start();
     node.relay
@@ -1952,4 +1993,184 @@ async fn udp_proxy_crosses_an_embedded_kixel_relay_hop() {
     stop_node(edge).await;
     stop_node(middle).await;
     stop_node(local).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_proxy_refuses_a_peer_without_inbound_dial_scope() {
+    moq_tokio::crypto::install_default();
+    kio::clock::host_time();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mesh = mesh_files(dir.path());
+    let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
+    let auth_key = dir.path().join("auth.jwk");
+    signing
+        .verifying()
+        .expect("verifying key")
+        .to_file(&auth_key)
+        .expect("write auth key");
+
+    let path = "udp-refuse-inbound";
+    let ready_path = "udp-ready-inbound";
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind UDP target");
+    let target_addr = target.local_addr().expect("target address");
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_task = target_hits.clone();
+    let target_task = tokio::spawn(async move {
+        let mut packet = [0_u8; 65_535];
+        loop {
+            let (size, source) = target
+                .recv_from(&mut packet)
+                .await
+                .expect("receive target packet");
+            target_hits_task.fetch_add(1, Ordering::Relaxed);
+            target
+                .send_to(&packet[..size], source)
+                .await
+                .expect("echo target packet");
+        }
+    });
+
+    let local_identity = mesh.nodes.get("local").expect("local identity");
+    let edge_identity = mesh.nodes.get("edge").expect("edge identity");
+    let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
+    for path in [path, ready_path] {
+        local_cli.expose.push(super::ExposeMapping {
+            path: path.into(),
+            target: format!("udp://{target_addr}"),
+        });
+    }
+    let mut local_config = local_cli.resolve().expect("resolve UDP expose node");
+    let mut local_peer = peer_admission("edge", &edge_identity.hash);
+    local_peer.root = None;
+    local_peer.dial = prefixes(&[ready_path]);
+    local_peer.accept = prefixes(&[ready_path]);
+    local_config.policy.peers.push(local_peer);
+    let local = start_node(local_config).await;
+
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("probe UDP bind address");
+    let bind_addr = probe.local_addr().expect("probe address");
+    drop(probe);
+    let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
+    edge_cli.peers.push(super::Endpoint {
+        url: format!("moql://localhost:{}/", local.cluster.port()),
+        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
+        dial: super::PrefixInput::Many(vec![path.into(), ready_path.into()]),
+        accept: super::PrefixInput::Many(vec![path.into(), ready_path.into()]),
+        ..Default::default()
+    });
+    edge_cli.dial.push(super::DialMapping {
+        path: path.into(),
+        bind: format!("udp://{bind_addr}"),
+    });
+    let mut edge_config = edge_cli.resolve().expect("resolve UDP dial node");
+    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
+    edge_peer.root = None;
+    edge_config.policy.peers.push(edge_peer);
+    let edge = start_node(edge_config).await;
+    wait_for_peer(&edge).await;
+    wait_for_flow(&edge, ready_path).await;
+    wait_for_refused_flow(&edge, path).await;
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind UDP client");
+    client
+        .send_to(b"must be refused", bind_addr)
+        .await
+        .expect("send refused UDP packet");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        target_hits.load(Ordering::Relaxed),
+        0,
+        "refused UDP reached target"
+    );
+
+    stop_node(edge).await;
+    stop_node(local).await;
+    target_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
+    moq_tokio::crypto::install_default();
+    kio::clock::host_time();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mesh = mesh_files(dir.path());
+    let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
+    let auth_key = dir.path().join("auth.jwk");
+    signing
+        .verifying()
+        .expect("verifying key")
+        .to_file(&auth_key)
+        .expect("write auth key");
+
+    let path = "udp-default-scope";
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind UDP target");
+    let target_addr = target.local_addr().expect("target address");
+    let (target_hit, target_seen) = tokio::sync::oneshot::channel();
+    let target_task = tokio::spawn(async move {
+        let mut packet = [0_u8; 65_535];
+        let (_, source) = target
+            .recv_from(&mut packet)
+            .await
+            .expect("receive target packet");
+        let _ = target.send_to(&packet, source).await;
+        let _ = target_hit.send(());
+    });
+
+    let local_identity = mesh.nodes.get("local").expect("local identity");
+    let edge_identity = mesh.nodes.get("edge").expect("edge identity");
+    let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("probe UDP bind address");
+    let bind_addr = probe.local_addr().expect("probe address");
+    drop(probe);
+    edge_cli.dial.push(super::DialMapping {
+        path: path.into(),
+        bind: format!("udp://{bind_addr}"),
+    });
+    let mut edge_config = edge_cli.resolve().expect("resolve UDP dial node");
+    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
+    edge_peer.root = None;
+    edge_config.policy.peers.push(edge_peer);
+    let edge = start_node(edge_config).await;
+
+    let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
+    local_cli.expose.push(super::ExposeMapping {
+        path: path.into(),
+        target: format!("udp://{target_addr}"),
+    });
+    local_cli.peers.push(super::Endpoint {
+        url: format!("moql://localhost:{}/", edge.cluster.port()),
+        cert_hashes: vec![super::CertificateHash::Text(edge_identity.hash.clone())],
+        ..Default::default()
+    });
+    let local = start_node(local_cli.resolve().expect("resolve UDP expose node")).await;
+    wait_for_peer(&local).await;
+    wait_for_refused_flow(&edge, path).await;
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind UDP client");
+    client
+        .send_to(b"must be refused", bind_addr)
+        .await
+        .expect("send refused UDP packet");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), target_seen)
+            .await
+            .is_err(),
+        "default outbound scope reached target"
+    );
+
+    stop_node(local).await;
+    stop_node(edge).await;
+    target_task.abort();
 }
