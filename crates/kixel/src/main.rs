@@ -734,7 +734,7 @@ async fn main() -> Result<()> {
 mod test {
     use super::*;
 
-    fn prefixes(values: &[&str]) -> moq_net::Prefixes {
+    pub(crate) fn prefixes(values: &[&str]) -> moq_net::Prefixes {
         values.iter().map(|value| value.parse().unwrap()).collect()
     }
 
@@ -750,7 +750,7 @@ mod test {
         }
     }
 
-    fn tls_request(leaf: &str, chain: &[&str]) -> moq_auth::Request {
+    pub(crate) fn tls_request(leaf: &str, chain: &[&str]) -> moq_auth::Request {
         let mut request = moq_auth::Request::new("test", moq_auth::Transport::Quic, "/tenant-a");
         let mut peer = moq_auth::Peer::new("edge-a", leaf);
         peer.chain = chain.iter().map(|hash| (*hash).into()).collect();
@@ -876,3 +876,7 @@ mod test {
         assert_eq!(peer.accept(), Some(&moq_net::Prefixes::new()));
     }
 }
+
+#[cfg(test)]
+#[path = "integration.rs"]
+mod integration;
