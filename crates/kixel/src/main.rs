@@ -339,9 +339,7 @@ impl Cli {
                 .trim_matches('/')
                 .to_owned();
             let local_root = endpoint.root.clone().unwrap_or(url_root);
-            if let Some(token_root) = root_from_token
-                .as_deref()
-                .filter(|root| !root.is_empty())
+            if let Some(token_root) = root_from_token.as_deref().filter(|root| !root.is_empty())
                 && !local_root.is_empty()
             {
                 let token_root = token_root
