@@ -33,13 +33,20 @@ async fn publish_and_subscribe(token_path: PathBuf) -> Result<()> {
 
     let publisher = moq_tokio::origin::spawn();
     let route = publisher.route("cam", Default::default())?;
-    let track = route.broadcast().create_track(
-        "video",
-        Info::default().with_timescale(moq_net::Timescale::MILLI).with_max_age(None),
-    ).context("create video track")?;
+    let track = route
+        .broadcast()
+        .create_track(
+            "video",
+            Info::default()
+                .with_timescale(moq_net::Timescale::MILLI)
+                .with_max_age(None),
+        )
+        .context("create video track")?;
     let publisher_session = tokio::time::timeout(
         Duration::from_secs(10),
-        client(&token)?.with_publisher(publisher.consume()).connect(url.clone()),
+        client(&token)?
+            .with_publisher(publisher.consume())
+            .connect(url.clone()),
     )
     .await
     .context("publisher connection timed out")??;
@@ -53,7 +60,9 @@ async fn publish_and_subscribe(token_path: PathBuf) -> Result<()> {
     let subscriber = moq_tokio::origin::spawn();
     let subscriber_session = tokio::time::timeout(
         Duration::from_secs(10),
-        client(&token)?.with_subscriber(subscriber.clone()).connect(url),
+        client(&token)?
+            .with_subscriber(subscriber.clone())
+            .connect(url),
     )
     .await
     .context("subscriber connection timed out")??;
@@ -63,7 +72,10 @@ async fn publish_and_subscribe(token_path: PathBuf) -> Result<()> {
         .await
         .context("subscriber receive timed out")??
         .context("publisher did not send a group")?;
-    let frame = group.read_frame().await?.context("publisher sent no frame")?;
+    let frame = group
+        .read_frame()
+        .await?
+        .context("publisher sent no frame")?;
     if frame.payload.as_ref() != b"nixos-service-check" {
         bail!("subscriber received an unexpected frame");
     }
@@ -78,15 +90,16 @@ async fn main() -> Result<()> {
     match args.next().as_deref().and_then(|arg| arg.to_str()) {
         Some("prepare") => {
             prepare(
-                args.next().context("prepare needs a public JWK path")?.into(),
+                args.next()
+                    .context("prepare needs a public JWK path")?
+                    .into(),
                 args.next().context("prepare needs a token path")?.into(),
             )
             .await
         }
-        Some("run") => publish_and_subscribe(
-            args.next().context("run needs a token path")?.into(),
-        )
-        .await,
+        Some("run") => {
+            publish_and_subscribe(args.next().context("run needs a token path")?.into()).await
+        }
         _ => bail!("usage: kixel-test-client prepare PUBLIC.JWK TOKEN.JWT | run TOKEN.JWT"),
     }
 }
