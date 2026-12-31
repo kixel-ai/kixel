@@ -26,7 +26,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check lints
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy --package kixel --bins -- -D warnings
       - name: Run tests
         run: cargo test --workspace --all-features
       - name: Run release signing smoke test

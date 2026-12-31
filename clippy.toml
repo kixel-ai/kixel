@@ -1,0 +1,4 @@
+disallowed-methods = [
+  { path = "moq_relay::test_config", reason = "exercise real kixel nodes through Cli::resolve() instead of stubbed moq_relay::test_config()", allow-invalid = true },
+  { path = "moq_relay::test_relay", reason = "exercise real kixel nodes through Cli::resolve() instead of stubbed moq_relay::test_relay()", allow-invalid = true },
+]
