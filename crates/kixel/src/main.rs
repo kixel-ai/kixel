@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod policy;
 mod proxy;
+mod udp;
 
 use anyhow::{Context, Result};
 
@@ -156,9 +157,17 @@ mod test {
         let error = option.resolve().err().unwrap().to_string();
         assert!(error.contains("not loopback"));
 
+        let udp_option = Cli::parse([OsString::from("--dial=udp://0.0.0.0:2222=ssh")]).unwrap();
+        let error = udp_option.resolve().err().unwrap().to_string();
+        assert!(error.contains("not loopback"));
+
         let path =
             std::env::temp_dir().join(format!("kixel-loopback-config-{}", std::process::id()));
-        std::fs::write(&path, "[[dial]]\npath = \"ssh\"\nbind = \"0.0.0.0:2222\"\n").unwrap();
+        std::fs::write(
+            &path,
+            "[[dial]]\npath = \"ssh\"\nbind = \"0.0.0.0:2222\"\nprotocol = \"udp\"\n",
+        )
+        .unwrap();
         let config = Cli {
             config: Some(path.clone()),
             ..Default::default()

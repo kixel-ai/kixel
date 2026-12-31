@@ -250,18 +250,31 @@ pub(crate) async fn spawn_proxies(proxy: &ProxyConfig, relay: &moq_relay::Relay)
         .kixel()
         .context("kixel tunnels are not enabled")?
         .tunnels();
+    let flows = relay
+        .cluster()
+        .kixel()
+        .context("kixel flows are not enabled")?
+        .flows();
     for mapping in proxy.expose.clone() {
-        let runtime = prepare_expose(mapping, tunnels.clone())?;
-        tokio::spawn(async move { run_expose(runtime).await });
+        if crate::udp::is_udp(None, &mapping.target)? {
+            crate::udp::spawn_expose(mapping, flows.clone())?;
+        } else {
+            let runtime = prepare_expose(mapping, tunnels.clone())?;
+            tokio::spawn(async move { run_expose(runtime).await });
+        }
     }
     for mapping in proxy.dial.clone() {
-        let runtime = prepare_dial(mapping).await?;
-        let tunnels = tunnels.clone();
-        tokio::spawn(async move {
-            if let Err(error) = run_dial(runtime, tunnels).await {
-                tracing::error!(%error, "TCP dial listener stopped");
-            }
-        });
+        if crate::udp::is_udp(None, &mapping.bind)? {
+            crate::udp::spawn_dial(mapping, flows.clone()).await?;
+        } else {
+            let runtime = prepare_dial(mapping).await?;
+            let tunnels = tunnels.clone();
+            tokio::spawn(async move {
+                if let Err(error) = run_dial(runtime, tunnels).await {
+                    tracing::error!(%error, "TCP dial listener stopped");
+                }
+            });
+        }
     }
     Ok(())
 }
