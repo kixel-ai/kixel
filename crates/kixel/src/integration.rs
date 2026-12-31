@@ -1008,7 +1008,7 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
     moq_tokio::crypto::install_default();
     kio::clock::host_time();
     let node = start_anycast_node().await;
-    let (listener_link, _listener_port, listener_switch) =
+    let (listener_link, listener_port, listener_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, false, true))
             .await
             .expect("listener link");
@@ -1067,11 +1067,13 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
     }
 
     drop(listener);
+    drop(listener_port);
     listener_link.close(CloseCode::NO_ERROR, "failover");
     kio::clock::timeout(Duration::from_secs(10), listener_link.closed())
         .await
         .expect("listener link close timeout");
     drop(listener_link);
+
     let (backup_link, backup_port, backup_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, false, true))
             .await
@@ -1096,18 +1098,19 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         kio::wait(|waiter| producer_switch.poll_listening(&failover_path, false, waiter)),
     )
     .await
-    .expect("failover route sync timeout");
+    .expect("backup failover route sync timeout");
     let offer = push::Offer::new(failover_path, source.name()).with_listener(backup_identity);
-    let publish = kio::clock::timeout(
-        Duration::from_secs(10),
-        kio::wait(|waiter| producer_switch.poll_publish(&offer, &source, waiter)),
-    )
-    .await
-    .expect("failover route publish timeout")
-    .expect("publish failover");
-    let incoming = kio::clock::timeout(Duration::from_secs(10), backup.accept())
+    let publish = kio::wait(|waiter| producer_switch.poll_publish(&offer, &source, waiter))
         .await
-        .expect("backup listener timeout");
+        .expect("publish failover");
+    let incoming = tokio::select! {
+        incoming = kio::clock::timeout(Duration::from_secs(10), backup.accept()) => {
+            incoming.expect("backup listener timeout")
+        }
+        result = kio::clock::timeout(Duration::from_secs(10), publish.closed()) => {
+            panic!("failover publish ended before backup listener: {result:?}")
+        }
+    };
     let mut subscriber = incoming.accept(push::Tune::default());
     let mut group = subscriber
         .recv_group()
