@@ -12,5 +12,6 @@ Enable the pre-push hook once per clone so every push runs `just ci`
 git config core.hooksPath .githooks
 ```
 
-Push from the Nix dev shell (`nix develop`), or with the Rust toolchain, `just`,
-and `quest` on your `PATH`.
+Install [`quest`](https://github.com/kixel-ai/quest/blob/main/SETUP.md) first; the
+Nix dev shell does not include it. Then push from `nix develop`, or with the Rust
+toolchain and `just` on your `PATH`.
