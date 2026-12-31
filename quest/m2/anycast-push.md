@@ -40,7 +40,3 @@ buffers, and grant enforcement, plus `just check`.
 - Maintainer: Confirm the first real `N:1` workload (such as fleet telemetry, metrics ingest, or agent discovery) pulling `PUBLISH`/`LISTEN` once `m1` ships.
   - Keep parked (Recommended) - stay on cache + `1:1` TCP/UDP `DIAL` until a real `N:1` user appears
   - Unblock and build `N:1` anycast exposure - expose `moq-relay`'s push/listen routing on `kixel` nodes
-
-## Required
-
-- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the `kixel` node embedding `moq-relay` (`_kixel`)

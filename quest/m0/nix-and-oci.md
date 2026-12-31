@@ -22,7 +22,7 @@ Decided 2026-12-27 with the maintainer (`/quest-plan`):
   from the first testable release (rejected: deferring Nix/OCI to `m1`/`m2`;
   shipping Cargo-only without Nix).
 - **Split the NixOS service module + VM check into `m1` after
-  [in-network-cache.md](/quest/m1/in-network-cache.md).** ✅ Avoids authoring
+  in-network-cache.md.** ✅ Avoids authoring
   speculative systemd options and a stub VM check before the long-running node
   and `--config` exist (reviewed in PR #1).
 

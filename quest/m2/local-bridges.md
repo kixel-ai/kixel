@@ -43,7 +43,3 @@ Implementation guidance:
 - Maintainer: Which local bridge has the first real deployment pulling it once `m1` ships?
   - Local camera/mic (`kixel-media` on `moq-video`/`moq-audio`) (Recommended) - fastest to dogfood on any laptop or edge box
   - Drop for now - keep `kixel` strictly as cache + proxy until users request a specific bridge
-
-## Required
-
-- [In-network MoQ cache, local fan-out, and static peering](/quest/m1/in-network-cache.md) - provides the local `kixel` node that bridges connect to over MoQ
