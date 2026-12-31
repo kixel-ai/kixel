@@ -68,6 +68,8 @@
             inherit pkgs;
             module = self.nixosModules.default;
             package = self.packages.${system}.kixel;
+            src = self;
+            lockFile = ./Cargo.lock;
           };
         } else {});
     };
