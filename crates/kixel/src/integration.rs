@@ -921,10 +921,25 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         .get("revoked-intermediate")
         .expect("revoked intermediate identity");
 
-    let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
-    local_cli
-        .peers
-        .push(inbound_endpoint("edge", &edge_identity.hash));
+    let local_config_path = dir.path().join("local-inbound.toml");
+    std::fs::write(
+        &local_config_path,
+        format!(
+            "auth_key = {auth_key:?}\nmesh_ca = [{mesh_root:?}]\npeer_cert = {peer_cert:?}\npeer_key = {peer_key:?}\ncluster_listen = \"127.0.0.1:0\"\n\n[listen]\nbind = \"127.0.0.1:0\"\n[listen.tls]\ncert = [{public_cert:?}]\nkey = [{public_key:?}]\n\n[[peer]]\nid = \"edge\"\nroot = \"tenant-a\"\ncert_hashes = [{edge_hash:?}]\n",
+            auth_key = auth_key.display(),
+            mesh_root = mesh.root.display(),
+            peer_cert = local_identity.cert.display(),
+            peer_key = local_identity.key.display(),
+            public_cert = local_identity.public_cert.display(),
+            public_key = local_identity.public_key.display(),
+            edge_hash = edge_identity.hash,
+        ),
+    )
+    .expect("write inbound-only node config");
+    let local_cli = super::Cli {
+        config: Some(local_config_path),
+        ..Default::default()
+    };
     let local_config = local_cli.resolve().expect("resolve local node");
     let local = start_node(local_config).await;
 

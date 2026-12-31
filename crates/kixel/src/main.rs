@@ -114,6 +114,17 @@ mod test {
         assert_eq!(cli.expose[0].path, "echo");
         assert_eq!(cli.dial[0].path, "echo");
         assert!(cli.allow_non_loopback);
+
+        let cli = Cli::parse([
+            OsString::from("dial"),
+            OsString::from("ssh"),
+            OsString::from("--bind=127.0.0.1:2223"),
+            OsString::from("--config"),
+            OsString::from("node.toml"),
+        ])
+        .unwrap();
+        assert_eq!(cli.dial[0].bind, "127.0.0.1:2223");
+        assert_eq!(cli.config, Some(PathBuf::from("node.toml")));
     }
     #[test]
     fn dial_rejects_non_loopback_by_default() {
