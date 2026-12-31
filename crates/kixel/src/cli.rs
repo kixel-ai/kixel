@@ -47,9 +47,27 @@ struct UsageCli {
     /// JWT file for upstream links.
     #[usage(long)]
     token_file: Option<PathBuf>,
-    /// Enable kixel-00-wip tunnels.
+    /// Enable kixel-00-wip tunnels and anycast push/listen routing.
     #[usage(long, default_missing = "true")]
     kixel: Option<String>,
+    /// Maximum pushed tracks per client. Enables kixel unless explicitly disabled.
+    #[usage(long)]
+    kixel_client_pushes: Option<usize>,
+    /// Maximum queued pushed groups per client. Enables kixel unless explicitly disabled.
+    #[usage(long)]
+    kixel_client_push_groups: Option<usize>,
+    /// Maximum pushed bytes buffered per client. Enables kixel unless explicitly disabled.
+    #[usage(long)]
+    kixel_client_push_buffer: Option<String>,
+    /// Maximum pushed tracks per peer. Enables kixel unless explicitly disabled.
+    #[usage(long)]
+    kixel_peer_pushes: Option<usize>,
+    /// Maximum queued pushed groups per peer. Enables kixel unless explicitly disabled.
+    #[usage(long)]
+    kixel_peer_push_groups: Option<usize>,
+    /// Maximum pushed bytes buffered per peer. Enables kixel unless explicitly disabled.
+    #[usage(long)]
+    kixel_peer_push_buffer: Option<String>,
     /// Static upstream relay URL, repeatable.
     #[usage(long)]
     upstream: Vec<String>,
@@ -104,6 +122,12 @@ pub(crate) struct Cli {
     pub(crate) peer_key: Option<PathBuf>,
     pub(crate) token_file: Option<PathBuf>,
     pub(crate) kixel: Option<bool>,
+    pub(crate) kixel_client_pushes: Option<usize>,
+    pub(crate) kixel_client_push_groups: Option<usize>,
+    pub(crate) kixel_client_push_buffer: Option<String>,
+    pub(crate) kixel_peer_pushes: Option<usize>,
+    pub(crate) kixel_peer_push_groups: Option<usize>,
+    pub(crate) kixel_peer_push_buffer: Option<String>,
     pub(crate) upstreams: Vec<Endpoint>,
     pub(crate) peers: Vec<Endpoint>,
     pub(crate) revoked_certs: BTreeSet<String>,
@@ -273,6 +297,12 @@ impl UsageCli {
                 .kixel
                 .map(|value| crate::config::parse_bool(&value))
                 .transpose()?,
+            kixel_client_pushes: self.kixel_client_pushes,
+            kixel_client_push_groups: self.kixel_client_push_groups,
+            kixel_client_push_buffer: self.kixel_client_push_buffer,
+            kixel_peer_pushes: self.kixel_peer_pushes,
+            kixel_peer_push_groups: self.kixel_peer_push_groups,
+            kixel_peer_push_buffer: self.kixel_peer_push_buffer,
             upstreams: self
                 .upstream
                 .into_iter()

@@ -62,15 +62,18 @@ Implementation guidance:
        `kixel.enabled` switch) set true only when `kixel.ai` and the node run a
        compatible `kixel-00-wip` wire revision and tunnels/pushes are enabled.
      - `upstreams`: ordered list of `kixel.ai` relay entries, each with
-       `{ url, token, root, dial, accept }`:
+       `{ url, token, root, dial, accept, push, listen }`:
        - Always configured with `Peer::with_upstream(true)` (preventing
          upstream-to-upstream transit), explicit `root`, and its own narrowly
          scoped `moq-auth` `token` (`Peer::with_token`). When `kixel == true`,
-         explicitly pass `Peer::with_dial` and `Peer::with_accept` (defaulting
-         to empty = none); when `kixel == false`, omit both so
-         `Cluster::connect` stays on standard `moq-lite`.
+         explicitly pass `Peer::with_dial`, `Peer::with_accept`,
+         `Peer::with_push`, and `Peer::with_listen` (defaulting to empty =
+         none); when `kixel == false`, omit all four. A node rejects
+         contradictory non-empty push/listen scopes instead of silently
+         changing transport mode, so `Cluster::connect` stays on standard
+         `moq-lite`.
      - `peers`: local/private peer entries (no STUN), each with
-       `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept }`:
+       `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept, push, listen }`:
        - Authenticated mutually via `[cluster.listen]` / `[connect.tls]` mTLS
          under `mesh_ca` (no per-peer JWTs).
        - **Outbound leaf pinning (`Peer::with_fingerprints`,
@@ -163,5 +166,5 @@ covering all cases above, plus `just check`.
 
 ## Waiting
 
-- kixel.ai: publish and deploy the node control endpoint (CSR signing under a per-site/LAN mesh CA accepting **only private IP SANs**, never DNS names, and rejecting any IP already advertised by another currently connected node in the same site/LAN; live snapshot carrying the node's own `id`, `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept }` where each uplink `token` grants `publish` for `.kixel/node/<id>` in addition to any configured publish scopes, per-peer `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept }`, and `revoked_certs` — dropping affected leaves from `cert_hashes` on intermediate revocation), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
+- kixel.ai: publish and deploy the node control endpoint (CSR signing under a per-site/LAN mesh CA accepting **only private IP SANs**, never DNS names, and rejecting any IP already advertised by another currently connected node in the same site/LAN; live snapshot carrying the node's own `id`, `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept, push, listen }` where each uplink `token` grants `publish` for `.kixel/node/<id>` in addition to any configured publish scopes, per-peer `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept, push, listen }`, and `revoked_certs` — dropping affected leaves from `cert_hashes` on intermediate revocation), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
 - moq-dev/moq: [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) lands `Peer::with_fingerprints` on `moq_relay::cluster::Peer` (supporting 1+ allowed SHA-256 leaf hashes, updating the allowed set in place on a live dial without redialing, and closing the live link immediately if and only if the server's presented leaf is no longer in the set). Check: `Peer::with_fingerprints` with in-place pin updates and immediate close on presented-leaf removal exists on `moq-dev/moq` `main`.
