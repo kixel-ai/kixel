@@ -108,7 +108,7 @@ async fn connect_target(target: &str) -> Result<UdpSocket> {
         .await
         .with_context(|| format!("resolve UDP expose target {target}"))?;
     let mut last_error = None;
-    while let Some(address) = addresses.next() {
+    for address in addresses {
         let bind = if address.is_ipv6() {
             "[::]:0"
         } else {
