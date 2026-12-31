@@ -1864,7 +1864,10 @@ async fn udp_proxy_crosses_an_embedded_kixel_relay_hop() {
     let target_addr = target.local_addr().expect("target address");
     let target_task = tokio::spawn(async move {
         let mut packet = [0_u8; 65_535];
-        let (size, source) = target.recv_from(&mut packet).await.expect("receive target packet");
+        let (size, source) = target
+            .recv_from(&mut packet)
+            .await
+            .expect("receive target packet");
         target
             .send_to(&packet[..size], source)
             .await
