@@ -206,6 +206,7 @@ struct RunningNode {
     admissions: tokio::task::JoinHandle<()>,
     peers: moq_relay::cluster::Peers,
     tunnels: Option<moq_relay::kixel::Tunnels>,
+    flows: Option<moq_relay::kixel::Flows>,
 }
 
 async fn start_node(config: super::NodeConfig) -> RunningNode {
@@ -223,6 +224,7 @@ async fn start_node(config: super::NodeConfig) -> RunningNode {
         .cluster()
         .kixel()
         .map(moq_relay::kixel::Kixel::tunnels);
+    let flows = relay.cluster().kixel().map(moq_relay::kixel::Kixel::flows);
     super::spawn_proxies(&config.proxy, &relay)
         .await
         .expect("start TCP proxies");
@@ -238,6 +240,7 @@ async fn start_node(config: super::NodeConfig) -> RunningNode {
         admissions: admissions_task,
         peers,
         tunnels,
+        flows,
     }
 }
 
@@ -264,6 +267,31 @@ async fn wait_for_tunnel(node: &RunningNode, path: &str) {
     })
     .await
     .expect("tunnel route timeout");
+}
+
+async fn wait_for_flow(node: &RunningNode, path: &str) {
+    let path = KixelPath::new(path).expect("readiness path");
+    let flows = node.flows.clone().expect("kixel enabled");
+    kio::clock::timeout(Duration::from_secs(10), async {
+        loop {
+            let dial = kixel_net::stream::Dial::new(path.clone()).with_protocol("udp");
+            match flows.dial(dial, None).await {
+                Ok(mut dialing) => match kio::wait(|waiter| dialing.poll_accepted(waiter)).await {
+                    Ok(flow) => {
+                        drop(flow);
+                        return;
+                    }
+                    Err(kixel_net::stream::Error::Refused(_)) => {}
+                    Err(error) => panic!("readiness flow failed: {error}"),
+                },
+                Err(kixel_net::stream::Error::Refused(_)) => {}
+                Err(error) => panic!("readiness flow dial failed: {error}"),
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("flow route timeout");
 }
 
 async fn wait_for_refused_tunnel(node: &RunningNode, path: &str) {
@@ -1705,5 +1733,112 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
 
     stop_node(edge).await;
     stop_node(middle).await;
+    stop_node(local).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_proxy_crosses_two_mtls_kixel_nodes() {
+    moq_tokio::crypto::install_default();
+    kio::clock::host_time();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mesh = mesh_files(dir.path());
+    let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
+    let auth_key = dir.path().join("auth.jwk");
+    signing
+        .verifying()
+        .expect("verifying key")
+        .to_file(&auth_key)
+        .expect("write auth key");
+
+    let path = "udp";
+    let target = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind UDP target");
+    let target_addr = target.local_addr().expect("target address");
+    let target_task = tokio::spawn(async move {
+        let mut packet = [0_u8; 65_535];
+        for _ in 0..2 {
+            let (size, source) = target
+                .recv_from(&mut packet)
+                .await
+                .expect("receive target packet");
+            target
+                .send_to(&packet[..size], source)
+                .await
+                .expect("echo target packet");
+        }
+    });
+
+    let local_identity = mesh.nodes.get("local").expect("local identity");
+    let edge_identity = mesh.nodes.get("edge").expect("edge identity");
+    let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
+    local_cli.expose.push(super::ExposeMapping {
+        path: path.into(),
+        target: format!("udp://{target_addr}"),
+    });
+    let mut local_config = local_cli.resolve().expect("resolve UDP expose node");
+    let mut local_peer = tunnel_peer_admission("edge", &edge_identity.hash, path);
+    local_peer.root = None;
+    local_config.policy.peers.push(local_peer);
+    let local = start_node(local_config).await;
+
+    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("probe UDP bind address");
+    let bind_addr = probe.local_addr().expect("probe address");
+    drop(probe);
+    let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
+    edge_cli.peers.push(super::Endpoint {
+        url: format!("moql://localhost:{}/", local.cluster.port()),
+        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
+        dial: super::PrefixInput::One(path.into()),
+        accept: super::PrefixInput::One(path.into()),
+        ..Default::default()
+    });
+    edge_cli.dial.push(super::DialMapping {
+        path: path.into(),
+        bind: format!("udp://{bind_addr}"),
+    });
+    let mut edge_config = edge_cli.resolve().expect("resolve UDP dial node");
+    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
+    edge_peer.root = None;
+    edge_config.policy.peers.push(edge_peer);
+    let edge = start_node(edge_config).await;
+    wait_for_peer(&edge).await;
+    wait_for_flow(&edge, path).await;
+
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind UDP client");
+    let other_client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind second UDP client");
+    let payload = b"udp across kixel";
+    let other_payload = b"second client stays isolated";
+    client
+        .send_to(payload, bind_addr)
+        .await
+        .expect("send UDP proxy packet");
+    other_client
+        .send_to(other_payload, bind_addr)
+        .await
+        .expect("send second UDP proxy packet");
+    let mut received = [0_u8; 128];
+    let (size, _) = tokio::time::timeout(Duration::from_secs(10), client.recv_from(&mut received))
+        .await
+        .expect("UDP proxy response timeout")
+        .expect("receive UDP proxy response");
+    assert_eq!(&received[..size], payload);
+    let (size, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        other_client.recv_from(&mut received),
+    )
+    .await
+    .expect("second UDP proxy response timeout")
+    .expect("receive second UDP proxy response");
+    assert_eq!(&received[..size], other_payload);
+
+    target_task.await.expect("target task");
+    stop_node(edge).await;
     stop_node(local).await;
 }

@@ -14,6 +14,8 @@ use moq_net::transport::poll::{RecvStream as _, SendStream as _};
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod udp;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LOCAL_COST: u64 = 1;
 const UPSTREAM_COST: u64 = 2;
@@ -146,6 +148,8 @@ struct ExposeMappingFile {
     path: String,
     #[serde(alias = "host")]
     target: String,
+    #[serde(default)]
+    protocol: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -153,6 +157,8 @@ struct ExposeMappingFile {
 struct DialMappingFile {
     path: String,
     bind: String,
+    #[serde(default)]
+    protocol: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -361,11 +367,13 @@ impl Cli {
             .extend(self.expose.into_iter().map(|mapping| ExposeMappingFile {
                 path: mapping.path,
                 target: mapping.target,
+                protocol: None,
             }));
         file.dial
             .extend(self.dial.into_iter().map(|mapping| DialMappingFile {
                 path: mapping.path,
                 bind: mapping.bind,
+                protocol: None,
             }));
         if !self.upstreams.is_empty() {
             file.upstream.extend(
@@ -401,19 +409,27 @@ impl Cli {
             expose: file
                 .expose
                 .iter()
-                .map(|mapping| ExposeMapping {
-                    path: mapping.path.clone(),
-                    target: mapping.target.clone(),
+                .map(|mapping| {
+                    udp::with_protocol(mapping.target.clone(), mapping.protocol.as_deref()).map(
+                        |target| ExposeMapping {
+                            path: mapping.path.clone(),
+                            target,
+                        },
+                    )
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             dial: file
                 .dial
                 .iter()
-                .map(|mapping| DialMapping {
-                    path: mapping.path.clone(),
-                    bind: mapping.bind.clone(),
+                .map(|mapping| {
+                    udp::with_protocol(mapping.bind.clone(), mapping.protocol.as_deref()).map(
+                        |bind| DialMapping {
+                            path: mapping.path.clone(),
+                            bind,
+                        },
+                    )
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             allow_non_loopback: file.allow_non_loopback,
         };
         for mapping in &proxy.expose {
@@ -426,8 +442,7 @@ impl Cli {
             ensure!(!mapping.path.is_empty(), "proxy path cannot be empty");
             moq_net::Path::new(&mapping.path)
                 .with_context(|| format!("invalid proxy path {:?}", mapping.path))?;
-            let bind: std::net::SocketAddr = mapping
-                .bind
+            let bind: std::net::SocketAddr = udp::address(&mapping.bind)
                 .parse()
                 .with_context(|| format!("invalid dial bind address {:?}", mapping.bind))?;
             ensure!(
@@ -730,8 +745,7 @@ struct DialRuntime {
 }
 
 async fn prepare_dial(mapping: DialMapping) -> Result<DialRuntime> {
-    let bind: std::net::SocketAddr = mapping
-        .bind
+    let bind: std::net::SocketAddr = udp::address(&mapping.bind)
         .parse()
         .with_context(|| format!("invalid dial bind address {:?}", mapping.bind))?;
     let listener = tokio::net::TcpListener::bind(bind)
@@ -821,18 +835,31 @@ async fn spawn_proxies(proxy: &ProxyConfig, relay: &moq_relay::Relay) -> Result<
         .kixel()
         .context("kixel tunnels are not enabled")?
         .tunnels();
+    let flows = relay
+        .cluster()
+        .kixel()
+        .context("kixel flows are not enabled")?
+        .flows();
     for mapping in proxy.expose.clone() {
-        let runtime = prepare_expose(mapping, tunnels.clone())?;
-        tokio::spawn(async move { run_expose(runtime).await });
+        if udp::is_udp(None, &mapping.target)? {
+            udp::spawn_expose(mapping, flows.clone())?;
+        } else {
+            let runtime = prepare_expose(mapping, tunnels.clone())?;
+            tokio::spawn(async move { run_expose(runtime).await });
+        }
     }
     for mapping in proxy.dial.clone() {
-        let runtime = prepare_dial(mapping).await?;
-        let tunnels = tunnels.clone();
-        tokio::spawn(async move {
-            if let Err(error) = run_dial(runtime, tunnels).await {
-                tracing::error!(%error, "TCP dial listener stopped");
-            }
-        });
+        if udp::is_udp(None, &mapping.bind)? {
+            udp::spawn_dial(mapping, flows.clone()).await?;
+        } else {
+            let runtime = prepare_dial(mapping).await?;
+            let tunnels = tunnels.clone();
+            tokio::spawn(async move {
+                if let Err(error) = run_dial(runtime, tunnels).await {
+                    tracing::error!(%error, "TCP dial listener stopped");
+                }
+            });
+        }
     }
     Ok(())
 }
@@ -1279,9 +1306,38 @@ mod test {
         let error = option.resolve().err().unwrap().to_string();
         assert!(error.contains("not loopback"));
 
+        let command = Cli::parse([
+            OsString::from("dial"),
+            OsString::from("udp-path"),
+            OsString::from("--bind"),
+            OsString::from("udp://0.0.0.0:2222"),
+        ])
+        .unwrap();
+        let error = command.resolve().err().unwrap().to_string();
+        assert!(error.contains("not loopback"));
+
+        let option = Cli::parse([OsString::from("--dial=udp://0.0.0.0:2222=udp-path")]).unwrap();
+        let error = option.resolve().err().unwrap().to_string();
+        assert!(error.contains("not loopback"));
+
         let path =
             std::env::temp_dir().join(format!("kixel-loopback-config-{}", std::process::id()));
         std::fs::write(&path, "[[dial]]\npath = \"ssh\"\nbind = \"0.0.0.0:2222\"\n").unwrap();
+        let config = Cli {
+            config: Some(path.clone()),
+            ..Default::default()
+        };
+        let error = config.resolve().err().unwrap().to_string();
+        std::fs::remove_file(path).unwrap();
+        assert!(error.contains("not loopback"));
+
+        let path =
+            std::env::temp_dir().join(format!("kixel-udp-loopback-config-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            "[[dial]]\npath = \"udp-path\"\nbind = \"0.0.0.0:2222\"\nprotocol = \"udp\"\n",
+        )
+        .unwrap();
         let config = Cli {
             config: Some(path.clone()),
             ..Default::default()
@@ -1302,6 +1358,20 @@ mod test {
         std::fs::remove_file(path).unwrap();
         assert_eq!(settings.dial[0].path, "ssh");
         assert_eq!(settings.dial[0].bind, "127.0.0.1:2222");
+    }
+
+    #[test]
+    fn udp_protocol_is_loaded_for_expose_and_dial_mappings() {
+        let path = std::env::temp_dir().join(format!("kixel-udp-config-{}", std::process::id()));
+        std::fs::write(
+            &path,
+            "[[expose]]\npath = \"udp-path\"\ntarget = \"127.0.0.1:2222\"\nprotocol = \"udp\"\n[[dial]]\npath = \"udp-path\"\nbind = \"127.0.0.1:2223\"\nprotocol = \"udp\"\n",
+        )
+        .unwrap();
+        let (_, settings) = load_file(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(settings.expose[0].protocol.as_deref(), Some("udp"));
+        assert_eq!(settings.dial[0].protocol.as_deref(), Some("udp"));
     }
     #[test]
     fn public_listener_never_reuses_mesh_identity() {
