@@ -832,6 +832,16 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         .policy
         .revoked_certs
         .insert(mesh.intermediate_hash.clone());
+    // List the revoked leaves as peers so their refusals prove revocation,
+    // rather than merely the unlisted-leaf policy.
+    edge_config
+        .policy
+        .peers
+        .push(peer_admission("revoked", &revoked_identity.hash));
+    edge_config.policy.peers.push(peer_admission(
+        "revoked-intermediate",
+        &revoked_intermediate.hash,
+    ));
     let edge = start_node(edge_config).await;
 
     // TLS rejects a client signed by another CA before admission sees it.
@@ -870,6 +880,10 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
             .is_err(),
         "unlisted leaf is rejected by in-process admission"
     );
+    let listed = connect_cluster(&mesh.root, local_identity, edge.cluster)
+        .await
+        .expect("listed, unrevoked leaf is admitted");
+    drop(listed);
     assert!(
         connect_cluster(&mesh.root, revoked_identity, edge.cluster)
             .await
@@ -981,9 +995,10 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         "the cheaper local mTLS route replaces the upstream route"
     );
 
-    let (_, _, mut viewer) = connect_viewer(&mesh.root, &jwt, edge.public)
-        .await
-        .expect("connect local viewer");
+    let (_viewer_session, _viewer_origin, mut viewer) =
+        connect_viewer(&mesh.root, &jwt, edge.public)
+            .await
+            .expect("connect local viewer");
     let mut group = viewer
         .recv_group()
         .await
