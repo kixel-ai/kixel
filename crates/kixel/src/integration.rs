@@ -960,7 +960,7 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         producers.push((link, source, _finished));
     }
 
-    let (backup_link, _backup_port, backup_switch) =
+    let (backup_link, backup_port, backup_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, false, true))
             .await
             .expect("backup listener link");
@@ -969,8 +969,17 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
             moq_net::Path::new("ingest").expect("backup path"),
         ))
         .expect("backup claim");
+    kio::clock::timeout(
+        Duration::from_secs(10),
+        kio::wait(|waiter| backup_port.poll_synced(waiter)),
+    )
+        .await
+        .expect("backup listener sync timeout");
     drop(listener);
     listener_link.close(CloseCode::NO_ERROR, "failover");
+    kio::clock::timeout(Duration::from_secs(10), listener_link.closed())
+        .await
+        .expect("listener link close timeout");
     drop(listener_link);
     let (producer_link, producer_port, _producer_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, true, false))
@@ -1068,6 +1077,14 @@ async fn anycast_push_buffer_keeps_latest_groups_bounded() {
     let publish = producer_port
         .publish(offer, &source)
         .expect("publish buffered track");
+    let incoming = kio::clock::timeout(Duration::from_secs(10), listener.accept())
+        .await
+        .expect("buffered listener timeout");
+    let mut subscriber = incoming.accept(
+        push::Tune::default()
+            .with_max_delay(None)
+            .with_order(Order::Ascending),
+    );
     for index in 0..8u8 {
         #[allow(deprecated)]
         source
@@ -1081,15 +1098,6 @@ async fn anycast_push_buffer_keeps_latest_groups_bounded() {
     }
     #[allow(deprecated)]
     let _finished = source.clone().finish().expect("finish buffered source");
-
-    let incoming = kio::clock::timeout(Duration::from_secs(10), listener.accept())
-        .await
-        .expect("buffered listener timeout");
-    let mut subscriber = incoming.accept(
-        push::Tune::default()
-            .with_max_delay(None)
-            .with_order(Order::Ascending),
-    );
     let mut seen = Vec::new();
     while let Some(mut group) = subscriber
         .recv_group()
