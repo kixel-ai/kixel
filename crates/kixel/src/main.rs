@@ -54,6 +54,7 @@ mod test {
         ffi::OsString,
         path::PathBuf,
         sync::{Arc, Mutex},
+        time::Duration,
     };
 
     pub(crate) fn prefixes(values: &[&str]) -> moq_net::Prefixes {
@@ -335,6 +336,19 @@ mod test {
     }
 
     #[test]
+    fn allow_non_loopback_false_stays_disabled() {
+        let cli = Cli::parse([OsString::from("--allow-non-loopback=false")]).unwrap();
+        assert!(!cli.allow_non_loopback);
+    }
+
+    #[test]
+    fn raw_token_value_is_not_echoed() {
+        let error = Cli::parse([OsString::from("--token=secret")]).unwrap_err();
+        assert!(error.contains("unrecognized argument: --token"));
+        assert!(!error.contains("secret"));
+    }
+
+    #[test]
     fn inbound_only_peer_from_toml_is_admission_only() {
         let path = std::env::temp_dir().join(format!(
             "kixel-inbound-peer-{}-{}.toml",
@@ -345,7 +359,7 @@ mod test {
         std::fs::write(
             &path,
             format!(
-                "[listen.tls]\ncert = [\"public.pem\"]\nkey = [\"public.key\"]\n\n[[peer]]\nid = \"edge\"\ncert_hashes = [\"{hash}\"]\n"
+                "cluster_listen = \"127.0.0.1:0\"\n[listen.tls]\ncert = [\"public.pem\"]\nkey = [\"public.key\"]\n\n[[peer]]\nid = \"edge\"\ncert_hashes = [\"{hash}\"]\n"
             ),
         )
         .unwrap();
@@ -366,22 +380,124 @@ mod test {
 
     #[test]
     fn load_file_rejects_client_ca_roots_on_public_sections() {
-        for body in [
+        for (index, body) in [
             "[listen.tls]\nroot = [\"ca.pem\"]\n",
             "[web]\nroot = [\"ca.pem\"]\n",
             "[web.https]\nroot = [\"ca.pem\"]\n",
             "[auth]\nurl = \"https://auth.example\"\n",
             "[cluster]\nconnect = [\"https://peer.example\"]\n",
-        ] {
+            "[cluster]\ntoken = \"cluster.jwt\"\n",
+            "[cluster.api]\nurl = \"https://peers.example\"\n",
+            "[cluster.lan]\nenabled = true\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let path = std::env::temp_dir().join(format!(
                 "kixel-reject-{}-{}.toml",
                 std::process::id(),
-                body.len()
+                index
             ));
             std::fs::write(&path, body).unwrap();
             let result = load_file(&path);
             std::fs::remove_file(path).unwrap();
             assert!(result.is_err(), "accepted forbidden TOML: {body}");
+        }
+    }
+
+    #[test]
+    fn load_file_covers_wrapper_and_relay_settings() {
+        let path = std::env::temp_dir().join(format!(
+            "kixel-load-file-{}-{}.toml",
+            std::process::id(),
+            "all"
+        ));
+        std::fs::write(
+            &path,
+            r#"
+auth_key = "auth.jwk"
+mesh_ca = ["mesh-ca.pem"]
+peer_cert = "mesh.pem"
+peer_key = "mesh.key"
+token_file = "upstream.jwt"
+kixel = true
+upstream = ["https://upstream.example/tenant-a"]
+revoked_certs = ["aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa"]
+cluster_listen = "127.0.0.1:4443"
+allow_non_loopback = true
+
+[[peer]]
+id = "edge"
+cert_hashes = ["bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb"]
+
+[[expose]]
+path = "cam"
+target = "127.0.0.1:9000"
+
+[[dial]]
+path = "cam"
+bind = "127.0.0.1:9001"
+
+[listen]
+bind = "127.0.0.1:4433"
+[listen.tls]
+cert = ["public.pem"]
+key = ["public.key"]
+
+[cluster]
+node = "moql://node.example/"
+
+[web.http]
+listen = "127.0.0.1:8080"
+"#,
+        )
+        .unwrap();
+        let (relay, settings) = load_file(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(settings.auth_key, Some(PathBuf::from("auth.jwk")));
+        assert_eq!(settings.mesh_ca, [PathBuf::from("mesh-ca.pem")]);
+        assert_eq!(settings.peer_cert, Some(PathBuf::from("mesh.pem")));
+        assert_eq!(settings.peer_key, Some(PathBuf::from("mesh.key")));
+        assert_eq!(settings.token_file, Some(PathBuf::from("upstream.jwt")));
+        assert_eq!(
+            settings.kixel.as_ref().map(KixelSetting::enabled),
+            Some(true)
+        );
+        assert_eq!(settings.upstream.len(), 1);
+        assert_eq!(settings.peer.len(), 1);
+        assert_eq!(settings.revoked_certs.len(), 1);
+        assert_eq!(settings.cluster_listen.as_deref(), Some("127.0.0.1:4443"));
+        assert!(settings.allow_non_loopback);
+        assert_eq!(settings.expose[0].path, "cam");
+        assert_eq!(settings.dial[0].bind, "127.0.0.1:9001");
+        assert_eq!(
+            relay.listen.config.bind.unwrap().to_string(),
+            "127.0.0.1:4433"
+        );
+        assert_eq!(relay.listen.config.tls.cert, [PathBuf::from("public.pem")]);
+        assert_eq!(relay.cluster.node.as_deref(), Some("moql://node.example/"));
+        assert_eq!(relay.web.http.listen.unwrap().to_string(), "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn load_file_accepts_kixel_bool_and_table_forms() {
+        for (index, (body, enabled)) in [
+            ("bool-true", ("kixel = true", true)),
+            ("table-true", ("[kixel]\nenabled = true", true)),
+            ("table-false", ("[kixel]\nenabled = false", false)),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "kixel-kixel-setting-{}-{}.toml",
+                std::process::id(),
+                index
+            ));
+            std::fs::write(&path, body).unwrap();
+            let (_, settings) = load_file(&path).unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert_eq!(
+                settings.kixel.as_ref().map(KixelSetting::enabled),
+                Some(enabled)
+            );
         }
     }
 
@@ -413,6 +529,7 @@ mod test {
                 id: "edge-a".into(),
                 chain: first_chain,
                 producer: first_producer,
+                grant: moq_auth::Grant::new(prefixes(&["pub"]), prefixes(&["sub"])),
             },
         );
         active.insert(
@@ -421,6 +538,7 @@ mod test {
                 id: "edge-a".into(),
                 chain: second_chain,
                 producer: second_producer,
+                grant: moq_auth::Grant::new(prefixes(&["pub"]), prefixes(&["sub"])),
             },
         );
         drop(active);
@@ -435,8 +553,14 @@ mod test {
                 .poll_closed(&kio::Waiter::noop())
                 .is_pending()
         );
-        let grant = moq_auth::Grant::new(prefixes(&["pub"]), prefixes(&["sub"]));
-        assert_eq!(policy.renew_matching(Some("edge-a"), None, grant), 2);
+        assert_eq!(
+            policy.renew_matching(
+                Some("edge-a"),
+                None,
+                kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(60),
+            ),
+            2
+        );
         assert_eq!(
             policy.revoke_matching(None, Some(&leaf), moq_auth::lease::Reason::Reconnect),
             2

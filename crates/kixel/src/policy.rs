@@ -41,6 +41,7 @@ pub(crate) struct ActiveLease {
     pub(crate) id: String,
     pub(crate) chain: BTreeSet<String>,
     pub(crate) producer: moq_auth::lease::Producer,
+    pub(crate) grant: moq_auth::Grant,
 }
 
 type PeerLease = (
@@ -70,18 +71,10 @@ pub(crate) async fn admit_loop(mut admissions: moq_relay::auth::Admissions, poli
                                 id,
                                 chain,
                                 producer,
+                                grant: grant.clone(),
                             },
                         );
                     }
-                    let monitor = consumer.clone();
-                    let active = policy.active.clone();
-                    tokio::spawn(async move {
-                        kio::wait(|waiter| monitor.poll_closed(waiter)).await;
-                        active
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .remove(&handle);
-                    });
                     consumer
                 } else {
                     moq_auth::lease::Consumer::fixed(grant)
@@ -133,16 +126,17 @@ impl Policy {
         &self,
         peer_id: Option<&str>,
         chain_hash: Option<&str>,
-        grant: moq_auth::Grant,
+        expires: kio::clock::Wall,
     ) -> usize {
         let handles = self.matching_handles(peer_id, chain_hash);
-        let active = self
+        let mut active = self
             .active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for handle in &handles {
-            if let Some(lease) = active.get(handle) {
-                lease.producer.update(grant.clone());
+            if let Some(lease) = active.get_mut(handle) {
+                lease.grant.expires = Some(expires);
+                lease.producer.update(lease.grant.clone());
             }
         }
         handles.len()

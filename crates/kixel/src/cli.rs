@@ -66,8 +66,8 @@ struct UsageCli {
     #[usage(long)]
     dial: Vec<String>,
     /// Allow dial listeners outside loopback.
-    #[usage(long)]
-    allow_non_loopback: bool,
+    #[usage(long, default_missing = "true")]
+    allow_non_loopback: Option<String>,
     #[usage(subcommand)]
     command: Option<Command>,
 }
@@ -118,10 +118,7 @@ impl Cli {
         I: IntoIterator<Item = OsString>,
         I::IntoIter: Iterator<Item = OsString>,
     {
-        // usage-rs's bool values are attached by design. Accepting the detached form here keeps
-        // the established `--kixel false` spelling while retaining usage-rs as the parser.
         let args = normalize_legacy_commands(args.into_iter().collect());
-        let args = normalize_kixel(args);
         let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
         let parsed = match UsageCli::parse_from(&refs) {
             Ok(parsed) => parsed,
@@ -138,20 +135,22 @@ impl Cli {
                 std::process::exit(0);
             }
             Err(usage_rs::Error::Version { long }) => {
-                if long {
-                    println!("kixel {}", env!("CARGO_PKG_VERSION"));
-                } else {
-                    println!("{}", env!("CARGO_PKG_VERSION"));
-                }
+                let _ = long;
+                println!("kixel {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             Err(usage_rs::Error::UnknownFlag { token }) => {
-                return Err(format!(
-                    "error: unrecognized argument: {}",
-                    String::from_utf8_lossy(token)
-                ));
+                let token = String::from_utf8_lossy(token);
+                let name = token
+                    .split_once('=')
+                    .map_or(token.as_ref(), |(name, _)| name);
+                return Err(format!("error: unrecognized argument: {name}"));
             }
-            Err(error) => return Err(format!("error: {error:?}")),
+            Err(error) => {
+                return Err(usage_rs::render_failure(UsageCli::spec(), &refs, &error)
+                    .trim_end()
+                    .to_owned());
+            }
         };
         parsed.into_cli()
     }
@@ -171,14 +170,28 @@ fn normalize_legacy_commands(args: Vec<OsString>) -> Vec<OsString> {
                 )));
                 index += 3;
             }
-            "dial" if index + 3 < args.len() && args[index + 2] == "--bind" => {
-                output.push(OsString::from("--dial"));
-                output.push(OsString::from(format!(
-                    "{}={}",
-                    args[index + 3].to_string_lossy(),
-                    args[index + 1].to_string_lossy()
-                )));
-                index += 4;
+            "dial" if index + 2 < args.len() => {
+                let bind = args[index + 2].to_string_lossy();
+                if bind == "--bind" && index + 3 < args.len() {
+                    output.push(OsString::from("--dial"));
+                    output.push(OsString::from(format!(
+                        "{}={}",
+                        args[index + 3].to_string_lossy(),
+                        args[index + 1].to_string_lossy()
+                    )));
+                    index += 4;
+                } else if let Some(bind) = bind.strip_prefix("--bind=") {
+                    output.push(OsString::from("--dial"));
+                    output.push(OsString::from(format!(
+                        "{}={}",
+                        bind,
+                        args[index + 1].to_string_lossy()
+                    )));
+                    index += 3;
+                } else {
+                    output.push(args[index].clone());
+                    index += 1;
+                }
             }
             _ => {
                 output.push(args[index].clone());
@@ -189,41 +202,22 @@ fn normalize_legacy_commands(args: Vec<OsString>) -> Vec<OsString> {
     output
 }
 
-fn normalize_kixel(mut args: Vec<OsString>) -> Vec<OsString> {
-    let mut normalized = Vec::with_capacity(args.len());
-    let mut index = 0;
-    while index < args.len() {
-        if args[index] == "--kixel"
-            && let Some(next) = args.get(index + 1)
-            && matches!(
-                next.to_string_lossy().as_ref(),
-                "true" | "false" | "1" | "0" | "yes" | "no"
-            )
-        {
-            normalized.push(OsString::from(format!(
-                "--kixel={}",
-                next.to_string_lossy()
-            )));
-            index += 2;
-            continue;
-        }
-        normalized.push(std::mem::take(&mut args[index]));
-        index += 1;
-    }
-    normalized
-}
-
 impl UsageCli {
     fn into_cli(self) -> Result<Cli, String> {
         let token_file = self
             .token_file
             .or_else(|| std::env::var_os("KIXEL_TOKEN_FILE").map(PathBuf::from));
+        let allow_non_loopback = self
+            .allow_non_loopback
+            .map(|value| crate::config::parse_bool(&value))
+            .transpose()?
+            .unwrap_or(false);
         let expose = self
             .expose
             .into_iter()
             .map(|mapping| {
                 let (path, target) = mapping
-                    .split_once('=')
+                    .rsplit_once('=')
                     .filter(|(path, target)| !path.is_empty() && !target.is_empty())
                     .ok_or_else(|| "--expose needs PATH=HOST:PORT".to_owned())?;
                 Ok(ExposeMapping {
@@ -288,7 +282,7 @@ impl UsageCli {
             revoked_certs: self.revoked_cert.into_iter().collect(),
             expose,
             dial,
-            allow_non_loopback: self.allow_non_loopback,
+            allow_non_loopback,
         })
     }
 }

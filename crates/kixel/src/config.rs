@@ -279,7 +279,15 @@ impl Cli {
                 || !relay.listen.config.tls.generate.is_empty(),
             "public listener needs [listen.tls] cert/key, [listen.tls] generate, or --listen-cert and --listen-key"
         );
-        if !file.peer.is_empty() {
+        let has_outbound_peer = file.peer.iter().any(|input| match input {
+            EndpointInput::Url(_) => true,
+            EndpointInput::Object(endpoint) => endpoint.url.is_some(),
+        });
+        let has_inbound_peer = file.peer.iter().any(|input| match input {
+            EndpointInput::Url(_) => false,
+            EndpointInput::Object(endpoint) => endpoint.url.is_none(),
+        });
+        if has_outbound_peer {
             ensure!(
                 !relay.connect.tls.root.is_empty()
                     && relay.connect.tls.cert.is_some()
@@ -287,6 +295,10 @@ impl Cli {
                 "local peers need --mesh-ca, --peer-cert, and --peer-key for [connect.tls] mTLS"
             );
         }
+        ensure!(
+            !has_inbound_peer || relay.cluster.listen.bind.is_some(),
+            "inbound-only peers need --cluster-listen"
+        );
         ensure!(
             relay.cluster.listen.bind.is_none()
                 || (!relay.cluster.listen.root.is_empty()
@@ -483,9 +495,9 @@ pub(crate) fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)
         ] {
             table.remove(key);
         }
-        if table.get("kixel").is_some_and(|value| !value.is_table()) {
-            table.remove("kixel");
-        }
+        // `kixel` belongs to this wrapper. Remove both its scalar and table forms
+        // before handing the remaining document to moq-relay.
+        table.remove("kixel");
         ensure!(
             !table.contains_key("auth"),
             "auth configuration is controlled by kixel and cannot be set"

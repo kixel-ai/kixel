@@ -212,23 +212,16 @@ fn inbound_endpoint(id: &str, hash: &str) -> super::Endpoint {
     }
 }
 
-fn peer_admission(id: &str, hash: &str) -> super::PeerAdmission {
-    super::PeerAdmission {
-        id: id.into(),
-        root: Some("tenant-a".into()),
-        cert_hashes: [hash.into()].into_iter().collect(),
-        publish: moq_net::Prefixes::all(),
-        subscribe: moq_net::Prefixes::all(),
-        dial: moq_net::Prefixes::new(),
-        accept: moq_net::Prefixes::new(),
+fn inbound_tunnel_endpoint(id: &str, hash: &str, path: &str) -> super::Endpoint {
+    super::Endpoint {
+        url: None,
+        id: Some(id.into()),
+        root: None,
+        cert_hashes: vec![super::CertificateHash::Text(hash.into())],
+        dial: super::PrefixInput::One(path.into()),
+        accept: super::PrefixInput::One(path.into()),
+        ..Default::default()
     }
-}
-
-fn tunnel_peer_admission(id: &str, hash: &str, path: &str) -> super::PeerAdmission {
-    let mut peer = peer_admission(id, hash);
-    peer.dial = prefixes(&[path]);
-    peer.accept = prefixes(&[path]);
-    peer
 }
 
 struct RunningNode {
@@ -1018,6 +1011,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         .await
         .expect("overlapping reconnect is admitted");
     assert!(listed.poll_closed(&kio::Waiter::noop()).is_pending());
+    assert!(overlapping.poll_closed(&kio::Waiter::noop()).is_pending());
     drop(overlapping);
     drop(listed);
     assert!(
@@ -1395,11 +1389,10 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
         path: path.into(),
         target: target_addr.to_string(),
     });
-    let mut local_config = local_cli.resolve().expect("resolve expose node");
-    let mut local_peer = tunnel_peer_admission("edge", &edge_identity.hash, path);
-    local_peer.root = None;
-    local_config.policy.peers.push(local_peer);
-    let local = start_node(local_config).await;
+    local_cli
+        .peers
+        .push(inbound_tunnel_endpoint("edge", &edge_identity.hash, path));
+    let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1418,11 +1411,7 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
         path: path.into(),
         bind: bind_addr.to_string(),
     });
-    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
-    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
-    edge_peer.root = None;
-    edge_config.policy.peers.push(edge_peer);
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
     wait_for_peer(&edge).await;
     wait_for_tunnel(&edge, path).await;
 
@@ -1489,13 +1478,12 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
         path: ready_path.into(),
         target: target_addr.to_string(),
     });
-    let mut local_config = local_cli.resolve().expect("resolve expose node");
-    let mut local_peer = peer_admission("edge", &edge_identity.hash);
-    local_peer.root = None;
-    local_peer.dial = prefixes(&[ready_path]);
-    local_peer.accept = prefixes(&[ready_path]);
-    local_config.policy.peers.push(local_peer);
-    let local = start_node(local_config).await;
+    local_cli.peers.push(inbound_tunnel_endpoint(
+        "edge",
+        &edge_identity.hash,
+        ready_path,
+    ));
+    let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1514,11 +1502,7 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
         path: path.into(),
         bind: bind_addr.to_string(),
     });
-    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
-    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
-    edge_peer.root = None;
-    edge_config.policy.peers.push(edge_peer);
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
     wait_for_peer(&edge).await;
     wait_for_tunnel(&edge, ready_path).await;
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -1589,11 +1573,10 @@ async fn tcp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
         path: path.into(),
         bind: bind_addr.to_string(),
     });
-    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
-    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
-    edge_peer.root = None;
-    edge_config.policy.peers.push(edge_peer);
-    let edge = start_node(edge_config).await;
+    edge_cli
+        .peers
+        .push(inbound_tunnel_endpoint("local", &local_identity.hash, path));
+    let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
 
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
     local_cli.expose.push(super::ExposeMapping {
@@ -1678,11 +1661,12 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
         path: path.into(),
         target: target_addr.to_string(),
     });
-    let mut local_config = local_cli.resolve().expect("resolve expose node");
-    let mut local_peer = tunnel_peer_admission("middle", &middle_identity.hash, path);
-    local_peer.root = None;
-    local_config.policy.peers.push(local_peer);
-    let local = start_node(local_config).await;
+    local_cli.peers.push(inbound_tunnel_endpoint(
+        "middle",
+        &middle_identity.hash,
+        path,
+    ));
+    let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
     let mut middle_cli = node_cli(middle_identity, &mesh, &auth_key);
     middle_cli.kixel = Some(true);
@@ -1693,14 +1677,10 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
         accept: super::PrefixInput::One(path.into()),
         ..Default::default()
     });
-    let mut middle_config = middle_cli.resolve().expect("resolve relay hop");
-    let mut middle_local_peer = tunnel_peer_admission("local", &local_identity.hash, path);
-    middle_local_peer.root = None;
-    middle_config.policy.peers.push(middle_local_peer);
-    let mut middle_edge_peer = tunnel_peer_admission("edge", &edge_identity.hash, path);
-    middle_edge_peer.root = None;
-    middle_config.policy.peers.push(middle_edge_peer);
-    let middle = start_node(middle_config).await;
+    middle_cli
+        .peers
+        .push(inbound_tunnel_endpoint("edge", &edge_identity.hash, path));
+    let middle = start_node(middle_cli.resolve().expect("resolve relay hop")).await;
 
     let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -1719,11 +1699,7 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
         path: path.into(),
         bind: bind_addr.to_string(),
     });
-    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
-    let mut edge_peer = tunnel_peer_admission("middle", &middle_identity.hash, path);
-    edge_peer.root = None;
-    edge_config.policy.peers.push(edge_peer);
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
     wait_for_peer(&middle).await;
     wait_for_tunnel(&middle, path).await;
     wait_for_peer(&edge).await;
