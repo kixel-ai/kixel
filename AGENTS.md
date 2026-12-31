@@ -8,6 +8,6 @@
 ## Required
 
 - Exercise every Plan-required invariant end-to-end against real `kixel` nodes before closing a quest, and verify refusal/revocation tests fail if the guard is removed.
-- When changing `Cargo.lock`, `flake.nix`, or `nix/`, run `nix build .#kixel --no-link` (and `nix flake check` on Linux); PRs run no GitHub Actions CI.
+- When changing `Cargo.lock`, `flake.nix`, `flake.lock`, or `nix/`, run `nix build .#kixel --no-link` (and `nix flake check` on Linux); PRs run no GitHub Actions CI.
 
 Quests: before any work, run `quest context` (plus `quest context rust` / `nix` when editing Rust or Nix) and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.

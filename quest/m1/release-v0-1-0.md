@@ -32,7 +32,8 @@ Release procedure:
    archives plus `SHA256SUMS` and `SHA256SUMS.sig`.
 3. Verify all three v0.1 install channels end to end:
    - `curl -fsSL https://kixel.ai/install | KIXEL_INSTALL_DIR="$(mktemp -d)" sh`
-     verifies `SHA256SUMS.sig` against `RELEASE_KEYS` and prints `kixel 0.1.0`.
+     verifies `SHA256SUMS.sig` against `kixel.ai`'s release verification key
+     and prints `kixel 0.1.0`.
    - `docker run --rm ghcr.io/kixel-ai/kixel:v0.1.0 --version` prints
      `kixel 0.1.0`.
    - `nix run github:kixel-ai/kixel/v0.1.0 -- --version` prints `kixel 0.1.0`.
