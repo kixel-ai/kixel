@@ -23,10 +23,10 @@ jobs:
         include:
           - name: linux-x86_64
             runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
+            target: x86_64-unknown-linux-musl
           - name: linux-aarch64
-            runner: ubuntu-24.04
-            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
           - name: macos-aarch64
             runner: macos-15
             target: aarch64-apple-darwin
@@ -34,15 +34,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Linux cross compiler
-        if: matrix.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install --yes gcc-aarch64-linux-gnu
+      - name: Install Linux musl toolchain
+        if: startsWith(matrix.name, 'linux-')
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
       - name: Build binary
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: |
           rustup target add "${{ matrix.target }}"
           cargo build --locked --release --package kixel --target "${{ matrix.target }}"
+      - name: Verify Linux binary is static and smoke-test it
+        if: startsWith(matrix.name, 'linux-')
+        run: |
+          binary="target/${{ matrix.target }}/release/kixel"
+          file "$binary" | grep -Eq 'statically linked|static-pie linked'
+          ldd_output="$(ldd "$binary" 2>&1 || true)"
+          grep -Eq 'not a dynamic executable|statically linked' <<<"$ldd_output"
+          version="${RELEASE_TAG#v}"
+          version="${version%%-*}"
+          test "$("$binary" --version)" = "kixel ${version}"
       - name: Package binary
         run: |
           mkdir -p package
@@ -73,18 +81,16 @@ jobs:
           path: dist
       - name: Prepare OCI build context
         run: |
-          mkdir -p image/amd64 image/arm64 certs
+          mkdir -p image/amd64 image/arm64
           tar -xzf "dist/kixel-${RELEASE_TAG}-linux-x86_64.tar.gz" -C image/amd64
           tar -xzf "dist/kixel-${RELEASE_TAG}-linux-aarch64.tar.gz" -C image/arm64
           version="${RELEASE_TAG#v}"
           version="${version%%-*}"
           test "$(image/amd64/kixel --version)" = "kixel ${version}"
-          cp /etc/ssl/certs/ca-certificates.crt certs/ca-certificates.crt
           cat > Dockerfile <<'EOF'
-          FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
+          FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
           ARG TARGETARCH
           COPY image/${TARGETARCH}/kixel /kixel
-          COPY certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
           ENTRYPOINT ["/kixel"]
           EOF
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
