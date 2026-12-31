@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use base64::Engine;
 use futures_util::StreamExt;
 use kixel_net::{
-    link::{Attach, Credential, Service},
+    link::{Attach, CloseCode, Credential, Service},
     stream::Role,
 };
 use moq_auth::{Algorithm, Claims, Prefix, SigningKey, Token, Transport};
@@ -969,6 +969,8 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
             moq_net::Path::new("ingest").expect("backup path"),
         ))
         .expect("backup claim");
+    drop(listener);
+    listener_link.close(CloseCode::NO_ERROR, "failover");
     drop(listener_link);
     let (producer_link, producer_port, _producer_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, true, false))
