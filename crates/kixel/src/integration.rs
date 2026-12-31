@@ -967,6 +967,12 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         producers.push((link, source, _finished));
     }
 
+    drop(listener);
+    listener_link.close(CloseCode::NO_ERROR, "failover");
+    kio::clock::timeout(Duration::from_secs(10), listener_link.closed())
+        .await
+        .expect("listener link close timeout");
+    drop(listener_link);
     let (backup_link, backup_port, backup_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, false, true))
             .await
@@ -982,12 +988,6 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
     )
     .await
     .expect("backup listener sync timeout");
-    drop(listener);
-    listener_link.close(CloseCode::NO_ERROR, "failover");
-    kio::clock::timeout(Duration::from_secs(10), listener_link.closed())
-        .await
-        .expect("listener link close timeout");
-    drop(listener_link);
     let (producer_link, producer_port, _producer_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, true, false))
             .await
