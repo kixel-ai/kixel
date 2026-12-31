@@ -1119,6 +1119,7 @@ async fn anycast_push_buffer_bounds_pending_groups() {
             seen.push(frame.payload[0]);
         }
     }
+    assert!(!seen.is_empty(), "push buffer dropped every group");
     assert!(seen.len() < 8, "push buffer retained every group: {seen:?}");
     stop_anycast_node(node).await;
 }
