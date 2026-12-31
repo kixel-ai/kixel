@@ -185,6 +185,13 @@ fn peer_admission(id: &str, hash: &str) -> super::PeerAdmission {
     }
 }
 
+fn tunnel_peer_admission(id: &str, hash: &str, path: &str) -> super::PeerAdmission {
+    let mut peer = peer_admission(id, hash);
+    peer.dial = prefixes(&[path]);
+    peer.accept = prefixes(&[path]);
+    peer
+}
+
 struct RunningNode {
     origin: moq_net::origin::Producer,
     public: std::net::SocketAddr,
@@ -192,6 +199,8 @@ struct RunningNode {
     trigger: moq_relay::shutdown::Trigger,
     relay: tokio::task::JoinHandle<anyhow::Result<()>>,
     admissions: tokio::task::JoinHandle<()>,
+    peers: moq_relay::cluster::Peers,
+    tunnels: Option<moq_relay::kixel::Tunnels>,
 }
 
 async fn start_node(config: super::NodeConfig) -> RunningNode {
@@ -203,7 +212,12 @@ async fn start_node(config: super::NodeConfig) -> RunningNode {
     let public = relay.quic_addr().expect("public listener");
     let cluster = relay.cluster_addr().expect("cluster listener");
     let trigger = relay.shutdown_trigger().clone();
+    let peers = relay.cluster().peers();
     let admissions = relay.admissions().expect("embedded admissions");
+    let tunnels = relay
+        .cluster()
+        .kixel()
+        .map(moq_relay::kixel::Kixel::tunnels);
     super::spawn_proxies(&config.proxy, &relay)
         .await
         .expect("start TCP proxies");
@@ -217,7 +231,34 @@ async fn start_node(config: super::NodeConfig) -> RunningNode {
         trigger,
         relay: relay_task,
         admissions: admissions_task,
+        peers,
+        tunnels,
     }
+}
+
+async fn wait_for_tunnel(node: &RunningNode, path: &str) {
+    let path = KixelPath::new(path).expect("readiness path");
+    let tunnels = node.tunnels.clone().expect("kixel enabled");
+    kio::clock::timeout(Duration::from_secs(10), async {
+        loop {
+            match tunnels
+                .dial(kixel_net::stream::Dial::new(path.clone()), None)
+                .await
+            {
+                Ok(dialed) => {
+                    let mut answer = dialed.answer;
+                    answer.accepted().await.expect("readiness tunnel accepted");
+                    return;
+                }
+                Err(kixel_net::stream::Error::Refused(_)) => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("readiness tunnel failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("tunnel route timeout");
 }
 
 async fn stop_node(node: RunningNode) {
@@ -227,6 +268,26 @@ async fn stop_node(node: RunningNode) {
         .expect("relay task")
         .expect("relay shutdown");
     node.admissions.await.expect("admission task");
+}
+
+async fn wait_for_peer(node: &RunningNode) {
+    let mut peers = node.peers.clone();
+    kio::clock::timeout(Duration::from_secs(10), async move {
+        loop {
+            let snapshot = kio::wait(|waiter| peers.poll_changed(waiter))
+                .await
+                .expect("peer snapshot");
+            let connected = snapshot
+                .peers
+                .iter()
+                .any(|peer| !peer.connections.is_empty());
+            if connected {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("peer connection timeout");
 }
 
 fn tenant_jwt(signing: &SigningKey) -> String {
@@ -823,7 +884,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         ..Default::default()
     });
     edge_cli.peers.push(super::Endpoint {
-        url: format!("moql://localhost:{}/tenant-a", local.cluster.port()),
+        url: format!("moql://localhost:{}/", local.cluster.port()),
         root: Some("tenant-a".into()),
         cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
         ..Default::default()
@@ -1099,4 +1160,112 @@ async fn tcp_proxy_bridge_preserves_large_payloads_and_half_close() {
 
     left.await.expect("dial bridge task");
     right.await.expect("expose bridge task");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
+    moq_tokio::crypto::install_default();
+    kio::clock::host_time();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mesh = mesh_files(dir.path());
+    let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
+    let auth_key = dir.path().join("auth.jwk");
+    signing
+        .verifying()
+        .expect("verifying key")
+        .to_file(&auth_key)
+        .expect("write auth key");
+
+    let path = "tcp";
+    let payload = vec![0x37; 1024 * 1024];
+    let response = b"response after request EOF".to_vec();
+    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind upstream target");
+    let target_addr = target_listener.local_addr().expect("target address");
+    let expected_payload = payload.clone();
+    let expected_response = response.clone();
+    let target_task = tokio::spawn(async move {
+        loop {
+            let (mut target, _) = target_listener
+                .accept()
+                .await
+                .expect("accept upstream target");
+            let mut received = Vec::new();
+            if target.read_to_end(&mut received).await.is_err() {
+                continue;
+            }
+            if received.is_empty() {
+                continue;
+            }
+            assert_eq!(received, expected_payload);
+            target
+                .write_all(&expected_response)
+                .await
+                .expect("write proxied response");
+            target.shutdown().await.expect("half-close upstream target");
+            break;
+        }
+    });
+
+    let local_identity = mesh.nodes.get("local").expect("local identity");
+    let edge_identity = mesh.nodes.get("edge").expect("edge identity");
+    let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
+    local_cli.expose.push(super::ExposeMapping {
+        path: path.into(),
+        target: target_addr.to_string(),
+    });
+    let mut local_config = local_cli.resolve().expect("resolve expose node");
+    let mut local_peer = tunnel_peer_admission("edge", &edge_identity.hash, path);
+    local_peer.root = None;
+    local_config.policy.peers.push(local_peer);
+    let local = start_node(local_config).await;
+
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("probe dial address");
+    let bind_addr = probe.local_addr().expect("probe address");
+    drop(probe);
+    let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
+    edge_cli.peers.push(super::Endpoint {
+        url: format!("moql://localhost:{}/", local.cluster.port()),
+        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
+        dial: super::PrefixInput::One(path.into()),
+        accept: super::PrefixInput::One(path.into()),
+        ..Default::default()
+    });
+    edge_cli.dial.push(super::DialMapping {
+        path: path.into(),
+        bind: bind_addr.to_string(),
+    });
+    let mut edge_config = edge_cli.resolve().expect("resolve dial node");
+    let mut edge_peer = tunnel_peer_admission("local", &local_identity.hash, path);
+    edge_peer.root = None;
+    edge_config.policy.peers.push(edge_peer);
+    let edge = start_node(edge_config).await;
+    wait_for_peer(&edge).await;
+    wait_for_tunnel(&edge, path).await;
+
+    let mut client = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect(bind_addr),
+    )
+    .await
+    .expect("dial listener timeout")
+    .expect("connect dial listener");
+    client
+        .write_all(&payload)
+        .await
+        .expect("write proxy payload");
+    client.shutdown().await.expect("half-close proxy request");
+    let mut got = vec![0; response.len()];
+    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut got))
+        .await
+        .expect("proxy response timeout")
+        .expect("read proxy response");
+    assert_eq!(got, response);
+    target_task.await.expect("target task");
+
+    stop_node(edge).await;
+    stop_node(local).await;
 }
