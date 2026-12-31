@@ -202,6 +202,7 @@ async fn start_node(config: super::NodeConfig) -> RunningNode {
     let cluster = relay.cluster_addr().expect("cluster listener");
     let trigger = relay.shutdown_trigger().clone();
     let admissions = relay.admissions().expect("embedded admissions");
+    super::spawn_proxies(&config.proxy, &relay).expect("start TCP proxies");
     let relay_task = tokio::spawn(relay.run());
     ready.wait().await.expect("relay ready");
     let admissions_task = tokio::spawn(super::admit_loop(admissions, config.policy));

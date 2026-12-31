@@ -49,7 +49,7 @@ Implementation guidance:
      per-flow send queues.
    - Enforce directional `dial`/`accept` grants on both inbound (`Admission`)
      and outbound (`Peer::with_dial`/`with_accept`, defaulting to empty = none)
-     links, matching [tcp-proxy.md](/quest/m1/tcp-proxy.md).
+     links, matching the TCP proxy grant policy.
 
 Tests: integration tests across two peered `kixel` nodes (and through an
 embedded upstream `moq-relay --kixel`) verifying: bidirectional UDP packet
@@ -61,7 +61,3 @@ loopback-only enforcement across all bind forms, and `dial`/`accept` refusal in
 ## Waiting
 
 - moq-dev/moq: [moq-dev/moq#14639](https://github.com/moq-dev/moq/issues/14639) exposes public datagram `accept`/`dial` methods on `moq_relay::kixel::Tunnels` (beside byte-stream `accept`/`dial`). Check: public datagram accept/dial API exists on `moq_relay::kixel::Tunnels` on `moq-dev/moq` `main`.
-
-## Required
-
-- [Explicit 1:1 TCP proxying over kixel-net streams](/quest/m1/tcp-proxy.md) - establishes the `expose`/`dial` CLI, config grammar, and directional grant enforcement
