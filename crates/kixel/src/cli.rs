@@ -47,25 +47,25 @@ struct UsageCli {
     /// JWT file for upstream links.
     #[usage(long)]
     token_file: Option<PathBuf>,
-    /// Enable kixel-00-wip tunnels.
+    /// Enable kixel-00-wip tunnels and anycast push/listen routing.
     #[usage(long, default_missing = "true")]
     kixel: Option<String>,
-    /// Maximum pushed tracks per client.
+    /// Maximum pushed tracks per client. Enables kixel unless explicitly disabled.
     #[usage(long)]
     kixel_client_pushes: Option<usize>,
-    /// Maximum queued pushed groups per client.
+    /// Maximum queued pushed groups per client. Enables kixel unless explicitly disabled.
     #[usage(long)]
     kixel_client_push_groups: Option<usize>,
-    /// Maximum pushed bytes buffered per client.
+    /// Maximum pushed bytes buffered per client. Enables kixel unless explicitly disabled.
     #[usage(long)]
     kixel_client_push_buffer: Option<String>,
-    /// Maximum pushed tracks per peer.
+    /// Maximum pushed tracks per peer. Enables kixel unless explicitly disabled.
     #[usage(long)]
     kixel_peer_pushes: Option<usize>,
-    /// Maximum queued pushed groups per peer.
+    /// Maximum queued pushed groups per peer. Enables kixel unless explicitly disabled.
     #[usage(long)]
     kixel_peer_push_groups: Option<usize>,
-    /// Maximum pushed bytes buffered per peer.
+    /// Maximum pushed bytes buffered per peer. Enables kixel unless explicitly disabled.
     #[usage(long)]
     kixel_peer_push_buffer: Option<String>,
     /// Static upstream relay URL, repeatable.

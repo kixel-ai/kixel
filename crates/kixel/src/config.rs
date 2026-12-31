@@ -174,6 +174,12 @@ impl Cli {
         if self.kixel.is_some() {
             file.kixel = self.kixel.map(KixelSetting::Bool);
         }
+        let limit_routing = self.kixel_client_pushes.is_some()
+            || self.kixel_client_push_groups.is_some()
+            || self.kixel_client_push_buffer.is_some()
+            || self.kixel_peer_pushes.is_some()
+            || self.kixel_peer_push_groups.is_some()
+            || self.kixel_peer_push_buffer.is_some();
         if let Some(pushes) = self.kixel_client_pushes {
             relay.kixel.client.pushes = pushes;
         }
@@ -243,12 +249,12 @@ impl Cli {
         let kixel = match file.kixel.as_ref().and_then(KixelSetting::enabled) {
             Some(enabled) => {
                 ensure!(
-                    enabled || (!endpoint_push_routing && !proxy_routing),
+                    enabled || (!endpoint_push_routing && !proxy_routing && !limit_routing),
                     "kixel.enabled=true is required when push/listen routing or TCP proxies are configured"
                 );
                 enabled
             }
-            None => endpoint_push_routing || proxy_routing,
+            None => endpoint_push_routing || proxy_routing || limit_routing,
         };
         let proxy = ProxyConfig {
             expose: file

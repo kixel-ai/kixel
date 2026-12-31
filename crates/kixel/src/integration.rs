@@ -213,8 +213,6 @@ fn inbound_endpoint(id: &str, hash: &str) -> super::Endpoint {
         id: Some(id.into()),
         root: Some("tenant-a".into()),
         cert_hashes: vec![super::CertificateHash::Text(hash.into())],
-        push: super::PrefixInput::Many(vec!["".into()]),
-        listen: super::PrefixInput::Many(vec!["".into()]),
         ..Default::default()
     }
 }
@@ -1035,6 +1033,7 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
     moq_tokio::crypto::install_default();
     kio::clock::host_time();
     let node = start_anycast_node().await;
+    let mut routes = node.origin.consume().routes();
     let (listener_link, listener_port, listener_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, false, true))
             .await
@@ -1093,14 +1092,6 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         producers.push((link, source, _finished));
     }
 
-    drop(listener);
-    drop(listener_port);
-    listener_link.close(CloseCode::NO_ERROR, "failover");
-    kio::clock::timeout(Duration::from_secs(10), listener_link.closed())
-        .await
-        .expect("listener link close timeout");
-    drop(listener_link);
-
     let (backup_link, backup_port, backup_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, false, true))
             .await
@@ -1114,6 +1105,14 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
     )
     .await
     .expect("backup listener sync timeout");
+    drop(listener);
+    drop(listener_port);
+    listener_link.close(CloseCode::NO_ERROR, "failover");
+    kio::clock::timeout(Duration::from_secs(10), listener_link.closed())
+        .await
+        .expect("listener link close timeout");
+    drop(listener_link);
+
     let (producer_link, _producer_port, producer_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, true, false))
             .await
@@ -1126,7 +1125,25 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
     )
     .await
     .expect("backup failover route sync timeout");
-    let offer = push::Offer::new(failover_path, source.name()).with_listener(backup_identity);
+    kio::clock::timeout(
+        Duration::from_secs(10),
+        kio::wait(|waiter| {
+            match producer_switch
+                .node()
+                .poll_route(None, &failover_path, None, None, waiter)
+            {
+                std::task::Poll::Ready(toward)
+                    if toward.len() == 1 && toward[0].identity == backup_identity =>
+                {
+                    std::task::Poll::Ready(())
+                }
+                std::task::Poll::Ready(_) | std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        }),
+    )
+    .await
+    .expect("backup listener route selection timeout");
+    let offer = push::Offer::new(failover_path, source.name());
     let publish = kio::wait(|waiter| producer_switch.poll_publish(&offer, &source, waiter))
         .await
         .expect("publish failover");
@@ -1172,7 +1189,6 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         .expect("failover completion timeout")
         .expect("failover completion");
 
-    let mut routes = node.origin.consume().routes();
     assert!(
         kio::clock::timeout(Duration::from_millis(100), routes.next())
             .await
@@ -1189,7 +1205,7 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
 async fn anycast_push_buffer_bounds_pending_groups() {
     moq_tokio::crypto::install_default();
     kio::clock::host_time();
-    let node = start_anycast_node_with_limits(1, moq_relay::Size::from(4 << 10)).await;
+    let node = start_anycast_node_with_limits(64, moq_relay::Size::from(4 << 10)).await;
     let (_listener_link, _listener_port, listener_switch) =
         anycast_link(&node, &anycast_jwt(&node.signing, false, true))
             .await
@@ -1203,59 +1219,74 @@ async fn anycast_push_buffer_bounds_pending_groups() {
         anycast_link(&node, &anycast_jwt(&node.signing, true, false))
             .await
             .expect("producer link");
-    let source = moq_net::broadcast::Info::new()
-        .produce()
-        .create_track(
-            "video",
-            Info::default()
-                .with_timescale(moq_net::Timescale::MILLI)
-                .with_max_age(None),
-        )
-        .expect("buffered source");
-    let offer = push::Offer::new(
-        moq_net::Path::new("buffered/track").expect("offer path"),
-        source.name(),
-    );
-    let publish = producer_port
-        .publish(offer, &source)
-        .expect("publish buffered track");
-    let incoming = kio::clock::timeout(Duration::from_secs(10), listener.accept())
-        .await
-        .expect("buffered listener timeout");
-    let mut subscriber = incoming.accept(
-        push::Tune::default()
-            .with_max_delay(None)
-            .with_order(Order::Ascending),
-    );
-    kio::clock::timeout(Duration::from_secs(10), publish.accepted())
-        .await
-        .expect("buffered acceptance timeout")
-        .expect("buffered push refusal");
-    for index in 0..8u8 {
+    let mut sources = Vec::new();
+    let mut subscribers = Vec::new();
+    for index in 0..4u8 {
+        let source = moq_net::broadcast::Info::new()
+            .produce()
+            .create_track(
+                "video",
+                Info::default()
+                    .with_timescale(moq_net::Timescale::MILLI)
+                    .with_max_age(None),
+            )
+            .expect("buffered source");
+        let offer = push::Offer::new(
+            moq_net::Path::new(&format!("buffered/track-{index}")).expect("offer path"),
+            source.name(),
+        );
+        let publish = producer_port
+            .publish(offer, &source)
+            .expect("publish buffered track");
+        let incoming = kio::clock::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("buffered listener timeout");
+        let subscriber = incoming.accept(
+            push::Tune::default()
+                .with_max_delay(None)
+                .with_order(Order::Ascending),
+        );
+        kio::clock::timeout(Duration::from_secs(10), publish.accepted())
+            .await
+            .expect("buffered acceptance timeout")
+            .expect("buffered push refusal");
+        sources.push(source);
+        subscribers.push((subscriber, publish));
+    }
+    for (index, source) in sources.iter().enumerate() {
         #[allow(deprecated)]
         source
             .append_group(Frame::new(
-                moq_net::Timestamp::from_millis(u64::from(index)).expect("timestamp"),
-                vec![index; 16 << 10],
+                moq_net::Timestamp::from_millis(index as u64).expect("timestamp"),
+                vec![index as u8; 16 << 10],
             ))
             .expect("buffered group")
             .finish()
             .expect("finish buffered group");
     }
-    #[allow(deprecated)]
-    let _finished = source.clone().finish().expect("finish buffered source");
+    let mut finished = Vec::new();
+    for source in sources {
+        #[allow(deprecated)]
+        finished.push(source.finish().expect("finish buffered source"));
+    }
     let mut seen = Vec::new();
-    while let Some(mut group) = subscriber
-        .recv_group()
-        .await
-        .expect("receive buffered group")
-    {
-        while let Some(frame) = group.read_frame().await.expect("read buffered frame") {
-            seen.push(frame.payload[0]);
+    for (mut subscriber, publish) in subscribers {
+        while let Some(mut group) = subscriber
+            .recv_group()
+            .await
+            .expect("receive buffered group")
+        {
+            while let Some(frame) = group.read_frame().await.expect("read buffered frame") {
+                seen.push(frame.payload[0]);
+            }
         }
+        kio::clock::timeout(Duration::from_secs(10), publish.closed())
+            .await
+            .expect("buffered completion timeout")
+            .expect("buffered completion");
     }
     assert!(!seen.is_empty(), "push buffer dropped every group");
-    assert!(seen.len() < 8, "push buffer retained every group: {seen:?}");
+    assert!(seen.len() < 4, "push buffer retained every group: {seen:?}");
     stop_anycast_node(node).await;
 }
 

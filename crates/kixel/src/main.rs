@@ -351,6 +351,31 @@ mod test {
         let peer = &config.relay.cluster.connect[0];
         assert_eq!(peer.push(), Some(&prefixes(&["ingest"])));
         assert_eq!(peer.listen(), Some(&prefixes(&["collect"])));
+
+        let disabled = Cli {
+            kixel: Some(false),
+            peers: vec![Endpoint {
+                push: PrefixInput::One("ingest".into()),
+                ..Endpoint::from_url("moqt://peer.example/".into())
+            }],
+            listen_cert: Some(PathBuf::from("listen.pem")),
+            listen_key: Some(PathBuf::from("listen.key")),
+            mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
+            peer_cert: Some(PathBuf::from("peer.pem")),
+            peer_key: Some(PathBuf::from("peer.key")),
+            ..Default::default()
+        };
+        assert!(disabled.resolve().is_err());
+
+        let limits = Cli {
+            kixel_client_pushes: Some(3),
+            listen_cert: Some(PathBuf::from("listen.pem")),
+            listen_key: Some(PathBuf::from("listen.key")),
+            ..Default::default()
+        }
+        .resolve()
+        .unwrap();
+        assert_eq!(limits.relay.kixel.enabled, Some(true));
     }
     #[test]
     fn client_jwt_query_helpers_ignore_empty_values_but_detect_duplicates() {
