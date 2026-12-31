@@ -77,10 +77,10 @@ struct UsageCli {
     /// Revoke a certificate chain hash, repeatable.
     #[usage(long)]
     revoked_cert: Vec<String>,
-    /// Expose PATH=HOST:PORT, repeatable.
+    /// Expose PATH=HOST:PORT or PATH=udp://HOST:PORT, repeatable.
     #[usage(long)]
     expose: Vec<String>,
-    /// Bind ADDR=PATH, repeatable.
+    /// Bind ADDR=PATH or udp://ADDR=PATH, repeatable.
     #[usage(long)]
     dial: Vec<String>,
     /// Allow dial listeners outside loopback.

@@ -109,6 +109,8 @@ pub(crate) struct ExposeMappingFile {
     pub(crate) path: String,
     #[serde(alias = "host")]
     pub(crate) target: String,
+    #[serde(default)]
+    pub(crate) protocol: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -116,6 +118,8 @@ pub(crate) struct ExposeMappingFile {
 pub(crate) struct DialMappingFile {
     pub(crate) path: String,
     pub(crate) bind: String,
+    #[serde(default)]
+    pub(crate) protocol: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -207,11 +211,13 @@ impl Cli {
             .extend(self.expose.into_iter().map(|mapping| ExposeMappingFile {
                 path: mapping.path,
                 target: mapping.target,
+                protocol: None,
             }));
         file.dial
             .extend(self.dial.into_iter().map(|mapping| DialMappingFile {
                 path: mapping.path,
                 bind: mapping.bind,
+                protocol: None,
             }));
         if !self.upstreams.is_empty() {
             file.upstream.extend(
@@ -260,19 +266,25 @@ impl Cli {
             expose: file
                 .expose
                 .iter()
-                .map(|mapping| ExposeMapping {
-                    path: mapping.path.clone(),
-                    target: mapping.target.clone(),
+                .map(|mapping| {
+                    crate::udp::with_protocol(mapping.target.clone(), mapping.protocol.as_deref())
+                        .map(|target| ExposeMapping {
+                            path: mapping.path.clone(),
+                            target,
+                        })
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             dial: file
                 .dial
                 .iter()
-                .map(|mapping| DialMapping {
-                    path: mapping.path.clone(),
-                    bind: mapping.bind.clone(),
+                .map(|mapping| {
+                    crate::udp::with_protocol(mapping.bind.clone(), mapping.protocol.as_deref())
+                        .map(|bind| DialMapping {
+                            path: mapping.path.clone(),
+                            bind,
+                        })
                 })
-                .collect(),
+                .collect::<Result<_>>()?,
             allow_non_loopback: file.allow_non_loopback,
         };
         for mapping in &proxy.expose {
@@ -285,8 +297,7 @@ impl Cli {
             ensure!(!mapping.path.is_empty(), "proxy path cannot be empty");
             moq_net::Path::new(&mapping.path)
                 .with_context(|| format!("invalid proxy path {:?}", mapping.path))?;
-            let bind: std::net::SocketAddr = mapping
-                .bind
+            let bind: std::net::SocketAddr = crate::udp::address(&mapping.bind)
                 .parse()
                 .with_context(|| format!("invalid dial bind address {:?}", mapping.bind))?;
             ensure!(

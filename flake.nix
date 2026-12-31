@@ -59,5 +59,21 @@
             ];
           };
         });
+
+      nixosModules.default = import ./nix/nixos.nix { inherit self; };
+
+      checks = forAllSystems (system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        if nixpkgs.lib.hasSuffix "-linux" system then {
+          nixos = import ./nix/test.nix {
+            inherit pkgs;
+            module = self.nixosModules.default;
+            package = self.packages.${system}.kixel;
+            src = self;
+            lockFile = ./Cargo.lock;
+          };
+        } else {});
     };
 }

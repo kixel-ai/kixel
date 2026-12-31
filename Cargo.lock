@@ -1317,6 +1317,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kixel-test-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "moq-auth",
+ "moq-net",
+ "moq-tokio",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "kongest"
 version = "0.1.5"
 source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
