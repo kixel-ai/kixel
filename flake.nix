@@ -1,0 +1,60 @@
+{
+  description = "kixel live-networking node";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs = { self, nixpkgs }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "aarch64-darwin"
+      ];
+      forAllSystems = nixpkgs.lib.genAttrs systems;
+      packageFor = system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+          rustPlatform = if nixpkgs.lib.hasSuffix "-linux" system
+            then pkgs.pkgsStatic.rustPlatform
+            else pkgs.rustPlatform;
+        in
+        rustPlatform.buildRustPackage {
+          pname = "kixel";
+          version = (builtins.fromTOML (builtins.readFile ./crates/kixel/Cargo.toml)).package.version;
+          src = ./.;
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+            outputHashes = {
+              "kio-0.8.0" = "sha256-VL4yyPHUoTnEzx/+4Q5EJ/phyZ91wwOWqsbzmOX5Q/k=";
+            };
+          };
+          cargoBuildFlags = [ "--package" "kixel" ];
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          nativeCheckInputs = [ pkgs.cacert ];
+          preCheck = ''
+            export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+          '';
+        };
+    in
+    {
+      packages = forAllSystems (system: {
+        kixel = packageFor system;
+        default = self.packages.${system}.kixel;
+      });
+
+      devShells = forAllSystems (system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        {
+          default = pkgs.mkShell {
+            packages = with pkgs; [
+              rustup
+              just
+              cargo-nextest
+              pkg-config
+            ];
+          };
+        });
+    };
+}
