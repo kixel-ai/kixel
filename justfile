@@ -2,6 +2,9 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 
 check: fmt clippy test
 
+ci: check
+    quest check
+
 fmt:
     cargo fmt --all -- --check
 
@@ -11,5 +14,8 @@ clippy:
 test:
     cargo test --workspace --all-features
 
+# Update all moq-dev/moq crates together. If kio's revision changes, update its
+# `outputHashes` entry in flake.nix, then run `nix build .#kixel` to verify it.
 moq-bump:
-    cargo update -p kixel-net -p moq-auth -p moq-net -p moq-relay -p moq-tokio
+    cargo update -p kio -p kixel-net -p moq-auth -p moq-net -p moq-relay -p moq-tokio
+    @echo 'Verify any changed kio revision has a matching flake.nix outputHashes entry with: nix build .#kixel'

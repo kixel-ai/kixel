@@ -29,6 +29,9 @@
             };
           };
           cargoBuildFlags = [ "--package" "kixel" ];
+          # Cargo tests run once in the Check workflow. Keep this build focused
+          # on verifying the reproducible static package.
+          doCheck = false;
           nativeBuildInputs = [ pkgs.pkg-config ];
           nativeCheckInputs = [ pkgs.cacert ];
           preCheck = ''
