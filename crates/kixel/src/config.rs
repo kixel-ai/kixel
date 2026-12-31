@@ -495,9 +495,11 @@ pub(crate) fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)
         ] {
             table.remove(key);
         }
-        // `kixel` belongs to this wrapper. Remove both its scalar and table forms
-        // before handing the remaining document to moq-relay.
-        table.remove("kixel");
+        // The scalar `kixel = true` belongs to this wrapper. Keep the table form
+        // so moq-relay receives its client and peer limits.
+        if table.get("kixel").is_some_and(|value| !value.is_table()) {
+            table.remove("kixel");
+        }
         ensure!(
             !table.contains_key("auth"),
             "auth configuration is controlled by kixel and cannot be set"

@@ -494,7 +494,10 @@ listen = "127.0.0.1:8080"
     fn load_file_accepts_kixel_bool_and_table_forms() {
         for (index, (body, enabled)) in [
             ("bool-true", ("kixel = true", true)),
-            ("table-true", ("[kixel]\nenabled = true", true)),
+            (
+                "table-true",
+                ("[kixel]\nenabled = true\n[kixel.client]\ntunnels = 7", true),
+            ),
             ("table-false", ("[kixel]\nenabled = false", false)),
         ] {
             let path = std::env::temp_dir().join(format!(
@@ -503,12 +506,15 @@ listen = "127.0.0.1:8080"
                 index
             ));
             std::fs::write(&path, body).unwrap();
-            let (_, settings) = load_file(&path).unwrap();
+            let (relay, settings) = load_file(&path).unwrap();
             std::fs::remove_file(path).unwrap();
             assert_eq!(
                 settings.kixel.as_ref().map(KixelSetting::enabled),
                 Some(enabled)
             );
+            if index == "table-true" {
+                assert_eq!(relay.kixel.client.tunnels, 7);
+            }
         }
     }
 
