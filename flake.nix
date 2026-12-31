@@ -1,9 +1,10 @@
 {
   description = "kixel live-networking node";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs.quest.url = "github:kixel-ai/quest";
+  inputs.nixpkgs.follows = "quest/nixpkgs";
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, nixpkgs, quest }:
     let
       systems = [
         "x86_64-linux"
@@ -58,6 +59,7 @@
               openssl
               pkg-config
             ];
+            shellHook = quest.lib.mbxShellHook;
           };
         });
 
