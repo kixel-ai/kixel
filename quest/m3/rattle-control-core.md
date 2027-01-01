@@ -64,7 +64,7 @@ or `std::fs` I/O yet (those move in
      `control/snapshot.rs`, `control/report.rs`, and `control/lan.rs` with thin
      async/HTTP/FS/TLS adapters calling `kixel_control` via `mir2rs`.
    - Keep all `control/test.rs`, `control/test/reports.rs`, and
-     `control/test/roam.rs` (once PR #42 merges) tests passing, run
+     `control/test/roam.rs` tests passing, run
      `snek prove --write` + `snek upload` + `snek rs materialize`, and verify
      refusal/revocation/roam mutation tests still fail if their Rattle guards
      are removed.
