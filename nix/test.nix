@@ -94,8 +94,6 @@ in
               bind = "127.0.0.1:4443";
               tls.cert = "/etc/kixel-cert.pem";
               tls.key = "/etc/kixel-key.pem";
-              tcp.bind = "127.0.0.1:4444";
-              tcp.tls = false;
             };
           };
           # The escape must survive systemd's specifier expansion.
@@ -127,8 +125,7 @@ in
           absent("/tmp/seen")
 
       def check_running():
-          machine.wait_for_open_port(4444)
-          machine.succeed("ss -H -lun 'sport = :4443' | grep -q .")
+          machine.wait_until_succeeds("ss -H -lun 'sport = :4443' | grep -q .")
           machine.succeed("ss -H -lun4 'src 0.0.0.0:4445' | grep -q .")
           machine.succeed("kixel-test-client run /etc/kixel-token.jwt /etc/kixel-ca.pem")
           machine.succeed("systemctl is-active --quiet kixel.service")
@@ -190,8 +187,10 @@ in
           machine.succeed("cat /run/secrets/control-token >> /root/tokens && test \"$(sort -u /root/tokens | wc -l)\" = 2")
           machine.succeed("systemctl restart kixel.service")
           machine.wait_until_succeeds("journalctl -u kixel.service | grep -q 'refused with HTTP 401'")
+          # Before the stop below, which would end a node that kept running.
+          machine.wait_until_succeeds("journalctl -u kixel.service | grep -q 'kixel.service: Failed with result .exit-code'")
+          machine.wait_until_succeeds("sockets=$(ss -H -lun 'sport = :4443') && test -z \"$sockets\"")
           machine.succeed("systemctl stop kixel.service")
-          machine.wait_for_closed_port(4444)
           check_secrets()
     '';
   };
