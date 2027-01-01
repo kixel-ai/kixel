@@ -60,10 +60,12 @@ Implementation guidance:
      - `controlTokenFile` must be an absolute path (`lib.hasPrefix "/"`) and
        must not start with `/nix/store/`.
      - `controlTokenFile` requires `control != null`.
-     - When `control != null`, reject static-only options (`authKey`, `meshCA`,
-       `peerCert`, `peerKey`, `tokenFile`, `kixel`, `upstreams`, `peers`,
-       `revokedCerts`) while still allowing `configFile`, `listen`,
-       `listenCert`, `listenKey`, `clusterListen`, and `environmentFile`.
+     - When `control != null`, reject `environmentFile` under `/nix/store/`
+       (so `KIXEL_CONTROL_TOKEN` cannot be copied into the Nix store) and
+       reject static-only options (`authKey`, `meshCA`, `peerCert`, `peerKey`,
+       `tokenFile`, `kixel`, `upstreams`, `peers`, `revokedCerts`) while still
+       allowing `configFile`, `listen`, `listenCert`, `listenKey`,
+       `clusterListen`, and `environmentFile`.
    - Set `systemd.services.kixel.environment.XDG_STATE_HOME = "/var/lib"` and
      `systemd.services.kixel.serviceConfig.StateDirectoryMode = "0700"`,
      preserving `StateDirectory = "kixel"`, `WorkingDirectory = "/var/lib/kixel"`,
@@ -84,17 +86,21 @@ Implementation guidance:
      - `services.kixel.control` + `services.kixel.controlTokenFile` pointed at
        the loopback HTTP mock control server.
    - Verify end to end in the VM:
-     - initial enrollment succeeds and `kixel.service` becomes active;
+     - initial enrollment succeeds (`kixel.service` becomes active and opens
+       its listener port);
      - `/var/lib/kixel` and `/var/lib/kixel/<hash>/` have mode `0700`, and
        `key.pem` and `snapshot.json` have mode `0600`;
      - local MoQ publish/subscribe succeeds using control-delivered `auth_keys`;
      - restarting `kixel.service` while the mock control server is stopped
-       succeeds from cached state; and
-     - the control token does not appear in the Nix derivation, generated
-       systemd unit file, `/proc/<pid>/cmdline`, or journal logs.
-   - Verify NixOS eval-time assertion failures (e.g., `/nix/store/` path,
+       re-opens the listener port (`wait_for_open_port`) and passes a second
+       `kixel-test-client run` from cached state; and
+     - the control token does not appear in the generated systemd unit file,
+       `/proc/<pid>/cmdline`, or journal logs.
+   - Add a Nix flake check evaluating invalid `services.kixel` configurations
+     and asserting that evaluation fails for each guard (`/nix/store/`
+     `controlTokenFile`, `/nix/store/` `environmentFile` under `control`,
      `controlTokenFile` without `control`, and static-only options alongside
-     `control`) if straightforward.
+     `control`), verifying each test fails if its guard is removed.
 
 Tests: `nix build .#kixel --no-link`, native Linux `nix flake check`, and
 `just check` (if Rust changes).
