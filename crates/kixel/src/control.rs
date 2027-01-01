@@ -2,6 +2,7 @@
 //! sessions, private keys and forwarding state stay on this node.
 mod api;
 mod identity;
+mod report;
 mod snapshot;
 #[cfg(test)]
 mod test;
@@ -17,6 +18,9 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
+
+/// Counts every peer and uplink, leaving the default tier to local clients.
+const CLUSTER_TIER: &str = "cluster";
 
 pub(crate) struct Control {
     api: Api,
@@ -61,6 +65,7 @@ impl Control {
         let state = State::open(self.dir, bind)?;
         let csr = state.csr()?;
         state.configure(&mut node.relay);
+        node.relay.cluster.tier = Some(CLUSTER_TIER.to_owned());
 
         let mut feed = Feed::default();
         let online = async {
@@ -227,10 +232,12 @@ async fn serve(
         let enabled = snapshot.kixel;
         node.relay.kixel.enabled = Some(enabled);
         state.write("ca.pem", snapshot.mesh_ca.as_bytes())?;
-        let relay = moq_relay::Relay::load(node.relay.clone())
+        let registry = report::registry();
+        let relay = moq_relay::Relay::builder(node.relay.clone())
+            .with_stats(registry.clone())
+            .load()
             .await?
             .with_signals(false);
-        #[cfg(test)]
         let shutdown = relay.shutdown().clone();
         let cluster = relay.cluster().clone();
         let trigger = relay.shutdown_trigger().clone();
@@ -242,13 +249,27 @@ async fn serve(
             }
             Default::default()
         };
+        let reporter = report::Reporter::new(cluster.origin.clone(), registry);
+        reporter.replace(&plan.reports)?;
+        let mut reporting = std::pin::pin!(reporter.clone().run());
         let mut dials = Dials::default();
         #[cfg(test)]
         let public = relay.quic_addr().unwrap();
         #[cfg(test)]
         let bound = proxies.bound.clone();
         node.policy.replace(dials.apply(&cluster, plan)?);
-        let mut running = std::pin::pin!(crate::run_node(relay, node.policy.clone(), proxies));
+        let mut draining = shutdown.clone();
+        let running = crate::run_node(relay, node.policy.clone(), proxies);
+        let mut running = std::pin::pin!(async {
+            let mut running = std::pin::pin!(running);
+            tokio::select! {
+                result = &mut running => return result,
+                // No other route serves a report, so an open dashboard would
+                // hold its uplink for the whole drain.
+                () = draining.started() => reporter.retire(),
+            }
+            running.await
+        });
         let mut rebuild = None;
         let updates = async {
             loop {
@@ -290,6 +311,7 @@ async fn serve(
                     rebuild = Some((incoming, next_plan));
                     continue;
                 }
+                reporter.replace(&next_plan.reports)?;
                 let rules = dials.apply(&cluster, next_plan)?;
                 node.policy.replace(rules);
                 state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
@@ -304,6 +326,7 @@ async fn serve(
             () = signals.recv() => Some(Ok(())),
             result = &mut running => { result?; None },
             result = &mut renewal => Some(result.map(|never| match never {})),
+            result = &mut reporting => Some(result.map(|never| match never {})),
             result = updates => Some(result),
         };
         if let Some(result) = stop {

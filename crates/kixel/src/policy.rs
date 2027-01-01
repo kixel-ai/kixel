@@ -29,6 +29,8 @@ pub(crate) struct Rules {
     pub revoked: BTreeSet<String>,
     pub deadlines: BTreeMap<String, Wall>,
     pub kixel: bool,
+    /// Where accepted peers are counted. `cluster.tier` covers dialed links.
+    pub tier: Option<String>,
 }
 
 impl Rules {
@@ -115,6 +117,7 @@ impl Policy {
                 revoked: revoked_certs,
                 deadlines: BTreeMap::new(),
                 kixel,
+                tier: None,
             },
             active: Vec::new(),
         })))
@@ -269,6 +272,7 @@ impl State {
             let mut grant = moq_auth::Grant::new(peer.publish.clone(), peer.subscribe.clone());
             grant.root = peer.root.clone();
             grant.link = Some(moq_auth::Link::Peer);
+            grant.tier = self.rules.tier.clone();
             if self.rules.kixel {
                 grant.dial = peer.dial.clone();
                 grant.accept = peer.accept.clone();
