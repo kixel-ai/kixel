@@ -64,39 +64,30 @@ fn peer_defaults_are_scoped() {
     );
 }
 #[test]
-fn kixel_push_limits_are_available_from_cli_and_config() {
-    let cli = parse([
-        OsString::from("--listen-cert"),
-        OsString::from("listen.pem"),
-        OsString::from("--listen-key"),
-        OsString::from("listen.key"),
-        OsString::from("--kixel-client-pushes"),
-        OsString::from("3"),
-        OsString::from("--kixel-client-push-groups"),
-        OsString::from("4"),
-        OsString::from("--kixel-client-push-buffer"),
-        OsString::from("2KiB"),
-        OsString::from("--kixel-peer-pushes"),
-        OsString::from("5"),
-        OsString::from("--kixel-peer-push-groups"),
-        OsString::from("6"),
-        OsString::from("--kixel-peer-push-buffer"),
-        OsString::from("3KiB"),
-    ])
-    .resolve()
-    .unwrap();
-    assert_eq!(cli.relay.kixel.client.pushes, 3);
-    assert_eq!(cli.relay.kixel.client.push_groups, 4);
-    assert_eq!(
-        cli.relay.kixel.client.push_buffer.resolve().unwrap(),
-        Some(2 << 10)
-    );
-    assert_eq!(cli.relay.kixel.peer.pushes, 5);
-    assert_eq!(cli.relay.kixel.peer.push_groups, 6);
-    assert_eq!(
-        cli.relay.kixel.peer.push_buffer.resolve().unwrap(),
-        Some(3 << 10)
-    );
+fn kixel_push_limits_come_from_toml() {
+    let body = "[kixel.client]\npushes=3\npush_groups=4\npush_buffer='2KiB'\n\
+                [kixel.peer]\npushes=5\npush_groups=6\npush_buffer='3KiB'";
+    let kixel = configured(body, &[]).unwrap().relay.kixel;
+    assert_eq!(kixel.enabled, Some(true));
+    assert_eq!(kixel.client.pushes, 3);
+    assert_eq!(kixel.client.push_groups, 4);
+    assert_eq!(kixel.client.push_buffer.resolve().unwrap(), Some(2 << 10));
+    assert_eq!(kixel.peer.pushes, 5);
+    assert_eq!(kixel.peer.push_groups, 6);
+    assert_eq!(kixel.peer.push_buffer.resolve().unwrap(), Some(3 << 10));
+}
+
+#[test]
+fn push_limits_are_not_flags() {
+    for role in ["client", "peer"] {
+        for limit in ["pushes", "push-groups", "push-buffer"] {
+            let flag = format!("--kixel-{role}-{limit}");
+            for args in [vec![flag.clone(), "3".into()], vec![format!("{flag}=3")]] {
+                let error = Cli::parse(args.into_iter().map(OsString::from)).unwrap_err();
+                assert_eq!(error, format!("error: unrecognized argument: {flag}"));
+            }
+        }
+    }
 }
 
 #[test]
@@ -134,16 +125,6 @@ fn push_routing_enables_kixel_and_keeps_directional_peer_scopes() {
         ..Default::default()
     };
     assert!(disabled.resolve().is_err());
-
-    let limits = Cli {
-        kixel_client_pushes: Some(3),
-        listen_cert: Some(PathBuf::from("listen.pem")),
-        listen_key: Some(PathBuf::from("listen.key")),
-        ..Default::default()
-    }
-    .resolve()
-    .unwrap();
-    assert_eq!(limits.relay.kixel.enabled, Some(true));
 }
 #[test]
 fn resolve_sets_upstream_and_peer_scopes_without_transit_defaults() {
@@ -214,8 +195,14 @@ fn inbound_only_peer_from_toml_is_admission_only() {
         .policy
         .admit(&crate::test::tls_request(&hash, &[]))
         .unwrap();
-    assert_eq!(node.policy.revoke_matching(Some("edge"), None).unwrap(), 1);
-    assert!(lease.poll_closed(&kio::Waiter::noop()).is_ready());
+    assert!(lease.poll_closed(&kio::Waiter::noop()).is_pending());
+    let mut rules = node.policy.rules();
+    rules.peers.retain(|peer| peer.id != "edge");
+    node.policy.replace(rules);
+    assert_eq!(
+        lease.poll_closed(&kio::Waiter::noop()),
+        std::task::Poll::Ready(moq_auth::lease::Reason::Forbidden)
+    );
     assert!(node.relay.cluster.connect.is_empty());
 }
 
@@ -233,6 +220,9 @@ fn load_file_rejects_unsupported_relay_sections() {
         "[cluster]\ntoken = \"cluster.jwt\"\n",
         "[cluster.api]\nurl = \"https://peers.example\"\n",
         "[cluster.lan]\nenabled = true\n",
+        "peer_certs = \"mesh.pem\"\n",
+        "[kixel]\nenabled = \"yes\"\n",
+        "[kixel.client]\npush = 3\n",
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("node");
@@ -307,6 +297,42 @@ node = "moql://node.example/"
     );
     assert_eq!(relay.listen.config.tls.cert, [PathBuf::from("public.pem")]);
     assert_eq!(relay.cluster.node.as_deref(), Some("moql://node.example/"));
+}
+
+#[test]
+fn toml_refuses_two_values_for_one_mesh_setting() {
+    let load = |body: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        std::fs::write(&path, body).unwrap();
+        load_file(&path).map(|_| ())
+    };
+    for (wrapper, table, key) in [
+        ("peer_cert = 'a'", "connect.tls", "cert"),
+        ("peer_cert = 'a'", "cluster.listen", "cert"),
+        ("peer_key = 'a'", "connect.tls", "key"),
+        ("peer_key = 'a'", "cluster.listen", "key"),
+        ("mesh_ca = ['a']", "connect.tls", "root"),
+        ("mesh_ca = ['a']", "cluster.listen", "root"),
+        ("cluster_listen = '127.0.0.1:1'", "cluster.listen", "bind"),
+    ] {
+        let relay = format!("[{table}]\n{key} = '127.0.0.1:2'");
+        load(wrapper).unwrap();
+        load(&relay).unwrap();
+        let name = wrapper.split(' ').next().unwrap();
+        assert_eq!(
+            load(&format!("{wrapper}\n{relay}"))
+                .unwrap_err()
+                .to_string(),
+            format!("{name} conflicts with [{table}] {key}; set only one")
+        );
+    }
+    // One CA can back separate client and server certificates.
+    load("mesh_ca=['a']\n[connect.tls]\ncert='b'\nkey='c'\n[cluster.listen]\ncert='d'\nkey='e'")
+        .unwrap();
+    // Flags still take precedence over the file.
+    let tls = configured("[connect.tls]\ncert='file.pem'", &[]).unwrap();
+    assert_eq!(tls.relay.connect.tls.cert, Some(PathBuf::from("peer.pem")));
 }
 
 #[test]
@@ -540,15 +566,17 @@ proptest! {
         scope in prop::sample::select(vec!["dial", "accept", "push", "listen"]),
         kind in prop::sample::select(vec!["peer", "upstream"]),
         role in prop::sample::select(vec!["client", "peer"]),
-        limit in prop::sample::select(vec!["pushes=1", "push-groups=2", "push-buffer=1KiB"]),
+        limit in prop::sample::select(vec!["pushes=1", "push_groups=2", "push_buffer='1KiB'"]),
         path in "[a-z]{1,16}", scheme in prop::sample::select(vec!["tcp", "udp"]),
     ) {
         let body = format!("kixel=false\n[[{kind}]]\nurl='moql://host'\n{scope}='{path}'");
         let error = configured(&body, &[]).err().unwrap();
         prop_assert!(error.to_string().contains("kixel.enabled=true"));
-        for flag in [format!("--kixel-{role}-{limit}"), format!("--expose={path}={scheme}://host:123"),
-                     format!("--dial={scheme}://127.0.0.1:0={path}")] {
-            let error = configured("", &["--kixel=false", &flag]).err().unwrap();
+        let limits = format!("[kixel.{role}]\n{limit}");
+        for (body, flag) in [(limits.as_str(), None), ("", Some(format!("--expose={path}={scheme}://host:123"))),
+                             ("", Some(format!("--dial={scheme}://127.0.0.1:0={path}")))] {
+            let flags: Vec<_> = ["--kixel=false"].into_iter().chain(flag.as_deref()).collect();
+            let error = configured(body, &flags).err().unwrap();
             prop_assert!(error.to_string().contains("kixel.enabled=true"));
         }
     }

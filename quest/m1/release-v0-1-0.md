@@ -56,7 +56,6 @@ Release procedure:
 
 ## Required
 
-- [Trim asymmetric push CLI flags and enforce KIXEL_* env validation](/quest/m1/cli-config-cleanup.md) - settles breaking pre-v0.1.0 CLI flags and unknown `KIXEL_*` env checks before tagging
 - [Simplify services.kixel NixOS module and support control enrollment](/quest/m1/nixos-control.md) - settles the pre-v0.1.0 NixOS module API before tagging
 
 ## Waiting
