@@ -13,7 +13,7 @@
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
       outputHashes = {
-        "kio-0.8.0" = "sha256-VL4yyPHUoTnEzx/+4Q5EJ/phyZ91wwOWqsbzmOX5Q/k=";
+        "kio-0.8.0" = "sha256-AOJ0wde0yiNgdEj/FWt63R8ZHCdSpGDn81iKGLJJciU=";
       };
       packageFor = system:
         let

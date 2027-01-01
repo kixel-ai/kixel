@@ -31,6 +31,12 @@ struct UsageCli {
     /// mTLS-only peer QUIC listener.
     #[usage(long)]
     cluster_listen: Option<String>,
+    /// Full kixel.ai node control URL.
+    #[usage(long)]
+    control: Option<String>,
+    /// File containing the control bearer credential (or KIXEL_CONTROL_TOKEN).
+    #[usage(long)]
+    control_token_file: Option<PathBuf>,
     /// JWT verification JWK.
     #[usage(long)]
     auth_key: Option<PathBuf>,
@@ -100,6 +106,8 @@ pub(crate) struct Cli {
     pub(crate) listen_cert: Option<PathBuf>,
     pub(crate) listen_key: Option<PathBuf>,
     pub(crate) cluster_listen: Option<String>,
+    pub(crate) control: Option<String>,
+    pub(crate) control_token_file: Option<PathBuf>,
     pub(crate) auth_key: Option<PathBuf>,
     pub(crate) mesh_ca: Vec<PathBuf>,
     pub(crate) peer_cert: Option<PathBuf>,
@@ -127,11 +135,14 @@ impl Cli {
     {
         let args: Vec<_> = args.into_iter().collect();
         // Never let diagnostics for another argument include an inline credential.
-        if args
-            .iter()
-            .any(|arg| arg.as_encoded_bytes().starts_with(b"--token="))
-        {
-            return Err("error: unrecognized argument: --token".into());
+        for flag in ["--token", "--control-token"] {
+            if args.iter().any(|arg| {
+                arg.as_encoded_bytes()
+                    .strip_prefix(flag.as_bytes())
+                    .is_some_and(|rest| rest.starts_with(b"="))
+            }) {
+                return Err(format!("error: unrecognized argument: {flag}"));
+            }
         }
         let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
         let parsed = match UsageCli::parse_from(&refs) {
@@ -217,6 +228,8 @@ impl UsageCli {
             listen_cert: self.listen_cert,
             listen_key: self.listen_key,
             cluster_listen: self.cluster_listen,
+            control: self.control,
+            control_token_file: self.control_token_file,
             auth_key: self.auth_key,
             mesh_ca: self.mesh_ca,
             peer_cert: self.peer_cert,

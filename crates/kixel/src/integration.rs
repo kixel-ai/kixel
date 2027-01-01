@@ -1355,15 +1355,36 @@ async fn anycast_push_buffer_bounds_pending_groups() {
         finished.push(source.finish().expect("finish buffered source"));
     }
     let mut seen = Vec::new();
-    for (mut subscriber, publish) in subscribers {
-        while let Some(mut group) = subscriber
+    for (index, (mut subscriber, publish)) in subscribers.into_iter().enumerate() {
+        if let Some(mut group) = subscriber
             .recv_group()
             .await
             .expect("receive buffered group")
         {
-            while let Some(frame) = group.read_frame().await.expect("read buffered frame") {
-                seen.push(frame.payload[0]);
+            // Pressure can shed the only frame after the group was announced.
+            // MoQ reports that loss as Evicted instead of skipping the group.
+            match group.read_frame().await {
+                Err(moq_net::Error::Stream(moq_net::StreamError::Evicted)) => {}
+                Ok(Some(frame)) => {
+                    assert_eq!(&frame.payload[..], &[index as u8; 16 << 10]);
+                    assert!(
+                        group
+                            .read_frame()
+                            .await
+                            .expect("buffered frame end")
+                            .is_none()
+                    );
+                    seen.push(index);
+                }
+                other => panic!("expected one buffered frame or eviction, got {other:?}"),
             }
+            assert!(
+                subscriber
+                    .recv_group()
+                    .await
+                    .expect("buffered track end")
+                    .is_none()
+            );
         }
         kio::clock::timeout(Duration::from_secs(10), publish.closed())
             .await

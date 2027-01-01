@@ -2,6 +2,7 @@
 
 mod cli;
 mod config;
+mod control;
 mod policy;
 mod proxy;
 mod udp;
@@ -34,12 +35,21 @@ async fn main() -> Result<()> {
         }
         cli::Parsed::Run(cli) => cli,
     };
+    let control = cli
+        .control
+        .as_deref()
+        .map(|url| control::Control::new(url, cli.control_token_file.as_deref()))
+        .transpose()?;
+    let node = cli.resolve()?;
+    node.relay.log.init()?;
+    if let Some(control) = control {
+        return control.run(node).await;
+    }
     let NodeConfig {
         relay,
         policy,
         proxy,
-    } = cli.resolve()?;
-    relay.log.init()?;
+    } = node;
     let relay = moq_relay::Relay::load(relay).await?;
     let proxies = spawn_proxies(&proxy, &relay).await?;
     run_node(relay, policy, proxies).await

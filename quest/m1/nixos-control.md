@@ -17,7 +17,7 @@ KVM; converting existing `listenKey`, `peerKey`, or `tokenFile` options to
 Decided 2027-01-01 with the maintainer (`/quest-import`):
 
 - **Track as a dedicated `[S]` `m1` quest gated on
-  [control-client.md](/quest/m1/control-client.md).** ✅ Keeps PR #29 focused on
+  [the control client](https://github.com/kixel-ai/kixel/pull/29).** ✅ Keeps PR #29 focused on
   the Rust control client while giving issue #31 a clear owner once `--control`
   lands (rejected: fixing directly before PR #29 merges; folding into
   already-reviewed PR #29; closing #31).
@@ -109,10 +109,6 @@ Tests: `nix build .#kixel --no-link`, native Linux `nix flake check`, and
 
 - linux - `nix flake check` runs the KVM NixOS VM test
 - nix - verifies `nix build .#kixel --no-link` and `nix flake check`
-
-## Required
-
-- [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - supplies `--control`, `--control-token-file`, and `XDG_STATE_HOME` state handling
 
 ## Closes
 
