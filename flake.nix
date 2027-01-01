@@ -12,6 +12,9 @@
         "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
+      outputHashes = {
+        "kio-0.8.0" = "sha256-VL4yyPHUoTnEzx/+4Q5EJ/phyZ91wwOWqsbzmOX5Q/k=";
+      };
       packageFor = system:
         let
           pkgs = import nixpkgs { inherit system; };
@@ -25,9 +28,7 @@
           src = ./.;
           cargoLock = {
             lockFile = ./Cargo.lock;
-            outputHashes = {
-              "kio-0.8.0" = "sha256-VL4yyPHUoTnEzx/+4Q5EJ/phyZ91wwOWqsbzmOX5Q/k=";
-            };
+            inherit outputHashes;
           };
           cargoBuildFlags = [ "--package" "kixel" ];
           # Cargo tests run once in the Check workflow. Keep this build focused
@@ -71,7 +72,7 @@
         in
         if nixpkgs.lib.hasSuffix "-linux" system then {
           nixos = import ./nix/test.nix {
-            inherit pkgs;
+            inherit pkgs outputHashes;
             module = self.nixosModules.default;
             package = self.packages.${system}.kixel;
             src = self;

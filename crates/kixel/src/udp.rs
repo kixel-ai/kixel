@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use tokio::{
     net::UdpSocket,
     sync::mpsc,
@@ -21,47 +21,6 @@ const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // IPv4/IPv6 UDP's maximum payload. QUIC datagram paths are commonly smaller,
 // and kixel-net applies the current path limit when it drains each flow.
 const UDP_MAX_PACKET: usize = 65_507;
-
-/// Whether a proxy endpoint uses UDP. The scheme is accepted on CLI mappings,
-/// while the config file may use `protocol = "udp"` and an ordinary address.
-pub(crate) fn is_udp(protocol: Option<&str>, endpoint: &str) -> Result<bool> {
-    let scheme = endpoint
-        .split_once("://")
-        .map(|(scheme, _)| scheme)
-        .filter(|scheme| !scheme.is_empty());
-    match (protocol, scheme) {
-        (Some("udp"), Some("udp")) | (Some("udp"), None) | (None, Some("udp")) => Ok(true),
-        (Some("tcp"), None) | (None, None) => Ok(false),
-        (Some("tcp"), Some("tcp")) => Ok(false),
-        (Some(protocol), _) => anyhow::bail!("unsupported proxy protocol {protocol:?}"),
-        (None, Some(protocol)) => anyhow::bail!("unsupported proxy endpoint scheme {protocol:?}"),
-    }
-}
-
-/// Remove an explicit proxy scheme before passing an address to Tokio.
-pub(crate) fn address(endpoint: &str) -> &str {
-    endpoint
-        .strip_prefix("udp://")
-        .or_else(|| endpoint.strip_prefix("tcp://"))
-        .unwrap_or(endpoint)
-}
-
-/// Normalize a config-file protocol into the endpoint scheme used by the runtime.
-pub(crate) fn with_protocol(endpoint: String, protocol: Option<&str>) -> Result<String> {
-    match protocol {
-        None if endpoint.starts_with("tcp://") => {
-            Ok(endpoint.trim_start_matches("tcp://").to_owned())
-        }
-        None => Ok(endpoint),
-        Some("udp") if endpoint.starts_with("udp://") => Ok(endpoint),
-        Some("udp") if !endpoint.contains("://") => Ok(format!("udp://{endpoint}")),
-        Some("tcp") if endpoint.starts_with("tcp://") => {
-            Ok(endpoint.trim_start_matches("tcp://").to_owned())
-        }
-        Some("tcp") if !endpoint.contains("://") => Ok(endpoint),
-        Some(protocol) => anyhow::bail!("unsupported proxy protocol {protocol:?}"),
-    }
-}
 
 #[derive(Default)]
 struct Sessions {
@@ -225,9 +184,8 @@ pub(crate) fn spawn_expose(
     shutdown: shutdown::Observer,
     proxies: &mut Proxies,
 ) -> Result<()> {
-    let path = moq_net::Path::new(&mapping.path).context("invalid UDP expose path")?;
-    let target = address(&mapping.target).to_owned();
-    ensure!(!target.is_empty(), "UDP expose target cannot be empty");
+    let path = mapping.path;
+    let target = mapping.target;
     let acceptor = flows
         .accept(kixel_net::stream::Claim::new(path))
         .context("claim exposed UDP path")?;
@@ -329,16 +287,13 @@ pub(crate) async fn spawn_dial(
     shutdown: shutdown::Observer,
     proxies: &mut Proxies,
 ) -> Result<()> {
-    let bind = address(&mapping.bind);
-    let bind: SocketAddr = bind
-        .parse()
-        .with_context(|| format!("invalid UDP dial bind address {bind:?}"))?;
+    let bind = mapping.bind;
     let socket = Arc::new(
         UdpSocket::bind(bind)
             .await
             .with_context(|| format!("bind UDP dial listener {bind}"))?,
     );
-    let path = moq_net::Path::new(&mapping.path).context("invalid UDP dial path")?;
+    let path = mapping.path;
     #[cfg(test)]
     proxies.bound.push(socket.local_addr()?);
     proxies.tasks.spawn(serve(shutdown, async move |workers| {
