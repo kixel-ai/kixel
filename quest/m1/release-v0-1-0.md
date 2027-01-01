@@ -32,17 +32,16 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
 
 The signing secret cannot be read back, so `release.yml` verifies
 `SHA256SUMS.sig` offline against the committed P-256 public key file in this
-repository before anything is pushed or released (see
-[release-key-verify.md](/quest/m1/release-key-verify.md)). A mismatch or
-malformed key fails the job, and step 3 verifies the live `kixel.ai/install`
-channel end to end.
+repository (`scripts/release-signing.pub`) before anything is pushed or
+released. A mismatch or malformed key fails the job, and step 3 verifies the
+live `kixel.ai/install` channel end to end.
 
 Release procedure:
 
 1. Confirm `crates/kixel/Cargo.toml` version is `0.1.0`, `main` passes
    `just check` and `nix flake check`, `RELEASE_SIGNING_KEY` is configured
-   in `kixel-ai/kixel` GitHub Actions secrets, and the committed in-repo
-   release public key file matches the active key(s) in
+   in `kixel-ai/kixel` GitHub Actions secrets, and
+   `scripts/release-signing.pub` matches the active key(s) in
    `https://kixel.ai/install` before tagging.
 2. Tag and push `v0.1.0` on `main`, wait for `.github/workflows/release.yml` to
    complete, and confirm the GitHub Release contains all three `.tar.gz`
@@ -54,10 +53,6 @@ Release procedure:
    - `docker run --rm ghcr.io/kixel-ai/kixel:v0.1.0 --version` prints
      `kixel 0.1.0`.
    - `nix run github:kixel-ai/kixel/v0.1.0 -- --version` prints `kixel 0.1.0`.
-
-## Required
-
-- [Verify release signatures offline against an in-repo public key](/quest/m1/release-key-verify.md) - replaces live `kixel.ai/install` scraping in `release.yml` before cutting v0.1.0
 
 ## Waiting
 
