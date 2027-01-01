@@ -84,8 +84,11 @@ in
       default = null;
       example = "https://control.example.com/v1/projects/project/sites/site/nodes/node";
       description = ''
-        Full kixel.ai node control URL. Requires `cluster_listen` on a private IP
-        address. The node refuses static peers, upstreams and credentials with it.
+        Full kixel.ai node control URL. Set `cluster_listen` to a nonzero port
+        on a private IP, or use `0.0.0.0` or `[::]` for automatic detection.
+        Set an explicit private IP when several addresses qualify and the
+        route does not select one, or to pin the node to one interface.
+        The node refuses static peers, upstreams and credentials with it.
       '';
     };
 
@@ -151,7 +154,9 @@ in
         PrivateDevices = true;
         CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
         AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
-        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ];
+        # getifaddrs uses netlink to enumerate addresses for wildcard enrollment.
+        RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ]
+          ++ lib.optional (cfg.control != null) "AF_NETLINK";
         Restart = "on-failure";
         RestartSec = 2;
       };

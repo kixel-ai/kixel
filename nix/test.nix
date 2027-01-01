@@ -88,8 +88,8 @@ in
           enable = true;
           inherit package;
           settings = {
-            # Enrollment needs a private address, here the test VLAN's.
-            cluster_listen = "192.168.1.1:4445";
+            # Exercise private IP selection under the service sandbox.
+            cluster_listen = "0.0.0.0:4445";
             listen = {
               bind = "127.0.0.1:4443";
               tls.cert = "/etc/kixel-cert.pem";
@@ -129,7 +129,7 @@ in
       def check_running():
           machine.wait_for_open_port(4444)
           machine.succeed("ss -H -lun 'sport = :4443' | grep -q .")
-          machine.succeed("ss -H -lun 'src 192.168.1.1:4445' | grep -q .")
+          machine.succeed("ss -H -lun4 'src 0.0.0.0:4445' | grep -q .")
           machine.succeed("kixel-test-client run /etc/kixel-token.jwt /etc/kixel-ca.pem")
           machine.succeed("systemctl is-active --quiet kixel.service")
           pid = machine.succeed("systemctl show -P MainPID kixel.service").strip()
@@ -164,6 +164,11 @@ in
       with subtest("keep state private"):
           state = machine.succeed("find /var/lib/kixel -mindepth 1 -maxdepth 1").split()
           assert len(state) == 1, state
+          # Both the test VLAN and the default route have private addresses.
+          route = machine.succeed("ip -4 route get 192.0.2.1").split()
+          source = route[route.index("src") + 1]
+          san = machine.succeed(f"openssl x509 -in {state[0]}/leaf.pem -noout -ext subjectAltName")
+          assert san.splitlines()[-1].strip() == f"IP Address:{source}", san
           for path, mode in [("/var/lib/kixel", "700"), (state[0], "700"), (f"{state[0]}/key.pem", "600"), (f"{state[0]}/snapshot.json", "600")]:
               actual = machine.succeed(f"stat -c '%U %a' {path}").strip()
               assert actual == f"kixel {mode}", f"{path}: {actual}"

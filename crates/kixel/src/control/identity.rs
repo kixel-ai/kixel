@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use base64::Engine;
 use rcgen::{CertificateParams, KeyPair};
 use rustls::{
     RootCertStore,
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use x509_parser::prelude::{GeneralName, parse_x509_certificate};
 
+use super::lan;
 use crate::config::normalize_hash;
 
 pub(super) fn private(ip: IpAddr) -> bool {
@@ -108,11 +110,16 @@ pub(super) struct State {
     dir: PathBuf,
     _lock: File,
     pub key: KeyPair,
-    pub addr: SocketAddr,
+    pub bind: SocketAddr,
+    pub detector: std::sync::Arc<dyn lan::Detector>,
 }
 
 impl State {
-    pub fn open(dir: PathBuf, addr: SocketAddr) -> Result<Self> {
+    pub fn open(
+        dir: PathBuf,
+        bind: SocketAddr,
+        detector: std::sync::Arc<dyn lan::Detector>,
+    ) -> Result<Self> {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
@@ -142,6 +149,21 @@ impl State {
             .truncate(false)
             .open(dir.join("lock"))?;
         lock.try_lock().context("control state already in use")?;
+        // Upgrade the old two-file cache under the exclusive lock. The
+        // next publication must never leave a stale unversioned identity.
+        let legacy = dir.join("identity.json");
+        if legacy.try_exists()? {
+            // Old versions could crash on first enrollment after writing
+            // only JSON. Quarantine that orphan until the next good publish.
+            let pem = match fs::read(dir.join("leaf.pem")) {
+                Ok(pem) => pem,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => return Err(e.into()),
+            };
+            fs::rename(legacy, dir.join(identity_name(&pem)?))?;
+            #[cfg(unix)]
+            File::open(&dir)?.sync_all()?;
+        }
         let path = dir.join("key.pem");
         let key = if path.try_exists()? {
             KeyPair::from_pem(&fs::read_to_string(path)?)?
@@ -154,23 +176,65 @@ impl State {
             dir,
             _lock: lock,
             key,
-            addr,
+            bind,
+            detector,
         })
     }
 
-    pub fn csr(&self) -> Result<Csr> {
-        let ip = self.addr.ip();
-        ensure!(
-            private(ip) && self.addr.port() != 0,
-            "--control requires --cluster-listen with a private IP and nonzero port"
-        );
+    pub fn advertised(&self) -> Result<IpAddr> {
+        lan::advertised(self.bind, &*self.detector)
+    }
+
+    pub fn csr(&self, ip: IpAddr) -> Result<Csr> {
         let mut params = CertificateParams::new([ip.to_string()])?;
         params.distinguished_name = rcgen::DistinguishedName::new();
         Ok(Csr {
             csr_pem: params.serialize_request(&self.key)?.pem()?,
-            listen_port: self.addr.port(),
+            listen_port: self.bind.port(),
             advertised_ip: ip,
         })
+    }
+
+    pub fn cached(&self) -> Result<Identity> {
+        let pem = fs::read(self.dir.join("leaf.pem"))?;
+        let identity: Identity = self.read(&identity_name(&pem)?)?;
+        ensure!(
+            identity.cert_pem.as_bytes() == pem,
+            "cached mesh identity mismatch"
+        );
+        Ok(identity)
+    }
+
+    // leaf.pem is both the relay's watched file and the commit point for
+    // the cache. Its exact bytes name the already durable JSON, including
+    // when the same leaf is reissued with a different intermediate chain.
+    pub fn stage(&self, identity: &Identity) -> Result<String> {
+        let name = identity_name(identity.cert_pem.as_bytes())?;
+        self.write(&name, &serde_json::to_vec(identity)?)?;
+        Ok(name)
+    }
+
+    pub fn publish(&self, identity: &Identity) -> Result<()> {
+        let name = self.stage(identity)?;
+        let pem = identity.cert_pem.as_bytes();
+        self.write("leaf.pem", pem)?;
+        // A crash before cleanup merely leaves an unreferenced generation.
+        for entry in fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let file = entry.file_name();
+            if let Some(old) = file.to_str()
+                && let Some(id) = old
+                    .strip_prefix("identity-")
+                    .and_then(|s| s.strip_suffix(".json"))
+                && base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(id)
+                    .is_ok_and(|bytes| bytes.len() == 32)
+                && old != name
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn configure(&self, config: &mut moq_relay::Config) {
@@ -192,6 +256,13 @@ impl State {
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
         atomic(&self.dir, name, bytes)
     }
+}
+
+pub(super) fn identity_name(pem: &[u8]) -> Result<String> {
+    let sha = moq_crypto::provider::Sha256::new(&moq_tokio::crypto::provider())
+        .context("SHA-256 unavailable")?;
+    let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha.hash(pem));
+    Ok(format!("identity-{digest}.json"))
 }
 
 fn atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
