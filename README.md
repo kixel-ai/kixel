@@ -23,6 +23,14 @@ static peers, upstreams, mesh credentials, auth keys and the tunnel switch.
 When the panel disables tunnels, running proxies close and new starts with
 `--dial` or `--expose` fail.
 
+Under each uplink's root, the node offers its relay totals as the hidden
+broadcast `.kixel/node/<node id>`, with one `totals.json` track in the relay
+stats format. Peer and uplink links count under the `cluster` tier, so the
+default tier counts local clients only. Totals restart from zero with the
+relay and carry no broadcast name or session label. The node sends them only
+while someone is subscribed, and only if its uplink token may publish that
+path. Control mode therefore refuses `[stats]` and `cluster.tier` settings.
+
 Keep `$XDG_STATE_HOME/kixel` (by default `~/.local/state/kixel`) on private,
 persistent storage. Each control URL has its own directory with the private
 key, certificate and last validated policy, including upstream credentials and
@@ -78,6 +86,17 @@ to it. Restart the service after replacing it. An `environmentFile` that sets
 `KIXEL_CONTROL_TOKEN` also works. The `kixel` user must be able to read every
 file named in `settings`. Node state stays in `/var/lib/kixel`, which only that
 user can read.
+
+## Environment
+
+`KIXEL_TOKEN_FILE` sets `--token-file`, and an empty value counts as unset.
+`KIXEL_CONTROL_TOKEN` holds the control token itself. To catch typos, the node
+refuses to start when it finds any other `KIXEL_*` variable, except the
+installer's `KIXEL_INSTALL_DIR`.
+
+Kubernetes injects variables such as `KIXEL_SERVICE_HOST` and `KIXEL_PORT` into
+pods that share a namespace with a Service named `kixel` or `kixel-*`. Set
+`enableServiceLinks: false` in the pod spec to keep them out.
 
 ## License
 

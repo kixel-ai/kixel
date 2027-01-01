@@ -57,8 +57,6 @@ Release procedure:
 
 ## Required
 
-- [Report node relay totals upstream for kixel.ai Mesh](/quest/m1/node-stats-upstream.md) - publishes `.kixel/node/<id>` totals read by the Mesh dashboard
-- [Trim asymmetric push CLI flags and enforce KIXEL_* env validation](/quest/m1/cli-config-cleanup.md) - settles breaking pre-v0.1.0 CLI flags and unknown `KIXEL_*` env checks before tagging
 - [Verify release signatures offline against an in-repo public key](/quest/m1/release-key-verify.md) - replaces live `kixel.ai/install` scraping in `release.yml` before cutting v0.1.0
 
 ## Waiting

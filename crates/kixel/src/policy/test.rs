@@ -24,6 +24,20 @@ fn client_jwt_query_helpers_ignore_empty_values_but_detect_duplicates() {
     assert_eq!(query_jwts(Some("a=1&jwt=")), Vec::<String>::new());
 }
 
+/// Publish `policy`'s own rules again with new deadlines.
+fn renew(policy: &Policy, deadlines: &[(&str, Wall)]) {
+    let mut rules = policy.rules();
+    rules.deadlines = deadlines
+        .iter()
+        .map(|(leaf, expires)| ((*leaf).to_owned(), *expires))
+        .collect();
+    policy.replace(rules);
+}
+
+fn closed(lease: &Consumer) -> std::task::Poll<Reason> {
+    lease.poll_closed(&kio::Waiter::noop())
+}
+
 #[test]
 fn overlapping_leases_renew_and_revoke_only_live_matches() {
     let leaf = "44".repeat(32);
@@ -37,50 +51,49 @@ fn overlapping_leases_renew_and_revoke_only_live_matches() {
         BTreeSet::new(),
         true,
     );
-    let request = tls_request(&leaf, &[&leaf, &issuer]);
+    // Admission normalizes the chain, so rules match whatever case TLS reports.
+    let request = tls_request(&leaf, &[&leaf, &issuer.to_uppercase()]);
     let first = policy.admit(&request).unwrap();
     let second = policy.admit(&request).unwrap();
     drop(policy.admit(&request).unwrap());
     let unrelated = policy.admit(&tls_request(&other, &[])).unwrap();
     let expires = Wall::from_unix_secs(2_000_000_000);
+    let other_expires = Wall::from_unix_secs(2_100_000_000);
     let controller = policy.clone();
-    assert!(
-        controller
-            .renew_matching(Some("edge-a"), Some("bad"), expires)
-            .is_err()
-    );
-    assert!(
-        controller
-            .revoke_matching(Some("edge-a"), Some("bad"))
-            .is_err()
-    );
     assert_eq!(first.grant().expires, None);
-    controller
-        .renew_matching(Some("edge-a"), None, expires)
-        .unwrap();
+    assert_eq!(unrelated.grant().expires, None);
+    renew(&controller, &[(&leaf, expires), (&other, other_expires)]);
     assert_eq!(first.grant().expires, Some(expires));
     assert_eq!(second.grant().expires, Some(expires));
-    assert_eq!(unrelated.grant().expires, None);
-    assert_eq!(
-        controller
-            .revoke_matching(None, Some(&issuer.to_uppercase()))
-            .unwrap(),
-        2
-    );
-    for lease in [first, second] {
-        assert_eq!(
-            lease.poll_closed(&kio::Waiter::noop()),
-            std::task::Poll::Ready(Reason::Forbidden)
-        );
+    assert_eq!(unrelated.grant().expires, Some(other_expires));
+    assert_eq!(policy.0.lock().unwrap().active.len(), 3);
+
+    let mut rules = controller.rules();
+    rules.revoked.insert(issuer);
+    controller.replace(rules.clone());
+    for lease in [&first, &second] {
+        assert_eq!(closed(lease), std::task::Poll::Ready(Reason::Forbidden));
     }
-    assert!(unrelated.poll_closed(&kio::Waiter::noop()).is_pending());
+    assert!(closed(&unrelated).is_pending());
+    assert_eq!(policy.0.lock().unwrap().active.len(), 1);
     assert!(policy.admit(&request).is_err());
-    assert_eq!(controller.revoke_matching(None, Some(&issuer)).unwrap(), 0);
-    controller
-        .renew_matching(None, Some(&issuer), expires)
-        .unwrap();
-    assert_eq!(unrelated.grant().expires, None);
-    assert_eq!(controller.revoke_matching(Some("edge-b"), None).unwrap(), 1);
+
+    // Repeating the revocation, or renewing the revoked leaf, touches no one else.
+    controller.replace(rules.clone());
+    let later = Wall::from_unix_secs(2_050_000_000);
+    renew(&controller, &[(&leaf, later), (&other, other_expires)]);
+    assert_eq!(first.grant().expires, Some(expires));
+    assert_eq!(unrelated.grant().expires, Some(other_expires));
+    assert!(closed(&unrelated).is_pending());
+    assert!(policy.admit(&request).is_err());
+
+    rules.peers.retain(|peer| peer.id != "edge-b");
+    controller.replace(rules);
+    assert_eq!(
+        closed(&unrelated),
+        std::task::Poll::Ready(Reason::Forbidden)
+    );
+    assert!(policy.0.lock().unwrap().active.is_empty());
     assert!(policy.admit(&tls_request(&other, &[])).is_err());
 }
 
@@ -105,9 +118,7 @@ fn renewal_prunes_a_session_closed_before_its_update() {
     let waiter = kio::Waiter::new(Arc::new(Disconnect(second.clone())).into());
     assert!(first.poll_changed(&waiter).is_pending());
     let expires = Wall::from_unix_secs(2_000_000_000);
-    policy
-        .renew_matching(Some("edge-a"), None, expires)
-        .unwrap();
+    renew(&policy, &[(&leaf, expires)]);
     assert_eq!(first.grant().expires, Some(expires));
     assert!(second.poll_closed(&kio::Waiter::noop()).is_ready());
     assert_eq!(second.grant().expires, None);
@@ -122,7 +133,7 @@ fn renewal_prunes_a_session_that_closes_on_its_own_update() {
     let waiter = kio::Waiter::new(Arc::new(Disconnect(consumer.clone())).into());
     assert!(consumer.poll_changed(&waiter).is_pending());
     let expires = Wall::from_unix_secs(2_000_000_000);
-    policy.renew_matching(None, Some(&leaf), expires).unwrap();
+    renew(&policy, &[(&leaf, expires)]);
     assert_eq!(consumer.grant().expires, Some(expires));
     assert!(consumer.poll_closed(&kio::Waiter::noop()).is_ready());
     assert!(policy.0.lock().unwrap().active.is_empty());
@@ -180,7 +191,13 @@ proptest! {
         request.event = Event::Connect;
         request.token = Some(Token::new(Token::OUT_OF_BAND, leaf.clone()));
         prop_assert!(policy.admit(&request).is_err());
-        prop_assert_eq!(policy.revoke_matching(None, Some(leaf)).unwrap(), 1);
+        prop_assert_eq!(policy.0.lock().unwrap().active.len(), 1);
+        let mut rules = policy.rules();
+        rules.deadlines.insert(leaf.clone(), deadline);
+        rules.revoked.insert(leaf.clone());
+        policy.replace(rules);
+        prop_assert_eq!(closed(&lease), std::task::Poll::Ready(Reason::Forbidden));
+        prop_assert!(policy.0.lock().unwrap().active.is_empty());
     }
 
     #[test]
