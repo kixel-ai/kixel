@@ -12,8 +12,7 @@ revocation, align `moq-relay/web` feature behavior between tests and release
 builds (rejecting `[web]` and `[internal]`), clean up small Nix/release drift,
 and prove core policy and config invariants mechanically with property tests.
 
-Non-goals: proxy runtime bounds/lifecycle/UDP fallback fixes (owned by
-[proxy-hardening.md](/quest/m1/proxy-hardening.md)); implementing the
+Non-goals: proxy runtime bounds/lifecycle/UDP fallback fixes; implementing the
 `kixel.ai` control client or `Peer::with_fingerprints` (owned by
 [control-client.md](/quest/m1/control-client.md)); or adding a web/HTTP relay
 listener to `kixel`.
@@ -138,5 +137,4 @@ Tests and mechanical proofs:
 
 ## Related
 
-- [Harden TCP and UDP proxy bounds, lifecycle, and target handling](/quest/m1/proxy-hardening.md) - parallel quest; either order works (if this lands first it introduces the typed proxy mappings before runtime hardening, otherwise it adapts the hardened runtime)
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - builds live revocations on the unified `Policy` lease state

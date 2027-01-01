@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if command -v cargo >/dev/null 2>&1 && command -v just >/dev/null 2>&1; then
+# A cargo without rustfmt or clippy cannot run `just ci`.
+if cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1 &&
+    command -v just >/dev/null 2>&1; then
     exec just ci
 fi
 
@@ -9,5 +11,5 @@ if command -v nix >/dev/null 2>&1; then
     exec nix develop --command just ci
 fi
 
-echo "error: cargo/just not on PATH and nix is unavailable" >&2
+echo "error: needs just and cargo with rustfmt and clippy, or nix" >&2
 exit 127
