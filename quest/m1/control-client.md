@@ -61,8 +61,13 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
 - `kixel.ai` sends `kixel: false` until it enables WAN tunnels. Still implement
   and test the live `kixel` toggle against the mock server.
 
-Published API contract (bearer control token, under
-`/v1/projects/{pid}/sites/{sid}/nodes/{nid}`):
+The pinned `moq-dev/moq` revision predates `Peer::with_fingerprints`: start by
+updating `Cargo.lock` to a `main` at or past
+[moq-dev/moq#15089](https://github.com/moq-dev/moq/pull/15089).
+
+Published API contract (bearer control token). `--control` takes the node's full
+`controlUrl` as `kixel.ai` shows it, ending in
+`/v1/projects/{pid}/sites/{sid}/nodes/{nid}`, so no flag carries an ID:
 
 - `POST /csr` takes camelCase `{ csrPem, listenPort, advertisedIp }` and returns
   `{ certPem, meshCaPem, fingerprint, expiresAt }` (`expiresAt` is RFC 3339).
@@ -70,9 +75,15 @@ Published API contract (bearer control token, under
   complete snake_case snapshot, sent on connect and on every change, with a
   comment every 25s as a keepalive.
 - Upstream and peer entries omit `push` and `listen` for now: treat a missing
-  one as empty (none). `revoked_jtis` is not sent. `cert_hashes[].expires` is in
-  Unix seconds.
-- Upstream JWTs last 15 minutes and arrive refreshed in later snapshots.
+  one as empty (none). `cert_hashes[].expires` is in Unix seconds.
+- While `kixel` is `false`, upstream `dial` and `accept` are empty, but a peer's
+  may not be. Apply none of them and log a warning instead of refusing the
+  snapshot, which would also lose its revocations. Refuse to start when local
+  `--expose` or `--dial` mappings meet `kixel: false`, naming the cause; on a
+  live change to `false`, close those proxies and warn.
+- Upstream JWTs last 15 minutes, arrive refreshed in later snapshots, and always
+  grant `publish` on `.kixel/node/<id>`.
+- `kixel.ai` refuses a CSR for an IP another live node in the site advertises.
 
 Implementation guidance:
 
@@ -148,8 +159,6 @@ Implementation guidance:
        `peers[*].cert_hashes`. When revoking an intermediate CA hash,
        `kixel.ai` also drops affected leaves from `peers[*].cert_hashes` so
        outbound leaf pinning immediately excludes them too.
-     - `revoked_jtis` (optional): explicitly blocks revoked local client JWT
-       IDs immediately before expiry.
 3. **Live reconciliation, immediate cert revocation, and disk cache:**
    - Diff incoming upstream and peer lists cleanly: dial added peers, close
      removed outbound links immediately, and apply refreshed upstream JWTs in

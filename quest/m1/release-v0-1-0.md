@@ -30,6 +30,12 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
   `kixel.ai/install` downloads from GitHub Releases, so both earlier waits are
   cleared.
 
+The signing secret cannot be read back, and today only an install after
+publishing would show that it does not match the installer's key. First land a
+`release.yml` step that verifies `SHA256SUMS.sig` with the public key in
+`https://kixel.ai/install` before anything is pushed or released, failing the job
+on a mismatch or a missing key.
+
 Release procedure:
 
 1. Confirm `crates/kixel/Cargo.toml` version is `0.1.0`, `main` passes
@@ -56,4 +62,4 @@ Release procedure:
 
 ## Waiting
 
-- kixel.ai: deploy the node control endpoint that [control-client.md](/quest/m1/control-client.md) connects to. Check: a `kixel --control` node enrolls, receives a snapshot, and renews against the live `kixel.ai` endpoint.
+- kixel.ai: deploy the node control endpoint that [control-client.md](/quest/m1/control-client.md) connects to. Check: a `kixel --control` node enrolls, receives a snapshot, renews, and drops a revoked peer against the live `kixel.ai` endpoint, which refuses a CSR for an IP another live node advertises.

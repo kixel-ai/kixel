@@ -22,9 +22,8 @@ Decided 2026-12-31 with the maintainer (`/quest-plan`, read-only bug hunt):
 
 - **Plan proxy runtime hardening in `m1` and gate `v0.1.0` on it.** ✅ Fixes
   the remote UDP expose FD/memory DoS, detached shutdown leaks, and UDP session
-  slot leaks before cutting `v0.1.0`, and is unblocked immediately while
-  [control-client.md](/quest/m1/control-client.md) waits on upstream (rejected:
-  shipping `v0.1.0` without gating on these fixes; dropping without quests).
+  slot leaks before cutting `v0.1.0` (rejected: shipping `v0.1.0` without
+  gating on these fixes; dropping without quests).
 
 Implementation guidance:
 
