@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 tmp=$(mktemp -d)
 cleanup() {
     rm -rf "$tmp"
@@ -52,13 +52,12 @@ openssl dgst -sha256 -verify "$tmp/public.pem" \
     -signature "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS" >/dev/null
 verify_checksums
 
-# The installer embeds each key as the base64 body of its PEM.
-public_body() {
-    sed '/^-----/d' "$1" | tr -d '\n'
-}
+keys="$tmp/keys.pem"
+verify="$root/scripts/release-verify.sh"
 
-refuse_installer() {
-    if "$root/scripts/release-verify.sh" "$dist" "$tmp/installer" >/dev/null 2>"$tmp/refusal"; then
+# refuse NAME DIAGNOSTIC [DIST [PUBLIC_KEYS]]
+refuse() {
+    if "$verify" "${3-$dist}" "${4-$keys}" >/dev/null 2>"$tmp/refusal"; then
         echo "release signing: $1 unexpectedly verified" >&2
         exit 1
     fi
@@ -68,26 +67,50 @@ refuse_installer() {
     }
 }
 
+release="$tmp/public.pem"
+other="$tmp/other-public.pem"
+p384="$tmp/p384-public.pem"
 openssl ecparam -name prime256v1 -genkey -noout -out "$tmp/other.pem"
-openssl pkey -in "$tmp/other.pem" -pubout -out "$tmp/other-public.pem"
-release_key=$(public_body "$tmp/public.pem")
-other_key=$(public_body "$tmp/other-public.pem")
+openssl pkey -in "$tmp/other.pem" -pubout -out "$other"
+openssl ecparam -name secp384r1 -genkey -noout -out "$tmp/p384.pem"
+openssl pkey -in "$tmp/p384.pem" -pubout -out "$p384"
 
-printf '#!/bin/sh\nKEYS="%s"\nexit 1\n' "$release_key" > "$tmp/installer"
-"$root/scripts/release-verify.sh" "$dist" "$tmp/installer" >/dev/null
-printf 'KEYS="%s\n%s"\n' "$other_key" "$release_key" > "$tmp/installer"
-"$root/scripts/release-verify.sh" "$dist" "$tmp/installer" >/dev/null
+"$verify" "$dist" "$release" >/dev/null
+# A rotation lists both keys, in either order, and may separate them.
+cat "$other" "$release" > "$keys"
+"$verify" "$dist" "$keys" >/dev/null
+{ cat "$release"; echo; cat "$other"; } > "$keys"
+"$verify" "$dist" "$keys" >/dev/null
+printf '%s' "$(cat "$release")" > "$keys"
+"$verify" "$dist" "$keys" >/dev/null
 
-printf 'KEYS="%s"\n' "$other_key" > "$tmp/installer"
-refuse_installer "a different installer key" "not signed by any"
-printf 'KEYS=""\n' > "$tmp/installer"
-refuse_installer "an installer with an empty key list" "no release key"
-printf 'ORIGIN="https://kixel.ai"\n' > "$tmp/installer"
-refuse_installer "an installer without keys" "no KEYS assignment"
-printf 'KEYS="%s\n' "$release_key" > "$tmp/installer"
-refuse_installer "a truncated installer" "no KEYS assignment"
-printf 'KEYS="not-a-key"\n' > "$tmp/installer"
-refuse_installer "a malformed installer key" "not a public key"
+refuse "a different key" "not signed by any of the 1 key" "$dist" "$other"
+# Only a file whose every block is a P-256 key gets as far as this refusal.
+refuse "a throwaway key against the committed keys" "not signed by any of the" \
+    "$dist" "$root/scripts/release-signing.pub"
+
+refuse "a missing key file" "missing or empty: $tmp/absent" "$dist" "$tmp/absent"
+: > "$keys"
+refuse "an empty key file" "missing or empty: $keys"
+printf '\n\n' > "$keys"
+refuse "a key file without keys" "no public key in"
+sed '$d' "$release" > "$keys"
+refuse "a truncated key" "key 1 is truncated"
+cat "$release" >> "$keys"
+refuse "an unclosed key before another" "key 1 has no END line"
+{ echo garbage; cat "$release"; } > "$keys"
+refuse "content before a key" "outside a PUBLIC KEY block after key 0"
+{ cat "$release"; echo garbage; } > "$keys"
+refuse "content after a key" "outside a PUBLIC KEY block after key 1"
+{ cat "$release"; printf '%s\n' '-----BEGIN PUBLIC KEY-----' not-a-key '-----END PUBLIC KEY-----'; } > "$keys"
+refuse "a malformed key beside the release key" "key 2 is malformed"
+cat "$release" "$p384" > "$keys"
+refuse "a P-384 key beside the release key" "key 2 is not a P-256 key"
+
+mkdir "$tmp/unsigned"
+refuse "a release without checksums" "SHA256SUMS is missing or empty" "$tmp/unsigned" "$release"
+cp "$dist/SHA256SUMS" "$tmp/unsigned/SHA256SUMS"
+refuse "a release without a signature" "SHA256SUMS.sig is missing or empty" "$tmp/unsigned" "$release"
 
 printf '%s\n' tampered >> "$dist/kixel-v0.0.0-linux-x86_64.tar.gz"
 if verify_checksums; then
