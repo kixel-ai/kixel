@@ -977,6 +977,18 @@ async fn upstreams() {
     a_panel.apply(&mut a).await;
     assert!(connect().await.is_err());
     node.stop().await;
+    // A valid first-time client reaching the old listener during the
+    // toggle should get GOAWAY, not a permanent authentication failure.
+    let mut shutdown = a.live.shutdown.clone();
+    let guard = shutdown.serve();
+    a_panel.snapshot["kixel"] = json!(true);
+    a_panel.snapshot["auth_keys"] = json!([signing.verifying().unwrap().to_jwk()]);
+    a_panel.events.send_replace(a_panel.snapshot.clone());
+    timeout(WAIT, shutdown.started()).await.unwrap();
+    let viewer = timeout(WAIT, connect()).await.unwrap().unwrap();
+    drop(viewer);
+    drop(guard);
+    a.live = observe(&mut a.task, &mut a.rx).await;
     a.stop().await;
     b.stop().await;
 }

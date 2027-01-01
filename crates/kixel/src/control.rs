@@ -207,11 +207,10 @@ async fn serve(
                 let next_plan = incoming.plan(&api.id)?;
                 if rebuild.is_some() || incoming.kixel != enabled {
                     state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
+                    node.policy.replace(next_plan.draining_rules());
                     if rebuild.is_none() {
-                        // The relay freezes its dial set at GOAWAY. First
-                        // revoke all inbound leases, refuse new admissions
-                        // and wait for mesh to process the dial withdrawals.
-                        node.policy.replace(Default::default());
+                        // The relay freezes its dial set at GOAWAY. Wait
+                        // for mesh to process the dial withdrawals first.
                         dials = Dials::default();
                         let mut peers = cluster.peers();
                         while let Some(current) = peers.changed().await {
@@ -222,7 +221,7 @@ async fn serve(
                         trigger.start();
                     }
                     // Continue consuming complete snapshots during drain.
-                    // Only the next generation can admit or dial again.
+                    // Only the next generation can admit or dial peers.
                     rebuild = Some((incoming, next_plan));
                     continue;
                 }

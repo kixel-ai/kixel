@@ -112,6 +112,17 @@ pub(super) struct Plan {
     dials: Vec<(Peer, Option<String>)>,
 }
 
+impl Plan {
+    // Public clients still authenticate to receive GOAWAY. Neither peer
+    // links nor new tunnel grants may start on the retiring generation.
+    pub fn draining_rules(&self) -> Rules {
+        Rules {
+            keys: self.rules.keys.clone(),
+            ..Default::default()
+        }
+    }
+}
+
 impl Snapshot {
     pub fn plan(&self, id: &str) -> Result<Plan> {
         ensure!(self.id == id, "snapshot belongs to another node");
