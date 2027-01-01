@@ -6,8 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-use crate::config::{Endpoint, EndpointInput};
-use crate::proxy::{DialMapping, ExposeMapping};
+use crate::config::{DialMappingFile, Endpoint, EndpointInput, ExposeMappingFile};
 
 #[derive(Debug, usage_rs::Cli)]
 #[usage(
@@ -48,7 +47,7 @@ struct UsageCli {
     #[usage(long)]
     token_file: Option<PathBuf>,
     /// Enable kixel-00-wip tunnels and anycast push/listen routing.
-    #[usage(long, default_missing = "true")]
+    #[usage(long, default_missing = "true", num_args = 0..=1, require_equals = true)]
     kixel: Option<String>,
     /// Maximum pushed tracks per client. Enables kixel unless explicitly disabled.
     #[usage(long)]
@@ -84,29 +83,14 @@ struct UsageCli {
     #[usage(long)]
     dial: Vec<String>,
     /// Allow dial listeners outside loopback.
-    #[usage(long, default_missing = "true")]
+    #[usage(long, default_missing = "true", num_args = 0..=1, require_equals = true)]
     allow_non_loopback: Option<String>,
-    #[usage(subcommand)]
-    command: Option<Command>,
 }
 
-#[derive(Debug, usage_rs::Subcommands)]
-enum Command {
-    Expose(ExposeCommand),
-    Dial(DialCommand),
-}
-
-#[derive(Debug, usage_rs::Args)]
-struct ExposeCommand {
-    path: String,
-    target: String,
-}
-
-#[derive(Debug, usage_rs::Args)]
-struct DialCommand {
-    path: String,
-    #[usage(long)]
-    bind: String,
+#[derive(Debug)]
+pub(crate) enum Parsed {
+    Run(Box<Cli>),
+    Answer(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -131,37 +115,37 @@ pub(crate) struct Cli {
     pub(crate) upstreams: Vec<Endpoint>,
     pub(crate) peers: Vec<Endpoint>,
     pub(crate) revoked_certs: BTreeSet<String>,
-    pub(crate) expose: Vec<ExposeMapping>,
-    pub(crate) dial: Vec<DialMapping>,
-    pub(crate) allow_non_loopback: bool,
+    pub(crate) expose: Vec<ExposeMappingFile>,
+    pub(crate) dial: Vec<DialMappingFile>,
+    pub(crate) allow_non_loopback: Option<bool>,
 }
 
 impl Cli {
-    pub(crate) fn parse<I>(args: I) -> Result<Self, String>
+    pub(crate) fn parse<I>(args: I) -> Result<Parsed, String>
     where
         I: IntoIterator<Item = OsString>,
-        I::IntoIter: Iterator<Item = OsString>,
     {
-        let args = normalize_legacy_commands(args.into_iter().collect());
+        let args: Vec<_> = args.into_iter().collect();
+        // Never let diagnostics for another argument include an inline credential.
+        if args
+            .iter()
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"--token="))
+        {
+            return Err("error: unrecognized argument: --token".into());
+        }
         let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
         let parsed = match UsageCli::parse_from(&refs) {
             Ok(parsed) => parsed,
             Err(usage_rs::Error::Help { cmd, long }) => {
                 let text = usage_rs::help::render(UsageCli::spec(), cmd, long)
                     .unwrap_or_else(|| "kixel help unavailable".to_owned());
-                println!("{text}");
-                std::process::exit(0);
+                return Ok(Parsed::Answer(text));
             }
-            Err(usage_rs::Error::HelpAll { cmd }) => {
-                let text = usage_rs::help::render_all(UsageCli::spec(), cmd)
-                    .unwrap_or_else(|| "kixel help unavailable".to_owned());
-                println!("{text}");
-                std::process::exit(0);
-            }
-            Err(usage_rs::Error::Version { long }) => {
-                let _ = long;
-                println!("kixel {}", env!("CARGO_PKG_VERSION"));
-                std::process::exit(0);
+            Err(usage_rs::Error::Version { .. }) => {
+                return Ok(Parsed::Answer(format!(
+                    "kixel {}",
+                    env!("CARGO_PKG_VERSION")
+                )));
             }
             Err(usage_rs::Error::UnknownFlag { token }) => {
                 let token = String::from_utf8_lossy(token);
@@ -176,66 +160,22 @@ impl Cli {
                     .to_owned());
             }
         };
-        parsed.into_cli()
+        parsed
+            .into_cli(std::env::var_os("KIXEL_TOKEN_FILE"))
+            .map(Box::new)
+            .map(Parsed::Run)
     }
-}
-
-fn normalize_legacy_commands(args: Vec<OsString>) -> Vec<OsString> {
-    let mut output = Vec::with_capacity(args.len());
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].to_string_lossy().as_ref() {
-            "expose" if index + 2 < args.len() => {
-                output.push(OsString::from("--expose"));
-                output.push(OsString::from(format!(
-                    "{}={}",
-                    args[index + 1].to_string_lossy(),
-                    args[index + 2].to_string_lossy()
-                )));
-                index += 3;
-            }
-            "dial" if index + 2 < args.len() => {
-                let bind = args[index + 2].to_string_lossy();
-                if bind == "--bind" && index + 3 < args.len() {
-                    output.push(OsString::from("--dial"));
-                    output.push(OsString::from(format!(
-                        "{}={}",
-                        args[index + 3].to_string_lossy(),
-                        args[index + 1].to_string_lossy()
-                    )));
-                    index += 4;
-                } else if let Some(bind) = bind.strip_prefix("--bind=") {
-                    output.push(OsString::from("--dial"));
-                    output.push(OsString::from(format!(
-                        "{}={}",
-                        bind,
-                        args[index + 1].to_string_lossy()
-                    )));
-                    index += 3;
-                } else {
-                    output.push(args[index].clone());
-                    index += 1;
-                }
-            }
-            _ => {
-                output.push(args[index].clone());
-                index += 1;
-            }
-        }
-    }
-    output
 }
 
 impl UsageCli {
-    fn into_cli(self) -> Result<Cli, String> {
+    fn into_cli(self, env_token: Option<OsString>) -> Result<Cli, String> {
         let token_file = self
             .token_file
-            .or_else(|| std::env::var_os("KIXEL_TOKEN_FILE").map(PathBuf::from));
+            .or_else(|| env_token.filter(|path| !path.is_empty()).map(PathBuf::from));
         let allow_non_loopback = self
             .allow_non_loopback
             .map(|value| crate::config::parse_bool(&value))
-            .transpose()?
-            .unwrap_or(false);
+            .transpose()?;
         let expose = self
             .expose
             .into_iter()
@@ -244,7 +184,8 @@ impl UsageCli {
                     .rsplit_once('=')
                     .filter(|(path, target)| !path.is_empty() && !target.is_empty())
                     .ok_or_else(|| "--expose needs PATH=HOST:PORT".to_owned())?;
-                Ok(ExposeMapping {
+                Ok(ExposeMappingFile {
+                    protocol: None,
                     path: path.to_owned(),
                     target: target.to_owned(),
                 })
@@ -258,25 +199,13 @@ impl UsageCli {
                     .split_once('=')
                     .filter(|(bind, path)| !bind.is_empty() && !path.is_empty())
                     .ok_or_else(|| "--dial needs BIND_ADDR=PATH".to_owned())?;
-                Ok(DialMapping {
+                Ok(DialMappingFile {
+                    protocol: None,
                     path: path.to_owned(),
                     bind: bind.to_owned(),
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let mut expose = expose;
-        let mut dial = dial;
-        match self.command {
-            Some(Command::Expose(command)) => expose.push(ExposeMapping {
-                path: command.path,
-                target: command.target,
-            }),
-            Some(Command::Dial(command)) => dial.push(DialMapping {
-                path: command.path,
-                bind: command.bind,
-            }),
-            None => {}
-        }
         let peers = self
             .peer
             .into_iter()
@@ -316,3 +245,6 @@ impl UsageCli {
         })
     }
 }
+
+#[cfg(test)]
+mod test;

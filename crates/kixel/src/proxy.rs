@@ -1,27 +1,34 @@
 //! TCP proxying over kixel-net tunnels.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use moq_net::transport::poll::{RecvStream as _, SendStream as _};
 use std::{sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ProxyProtocol {
+    Tcp,
+    Udp,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ExposeMapping {
-    pub(crate) path: String,
+    pub(crate) protocol: ProxyProtocol,
+    pub(crate) path: moq_net::Path,
     pub(crate) target: String,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct DialMapping {
-    pub(crate) path: String,
-    pub(crate) bind: String,
+    pub(crate) protocol: ProxyProtocol,
+    pub(crate) path: moq_net::Path,
+    pub(crate) bind: std::net::SocketAddr,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProxyConfig {
     pub(crate) expose: Vec<ExposeMapping>,
     pub(crate) dial: Vec<DialMapping>,
-    pub(crate) allow_non_loopback: bool,
 }
 
 pub(crate) const PROXY_MAX_CONNECTIONS: usize = 128;
@@ -97,10 +104,8 @@ pub(crate) fn prepare_expose(
     mapping: ExposeMapping,
     tunnels: moq_relay::kixel::Tunnels,
 ) -> Result<ExposeRuntime> {
-    ensure!(!mapping.target.is_empty(), "expose target cannot be empty");
-    let path = moq_net::Path::new(&mapping.path).context("invalid expose path")?;
     let acceptor = tunnels
-        .accept(kixel_net::stream::Claim::new(path))
+        .accept(kixel_net::stream::Claim::new(mapping.path))
         .context("claim exposed TCP path")?;
     Ok(ExposeRuntime {
         acceptor,
@@ -156,17 +161,13 @@ pub(crate) struct DialRuntime {
 }
 
 pub(crate) async fn prepare_dial(mapping: DialMapping) -> Result<DialRuntime> {
-    let bind: std::net::SocketAddr = mapping
-        .bind
-        .parse()
-        .with_context(|| format!("invalid dial bind address {:?}", mapping.bind))?;
+    let bind = mapping.bind;
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("bind dial listener {bind}"))?;
-    let path = moq_net::Path::new(&mapping.path).context("invalid dial path")?;
     Ok(DialRuntime {
         listener,
-        path,
+        path: mapping.path,
         permits: Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS)),
     })
 }
@@ -256,7 +257,7 @@ pub(crate) async fn spawn_proxies(proxy: &ProxyConfig, relay: &moq_relay::Relay)
         .context("kixel flows are not enabled")?
         .flows();
     for mapping in proxy.expose.clone() {
-        if crate::udp::is_udp(None, &mapping.target)? {
+        if mapping.protocol == ProxyProtocol::Udp {
             crate::udp::spawn_expose(mapping, flows.clone())?;
         } else {
             let runtime = prepare_expose(mapping, tunnels.clone())?;
@@ -264,7 +265,7 @@ pub(crate) async fn spawn_proxies(proxy: &ProxyConfig, relay: &moq_relay::Relay)
         }
     }
     for mapping in proxy.dial.clone() {
-        if crate::udp::is_udp(None, &mapping.bind)? {
+        if mapping.protocol == ProxyProtocol::Udp {
             crate::udp::spawn_dial(mapping, flows.clone()).await?;
         } else {
             let runtime = prepare_dial(mapping).await?;

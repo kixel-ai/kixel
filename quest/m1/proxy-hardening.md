@@ -11,8 +11,7 @@ errors, UDP dial session tracking cannot leak slots on panic or close, UDP
 target fallback handles dual-stack and ICMP errors deterministically, and TCP
 proxies deliver low-latency, unambiguous reset semantics.
 
-Non-goals: CLI flag/subcommand changes or typed config parsing (owned by
-[cli-config-policy-hardening.md](/quest/m1/cli-config-policy-hardening.md));
+Non-goals: CLI flag/subcommand changes or typed config parsing;
 adding new proxy protocols beyond TCP and UDP; or dynamic `--control`
 reconfiguration (owned by [control-client.md](/quest/m1/control-client.md)).
 
@@ -128,5 +127,4 @@ Tests:
 
 ## Related
 
-- [Harden CLI, config validation, policy admission, and test proofs](/quest/m1/cli-config-policy-hardening.md) - parallel quest; either order works (if this lands first it uses the existing string mappings, otherwise the typed mappings)
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - relies on clean proxy shutdown during live `kixel` cluster rebuilds

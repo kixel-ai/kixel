@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use tokio::{
     net::UdpSocket,
     sync::mpsc,
@@ -25,47 +25,6 @@ const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // IPv4/IPv6 UDP's maximum payload. QUIC datagram paths are commonly smaller,
 // and kixel-net applies the current path limit when it drains each flow.
 const UDP_MAX_PACKET: usize = 65_507;
-
-/// Whether a proxy endpoint uses UDP. The scheme is accepted on CLI mappings,
-/// while the config file may use `protocol = "udp"` and an ordinary address.
-pub(crate) fn is_udp(protocol: Option<&str>, endpoint: &str) -> Result<bool> {
-    let scheme = endpoint
-        .split_once("://")
-        .map(|(scheme, _)| scheme)
-        .filter(|scheme| !scheme.is_empty());
-    match (protocol, scheme) {
-        (Some("udp"), Some("udp")) | (Some("udp"), None) | (None, Some("udp")) => Ok(true),
-        (Some("tcp"), None) | (None, None) => Ok(false),
-        (Some("tcp"), Some("tcp")) => Ok(false),
-        (Some(protocol), _) => anyhow::bail!("unsupported proxy protocol {protocol:?}"),
-        (None, Some(protocol)) => anyhow::bail!("unsupported proxy endpoint scheme {protocol:?}"),
-    }
-}
-
-/// Remove an explicit proxy scheme before passing an address to Tokio.
-pub(crate) fn address(endpoint: &str) -> &str {
-    endpoint
-        .strip_prefix("udp://")
-        .or_else(|| endpoint.strip_prefix("tcp://"))
-        .unwrap_or(endpoint)
-}
-
-/// Normalize a config-file protocol into the endpoint scheme used by the runtime.
-pub(crate) fn with_protocol(endpoint: String, protocol: Option<&str>) -> Result<String> {
-    match protocol {
-        None if endpoint.starts_with("tcp://") => {
-            Ok(endpoint.trim_start_matches("tcp://").to_owned())
-        }
-        None => Ok(endpoint),
-        Some("udp") if endpoint.starts_with("udp://") => Ok(endpoint),
-        Some("udp") if !endpoint.contains("://") => Ok(format!("udp://{endpoint}")),
-        Some("tcp") if endpoint.starts_with("tcp://") => {
-            Ok(endpoint.trim_start_matches("tcp://").to_owned())
-        }
-        Some("tcp") if !endpoint.contains("://") => Ok(endpoint),
-        Some(protocol) => anyhow::bail!("unsupported proxy protocol {protocol:?}"),
-    }
-}
 
 struct Session {
     send: mpsc::Sender<Vec<u8>>,
@@ -151,9 +110,8 @@ impl Sessions {
 /// Start an exposed UDP target. Every accepted flow gets its own connected
 /// local socket, so packets cannot cross between independent flows.
 pub(crate) fn spawn_expose(mapping: ExposeMapping, flows: moq_relay::kixel::Flows) -> Result<()> {
-    let path = moq_net::Path::new(&mapping.path).context("invalid UDP expose path")?;
-    let target = address(&mapping.target).to_owned();
-    ensure!(!target.is_empty(), "UDP expose target cannot be empty");
+    let path = mapping.path;
+    let target = mapping.target;
     let acceptor = flows
         .accept(kixel_net::stream::Claim::new(path))
         .context("claim exposed UDP path")?;
@@ -295,16 +253,13 @@ async fn connect_target(target: &str) -> Result<TargetSocket> {
 /// Start a local UDP bind. A single flow is retained for each local client
 /// address, with bounded channel capacity and idle eviction in the session task.
 pub(crate) async fn spawn_dial(mapping: DialMapping, flows: moq_relay::kixel::Flows) -> Result<()> {
-    let bind = address(&mapping.bind);
-    let bind: SocketAddr = bind
-        .parse()
-        .with_context(|| format!("invalid UDP dial bind address {bind:?}"))?;
+    let bind = mapping.bind;
     let socket = Arc::new(
         UdpSocket::bind(bind)
             .await
             .with_context(|| format!("bind UDP dial listener {bind}"))?,
     );
-    let path = moq_net::Path::new(&mapping.path).context("invalid UDP dial path")?;
+    let path = mapping.path;
     tokio::spawn(async move {
         if let Err(error) = run_dial(socket, path, flows).await {
             tracing::error!(%error, "UDP dial listener stopped");
@@ -426,27 +381,6 @@ async fn bridge_flow_socket(
 #[cfg(test)]
 mod test {
     use super::*;
-
-    #[test]
-    fn endpoint_protocols_are_explicit_and_normalized() {
-        assert!(is_udp(None, "udp://127.0.0.1:1").unwrap());
-        assert!(is_udp(Some("udp"), "127.0.0.1:1").unwrap());
-        assert!(!is_udp(Some("tcp"), "127.0.0.1:1").unwrap());
-        assert_eq!(address("udp://127.0.0.1:1"), "127.0.0.1:1");
-        assert_eq!(
-            with_protocol("127.0.0.1:1".into(), Some("udp")).unwrap(),
-            "udp://127.0.0.1:1"
-        );
-        assert_eq!(
-            with_protocol("tcp://127.0.0.1:1".into(), Some("tcp")).unwrap(),
-            "127.0.0.1:1"
-        );
-        assert_eq!(
-            with_protocol("tcp://127.0.0.1:1".into(), None).unwrap(),
-            "127.0.0.1:1"
-        );
-        assert!(with_protocol("127.0.0.1:1".into(), Some("sctp")).is_err());
-    }
 
     #[tokio::test]
     async fn oversized_packets_are_dropped_before_flow_send() {

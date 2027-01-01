@@ -1,27 +1,33 @@
 //! Admission policy and live mTLS peer leases.
 
 use std::{
-    collections::{BTreeSet, HashMap},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::Context;
+use kio::clock::Wall;
+use moq_auth::lease::{Consumer, Producer, Reason};
 
 use crate::config::normalize_hash;
 
-static NEXT_CONNECTION_HANDLE: AtomicU64 = AtomicU64::new(1);
+// AUTH_OK sends remaining milliseconds, added to the receiver's u64-ns wall
+// clock. Reserve the high bit for positive clock skew and time in transit.
+// This also bounds RFC 5280 year-9999 expiries saturated by the TLS stack.
+fn wire_expiry(expires: Wall) -> Wall {
+    expires.min(Wall::UNIX_EPOCH + Duration::from_nanos(i64::MAX as u64))
+}
 
 #[derive(Clone)]
-pub(crate) struct Policy {
-    pub(crate) auth_key: Option<moq_auth::VerifyingKey>,
-    pub(crate) peers: Vec<PeerAdmission>,
-    pub(crate) revoked_certs: BTreeSet<String>,
-    pub(crate) kixel: bool,
-    pub(crate) active: Arc<Mutex<HashMap<u64, ActiveLease>>>,
+pub(crate) struct Policy(Arc<Mutex<State>>);
+
+struct State {
+    auth_key: Option<moq_auth::VerifyingKey>,
+    peers: Vec<PeerAdmission>,
+    revoked_certs: BTreeSet<String>,
+    kixel: bool,
+    active: Vec<ActiveLease>,
 }
 
 #[derive(Clone, Debug)]
@@ -37,52 +43,23 @@ pub(crate) struct PeerAdmission {
     pub(crate) accept: moq_net::Prefixes,
 }
 
-#[derive(Debug)]
-#[allow(dead_code)]
-pub(crate) struct ActiveLease {
-    pub(crate) id: String,
-    pub(crate) chain: BTreeSet<String>,
-    pub(crate) producer: moq_auth::lease::Producer,
-    pub(crate) grant: moq_auth::Grant,
+struct ActiveLease {
+    id: String,
+    chain: BTreeSet<String>,
+    producer: Producer,
+    grant: moq_auth::Grant,
 }
 
-type PeerLease = (
-    u64,
-    String,
-    BTreeSet<String>,
-    moq_auth::lease::Producer,
-    moq_auth::lease::Consumer,
-);
-type AdmissionResult =
-    std::result::Result<(moq_auth::Grant, Option<PeerLease>), moq_relay::auth::Error>;
+impl ActiveLease {
+    fn matches(&self, peer_id: Option<&str>, hash: Option<&str>) -> bool {
+        peer_id == Some(&self.id) || hash.is_some_and(|hash| self.chain.contains(hash))
+    }
+}
 
 pub(crate) async fn admit_loop(mut admissions: moq_relay::auth::Admissions, policy: Policy) {
     while let Some(admission) = admissions.next().await {
         match policy.admit(&admission.request) {
-            Ok((grant, lease)) => {
-                let consumer = if let Some((handle, id, chain, producer, consumer)) = lease {
-                    {
-                        policy.prune();
-                        let mut active = policy
-                            .active
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        active.insert(
-                            handle,
-                            ActiveLease {
-                                id,
-                                chain,
-                                producer,
-                                grant: grant.clone(),
-                            },
-                        );
-                    }
-                    consumer
-                } else {
-                    moq_auth::lease::Consumer::fixed(grant)
-                };
-                admission.grant(consumer);
-            }
+            Ok(lease) => admission.grant(lease),
             Err(error) => {
                 tracing::debug!(?error, "kixel admission refused");
                 admission.refuse(error)
@@ -91,88 +68,104 @@ pub(crate) async fn admit_loop(mut admissions: moq_relay::auth::Admissions, poli
     }
 }
 
-#[allow(dead_code)]
 impl Policy {
-    fn prune(&self) {
-        self.active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .retain(|_, lease| {
-                lease
-                    .producer
-                    .poll_closed(&kio::Waiter::noop())
-                    .is_pending()
-            });
+    pub(crate) fn new(
+        auth_key: Option<moq_auth::VerifyingKey>,
+        peers: Vec<PeerAdmission>,
+        revoked_certs: BTreeSet<String>,
+        kixel: bool,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(State {
+            auth_key,
+            peers,
+            revoked_certs,
+            kixel,
+            active: Vec::new(),
+        })))
     }
 
-    pub(crate) fn matching_handles(
+    pub(crate) fn admit(
         &self,
-        peer_id: Option<&str>,
-        chain_hash: Option<&str>,
-    ) -> Vec<u64> {
-        self.prune();
-        let hash = chain_hash.and_then(|hash| normalize_hash(hash).ok());
-        self.active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter(|(_, lease)| {
-                peer_id.is_some_and(|id| lease.id == id)
-                    || hash.as_ref().is_some_and(|hash| lease.chain.contains(hash))
-            })
-            .map(|(handle, _)| *handle)
-            .collect()
+        request: &moq_auth::Request,
+    ) -> Result<Consumer, moq_relay::auth::Error> {
+        self.0.lock().expect("policy poisoned").admit(request)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the forthcoming control client")
+    )]
     pub(crate) fn renew_matching(
         &self,
         peer_id: Option<&str>,
         chain_hash: Option<&str>,
-        expires: kio::clock::Wall,
-    ) -> usize {
-        let handles = self.matching_handles(peer_id, chain_hash);
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for handle in &handles {
-            if let Some(lease) = active.get_mut(handle) {
-                lease.grant.expires = Some(expires);
+        expires: Wall,
+    ) -> anyhow::Result<usize> {
+        let hash = chain_hash.map(normalize_hash).transpose()?;
+        let mut state = self.0.lock().expect("policy poisoned");
+        state.prune();
+        let mut updated = 0;
+        for lease in &mut state.active {
+            if lease.matches(peer_id, hash.as_deref()) {
+                lease.grant.expires = Some(wire_expiry(expires));
                 lease.producer.update(lease.grant.clone());
+                updated += 1;
             }
         }
-        handles.len()
+        Ok(updated)
     }
 
+    /// Remove the peer or deny the chain hash before releasing any matching
+    /// lease. A racing admission either gets revoked here or sees the new rules.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called by the forthcoming control client")
+    )]
     pub(crate) fn revoke_matching(
         &self,
         peer_id: Option<&str>,
         chain_hash: Option<&str>,
-        reason: moq_auth::lease::Reason,
-    ) -> usize {
-        let handles = self.matching_handles(peer_id, chain_hash);
-        let mut active = self
+    ) -> anyhow::Result<usize> {
+        let hash = chain_hash.map(normalize_hash).transpose()?;
+        let mut state = self.0.lock().expect("policy poisoned");
+        if let Some(id) = peer_id {
+            state.peers.retain(|peer| peer.id != id);
+        }
+        if let Some(hash) = &hash {
+            state.revoked_certs.insert(hash.clone());
+        }
+        state.prune();
+        let mut revoked = 0;
+        for lease in state
             .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for handle in &handles {
-            if let Some(lease) = active.remove(handle) {
-                lease.producer.revoke(reason.clone());
+            .extract_if(.., |lease| lease.matches(peer_id, hash.as_deref()))
+        {
+            if lease.producer.revoke(Reason::Forbidden) == Reason::Forbidden {
+                revoked += 1;
             }
         }
-        handles.len()
+        Ok(revoked)
+    }
+}
+
+impl State {
+    fn prune(&mut self) {
+        self.active.retain(|lease| {
+            lease
+                .producer
+                .poll_closed(&kio::Waiter::noop())
+                .is_pending()
+        });
     }
 
-    pub(crate) fn admit(&self, request: &moq_auth::Request) -> AdmissionResult {
+    fn admit(&mut self, request: &moq_auth::Request) -> Result<Consumer, moq_relay::auth::Error> {
         if let Some(tls) = &request.tls {
-            if request
-                .token
-                .as_ref()
-                .is_some_and(|token| !token.value.is_empty())
+            if request.event.auth().is_some()
+                || request.token.is_some()
                 || has_jwt_query(request.query.as_deref())
             {
                 return Err(refused(
-                    "peer certificate cannot be combined with a client JWT",
+                    "peer certificate cannot be combined with client credentials",
                 ));
             }
             let leaf = normalize_hash(&tls.fingerprint)
@@ -196,6 +189,7 @@ impl Policy {
             if chain.iter().any(|hash| self.revoked_certs.contains(hash)) {
                 return Err(refused("peer certificate is revoked"));
             }
+            self.prune();
             let Some(peer) = self
                 .peers
                 .iter()
@@ -214,24 +208,15 @@ impl Policy {
                 grant.push = peer.push.clone();
                 grant.listen = peer.listen.clone();
             }
-            grant.expires = tls.expires.filter(|expires| {
-                // AUTH_OK carries a millisecond duration that the peer adds to its
-                // u64-nanosecond wall clock. Keep ordinary certificate expiries while
-                // refusing an unrepresentable far-future certificate deadline.
-                let wire_max =
-                    std::time::SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::MAX - 1_000_000);
-                std::time::SystemTime::from(*expires) <= wire_max
-            });
-            if request.event.auth().is_some() {
-                return Ok((grant, None));
-            }
-            let handle = NEXT_CONNECTION_HANDLE.fetch_add(1, Ordering::Relaxed);
-            let (producer, consumer) = moq_auth::lease::Producer::new(grant.clone());
-            let chain = chain.into_iter().collect();
-            return Ok((
+            grant.expires = tls.expires.map(wire_expiry);
+            let (producer, consumer) = Producer::new(grant.clone());
+            self.active.push(ActiveLease {
+                id: peer.id.clone(),
+                chain: chain.into_iter().collect(),
+                producer,
                 grant,
-                Some((handle, peer.id.clone(), chain, producer, consumer)),
-            ));
+            });
+            return Ok(consumer);
         }
         let Some(key) = &self.auth_key else {
             return Err(refused("client JWT authentication is not configured"));
@@ -277,10 +262,12 @@ impl Policy {
         let mut grant = moq_auth::Grant::new(permissions.publish, permissions.subscribe);
         grant.publish.rate = claims.publish.rate;
         grant.subscribe.rate = claims.subscribe.rate;
-        grant.push = permissions.push;
-        grant.listen = permissions.listen;
+        if self.kixel {
+            grant.push = permissions.push;
+            grant.listen = permissions.listen;
+        }
         grant.expires = claims.expires;
-        Ok((grant, None))
+        Ok(Consumer::fixed(grant))
     }
 }
 pub(crate) fn query_jwts(query: Option<&str>) -> Vec<String> {
@@ -302,3 +289,6 @@ pub(crate) fn refused(message: &str) -> moq_relay::auth::Error {
     tracing::warn!(%message, "admission refused");
     moq_relay::auth::Error::Refused(Default::default())
 }
+
+#[cfg(test)]
+mod test;
