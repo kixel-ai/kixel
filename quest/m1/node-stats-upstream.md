@@ -18,7 +18,7 @@ separate tiers (requires upstream `moq-relay` per-link tier support).
 Decided 2026-12-30 with the maintainer (`/quest-plan`, 24h audit follow-up):
 
 - **Track upstream node totals reporting as a dedicated `[S]` `m1` quest gated
-  on [control-client.md](/quest/m1/control-client.md).** ✅ Keeps
+  on the control client.** ✅ Keeps
   `control-client.md` focused on enrollment, snapshot sync, and revocation
   while giving issue #4 a clear owner for the `kixel.ai` Mesh dashboard
   (rejected: folding into `control-client.md`; leaving issue #4 unowned).
@@ -29,7 +29,7 @@ Implementation guidance:
    - When `--control` is enabled, observe the embedded `moq-relay`'s drained
      stats reports via `moq_stats`'s `Observer` and publish a single broadcast
      at `.kixel/node/<node id>` (using the node's own `id` from the control
-     snapshot in [control-client.md](/quest/m1/control-client.md)) beneath the
+     snapshot) beneath the
      uplink `root` carrying one `totals.json` track in the relay stats format
      (traffic in, traffic out, and viewer totals).
    - Never leak per-path traffic breakdowns or session labels upstream: if
@@ -52,10 +52,6 @@ with one local viewer on each node, both report viewer count `1`; the upstream
 observes only `.kixel/node/<node id>` / `totals.json` (never `.stats` or any
 local broadcast path); nothing is transmitted upstream when unsubscribed; and a
 cache-only node's token cannot publish another node's report. Plus `just check`.
-
-## Required
-
-- [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - supplies `--control`, node ID, and scoped uplink token
 
 ## Closes
 

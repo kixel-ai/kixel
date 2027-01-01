@@ -1252,7 +1252,7 @@ dependencies = [
 [[package]]
 name = "kio"
 version = "0.8.0"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "futures-util",
  "kio-macros",
@@ -1270,7 +1270,7 @@ dependencies = [
 [[package]]
 name = "kio-macros"
 version = "0.8.0"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1282,30 +1282,36 @@ name = "kixel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "base64 0.23.1",
  "futures-util",
  "kio",
  "kixel-net",
  "moq-auth",
+ "moq-crypto",
  "moq-net",
  "moq-relay",
  "moq-tokio",
  "pem 3.0.6",
  "rcgen",
+ "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
+ "time",
  "tokio",
  "toml",
  "tracing",
  "url",
  "usage-rs",
+ "x509-parser",
 ]
 
 [[package]]
 name = "kixel-net"
 version = "0.1.3"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1332,7 +1338,7 @@ dependencies = [
 [[package]]
 name = "kongest"
 version = "0.1.5"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "kio",
  "rand",
@@ -1362,7 +1368,7 @@ dependencies = [
 [[package]]
 name = "kuic"
 version = "0.1.7"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "bytes",
  "fastbloom",
@@ -1385,7 +1391,7 @@ dependencies = [
 [[package]]
 name = "kuic-sock"
 version = "0.1.4"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1552,7 +1558,7 @@ dependencies = [
 [[package]]
 name = "moq-auth"
 version = "0.22.7"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "base64 0.23.1",
  "hashbrown 0.17.2",
@@ -1580,7 +1586,7 @@ dependencies = [
 [[package]]
 name = "moq-crypto"
 version = "0.22.3"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "hex",
  "jni",
@@ -1604,24 +1610,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-json"
-version = "0.22.7"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
-dependencies = [
- "bytes",
- "kio",
- "moq-net",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "thiserror",
- "tracing",
-]
-
-[[package]]
 name = "moq-net"
 version = "0.22.7"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -1642,7 +1633,7 @@ dependencies = [
 [[package]]
 name = "moq-relay"
 version = "0.22.7"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "anyhow",
  "axum",
@@ -1662,7 +1653,6 @@ dependencies = [
  "libc",
  "moq-auth",
  "moq-net",
- "moq-stats",
  "moq-tokio",
  "qmux",
  "rand",
@@ -1685,25 +1675,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "moq-stats"
-version = "0.22.7"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
-dependencies = [
- "kio",
- "moq-json",
- "moq-net",
- "serde",
- "serde_json",
- "serde_with",
- "thiserror",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "moq-tokio"
 version = "0.22.7"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "bytes",
  "dns-lookup",
@@ -2013,7 +1987,7 @@ dependencies = [
 [[package]]
 name = "qmux"
 version = "0.8.7"
-source = "git+https://github.com/moq-dev/moq.git?branch=main#aaca78d624bce586e2f0d7e889138f9aef47a889"
+source = "git+https://github.com/moq-dev/moq.git?branch=main#eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2984,6 +2958,7 @@ dependencies = [
  "tokio",
  "tower-layer",
  "tower-service",
+ "tracing",
 ]
 
 [[package]]
@@ -3023,6 +2998,7 @@ version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",
@@ -3214,17 +3190,6 @@ name = "utf_types"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
-
-[[package]]
-name = "uuid"
-version = "1.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
-dependencies = [
- "getrandom 0.4.4",
- "js-sys",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "valuable"

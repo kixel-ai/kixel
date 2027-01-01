@@ -1,0 +1,232 @@
+//! Authenticated, bounded CSR and snapshot transport.
+use std::{net::IpAddr, time::Duration};
+
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::{Client, Response, Url, header};
+
+use super::{
+    identity::{Csr, Identity},
+    snapshot::Snapshot,
+};
+
+// Two missed 25s heartbeats distinguish a stalled stream from an idle mesh.
+const HEARTBEAT: Duration = Duration::from_secs(25);
+const STALL: Duration = Duration::from_secs(2 * HEARTBEAT.as_secs());
+// Use the same JSON envelope as moq-auth's HTTP service (2 MiB, including JWTs).
+const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
+
+pub(super) struct Api {
+    http: Client,
+    base: Url,
+    token: String,
+    pub id: String,
+    #[cfg(test)]
+    pub observed: Option<tokio::sync::mpsc::UnboundedSender<super::test::Observed>>,
+}
+
+impl Api {
+    pub fn new(url: &str, token: String) -> Result<Self> {
+        let base = Url::parse(url)?;
+        ensure!(
+            base.scheme() == "https"
+                || (base.scheme() == "http"
+                    && base
+                        .host_str()
+                        .and_then(|s| s.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+                        .is_some_and(|ip| ip.is_loopback())),
+            "--control needs HTTPS or loopback HTTP"
+        );
+        ensure!(
+            base.username().is_empty()
+                && base.password().is_none()
+                && base.query().is_none()
+                && base.fragment().is_none(),
+            "--control cannot carry credentials, a query or a fragment"
+        );
+        let parts: Vec<_> = base
+            .path_segments()
+            .context("missing control URL path")?
+            .collect();
+        let [.., "v1", "projects", project, "sites", site, "nodes", node] = parts.as_slice() else {
+            bail!("--control must end in /v1/projects/<project>/sites/<site>/nodes/<node>");
+        };
+        ensure!(
+            [project, site, node].iter().all(|id| !id.is_empty()),
+            "empty control URL identifier"
+        );
+        let id = node.to_string();
+        ensure!(
+            !token.is_empty() && header::HeaderValue::from_str(&token).is_ok(),
+            "invalid control token"
+        );
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(STALL)
+            .read_timeout(STALL)
+            .build()?;
+        Ok(Self {
+            #[cfg(test)]
+            observed: None,
+            http,
+            base,
+            token,
+            id,
+        })
+    }
+
+    fn endpoint(&self, path: &str) -> Url {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .expect("validated control URL")
+            .push(path);
+        url
+    }
+
+    pub async fn enroll(&self, csr: &Csr) -> Result<Identity> {
+        let mut response = checked(
+            self.http
+                .post(self.endpoint("csr"))
+                .bearer_auth(&self.token)
+                .timeout(STALL)
+                .json(csr)
+                .send()
+                .await?,
+        )?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= MAX_DOCUMENT,
+                "oversize CSR response"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub async fn connect(&self) -> Result<Stream> {
+        let response = checked(
+            self.http
+                .get(self.endpoint("stream"))
+                .bearer_auth(&self.token)
+                .header(header::ACCEPT, "text/event-stream")
+                .send()
+                .await?,
+        )?;
+        ensure!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.split(';').next() == Some("text/event-stream")),
+            "expected control event stream"
+        );
+        Ok(Stream {
+            response,
+            buffer: Vec::new(),
+            event: Event::default(),
+        })
+    }
+}
+
+fn checked(response: Response) -> Result<Response> {
+    let response = response.error_for_status()?;
+    ensure!(
+        response.status().is_success(),
+        "control endpoint refused redirect"
+    );
+    Ok(response)
+}
+
+// A rejected token or malformed response must never authorize an offline boot.
+pub(super) fn unavailable(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+        e.is_timeout()
+            || e.is_connect()
+            || e.is_body()
+            // Response::chunk maps broken HTTP frames to Decode. All JSON
+            // parsing happens separately, after reading complete frames.
+            || e.is_decode()
+            || e.status().is_some_and(|s| s.is_server_error())
+            || (e.is_request() && e.status().is_none())
+    }) || error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+}
+
+#[derive(Default)]
+struct Event {
+    snapshot: bool,
+    data: String,
+}
+
+impl Event {
+    fn line(&mut self, line: &str) -> Result<Option<Snapshot>> {
+        if line.is_empty() {
+            let event = std::mem::take(self);
+            return if event.snapshot {
+                Ok(Some(
+                    serde_json::from_str(&event.data).context("invalid control snapshot")?,
+                ))
+            } else {
+                Ok(None)
+            };
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => self.snapshot = value == "snapshot",
+            "data" => {
+                ensure!(
+                    self.data.len() + value.len() < MAX_DOCUMENT,
+                    "oversize snapshot"
+                );
+                self.data.push_str(value);
+                self.data.push('\n');
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+}
+
+pub(super) struct Stream {
+    response: Response,
+    buffer: Vec<u8>,
+    event: Event,
+}
+
+impl Stream {
+    pub async fn next(&mut self) -> Result<Snapshot> {
+        let mut scanned = 0;
+        loop {
+            let mut consumed = 0;
+            while let Some(offset) = self.buffer[scanned..].iter().position(|&b| b == b'\n') {
+                let end = scanned + offset;
+                ensure!(end - consumed <= MAX_DOCUMENT, "oversize SSE line");
+                let line = std::str::from_utf8(&self.buffer[consumed..end])?.trim_end_matches('\r');
+                consumed = end + 1;
+                scanned = consumed;
+                if let Some(snapshot) = self.event.line(line)? {
+                    self.buffer.drain(..consumed);
+                    return Ok(snapshot);
+                }
+            }
+            self.buffer.drain(..consumed);
+            scanned = self.buffer.len();
+            ensure!(scanned <= MAX_DOCUMENT, "oversize SSE line");
+            let Some(chunk) = self.response.chunk().await? else {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            };
+            self.buffer.extend_from_slice(&chunk);
+        }
+    }
+}
+
+pub(super) async fn reconnect(error: anyhow::Error) -> Result<()> {
+    if !unavailable(&error) {
+        return Err(error);
+    }
+    tracing::warn!(%error, "control unavailable, retaining last verified policy");
+    tokio::time::sleep(HEARTBEAT).await;
+    Ok(())
+}

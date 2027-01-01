@@ -1008,7 +1008,7 @@ fn client_jwt_isolation_rejects_bad_tokens_and_never_grants_peer_or_tunnel_right
         .with_id(moq_auth::TokenId::decode("ordinary-jti").unwrap());
     let token = signing.sign(&valid).expect("token");
     let policy = Policy {
-        auth_key: Some(signing.verifying().expect("verify key")),
+        auth_key: Some(moq_auth::VerifyingSet::new([signing.verifying().expect("verify key")]).unwrap()),
         peers: Vec::new(),
         revoked_certs: BTreeSet::new(),
         kixel: true,

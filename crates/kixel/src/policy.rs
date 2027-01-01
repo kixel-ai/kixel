@@ -17,7 +17,7 @@ static NEXT_CONNECTION_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub(crate) struct Policy {
-    pub(crate) auth_key: Option<moq_auth::VerifyingKey>,
+    pub(crate) auth_key: Option<moq_auth::VerifyingSet>,
     pub(crate) peers: Vec<PeerAdmission>,
     pub(crate) revoked_certs: BTreeSet<String>,
     pub(crate) kixel: bool,
@@ -40,6 +40,8 @@ pub(crate) struct PeerAdmission {
 #[derive(Debug)]
 #[allow(dead_code)]
 pub(crate) struct ActiveLease {
+    pub(crate) leaf: String,
+    pub(crate) original_expiry: Option<kio::clock::Wall>,
     pub(crate) id: String,
     pub(crate) chain: BTreeSet<String>,
     pub(crate) producer: moq_auth::lease::Producer,
@@ -58,18 +60,45 @@ type AdmissionResult =
 
 pub(crate) async fn admit_loop(mut admissions: moq_relay::auth::Admissions, policy: Policy) {
     while let Some(admission) = admissions.next().await {
-        match policy.admit(&admission.request) {
+        policy.respond(admission, &Default::default());
+    }
+}
+
+impl Policy {
+    pub(crate) fn respond(
+        &self,
+        admission: moq_relay::auth::Admission,
+        deadlines: &std::collections::BTreeMap<String, kio::clock::Wall>,
+    ) {
+        // Embedded admissions keep the original Connect facts, including
+        // its query. Only the new token authenticates an in-band refresh.
+        match self.decide(&admission.request, admission.attached()) {
             Ok((grant, lease)) => {
                 let consumer = if let Some((handle, id, chain, producer, consumer)) = lease {
                     {
-                        policy.prune();
-                        let mut active = policy
+                        self.prune();
+                        let mut active = self
                             .active
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let leaf =
+                            normalize_hash(&admission.request.tls.as_ref().unwrap().fingerprint)
+                                .unwrap();
+                        let mut grant = grant;
+                        let original_expiry = grant.expires;
+                        if let Some(deadline) =
+                            self.peers.iter().find(|p| p.id == id).and_then(|p| {
+                                p.cert_hashes.iter().filter_map(|h| deadlines.get(h)).max()
+                            })
+                        {
+                            grant.expires = Some(*deadline);
+                            producer.update(grant.clone());
+                        }
                         active.insert(
                             handle,
                             ActiveLease {
+                                leaf,
+                                original_expiry,
                                 id,
                                 chain,
                                 producer,
@@ -88,6 +117,51 @@ pub(crate) async fn admit_loop(mut admissions: moq_relay::auth::Admissions, poli
                 admission.refuse(error)
             }
         }
+    }
+}
+
+impl Policy {
+    pub(crate) fn replace(&mut self, rules: crate::control::Rules) {
+        self.prune();
+        let now = kio::clock::Wall::now();
+        let mut active = self.active.lock().expect("policy poisoned");
+        for (_, lease) in active.extract_if(|_, lease| {
+            if !lease.chain.is_disjoint(&rules.revoked) {
+                return true;
+            }
+            let Some(peer) = rules.peers.iter().find(|p| p.id == lease.id) else {
+                return true;
+            };
+            if !peer.cert_hashes.contains(&lease.leaf)
+                && lease.original_expiry.is_none_or(|end| end > now)
+            {
+                return true;
+            }
+            let Some(previous) = self.peers.iter().find(|p| p.id == lease.id) else {
+                return true;
+            };
+            if peer.root != previous.root
+                || peer.dial != previous.dial
+                || peer.accept != previous.accept
+                || peer.push != previous.push
+                || peer.listen != previous.listen
+            {
+                return true;
+            }
+            lease.grant.expires = peer
+                .cert_hashes
+                .iter()
+                .map(|hash| rules.deadlines[hash])
+                .max();
+            lease.producer.update(lease.grant.clone());
+            false
+        }) {
+            lease.producer.revoke(moq_auth::lease::Reason::Forbidden);
+        }
+        self.peers = rules.peers;
+        self.revoked_certs = rules.revoked;
+        self.kixel = rules.kixel;
+        self.auth_key = Some(rules.keys);
     }
 }
 
@@ -163,12 +237,18 @@ impl Policy {
         handles.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn admit(&self, request: &moq_auth::Request) -> AdmissionResult {
+        self.decide(request, request.event.auth().is_some())
+    }
+
+    fn decide(&self, request: &moq_auth::Request, attached: bool) -> AdmissionResult {
         if let Some(tls) = &request.tls {
-            if request
-                .token
-                .as_ref()
-                .is_some_and(|token| !token.value.is_empty())
+            if attached
+                || request
+                    .token
+                    .as_ref()
+                    .is_some_and(|token| !token.value.is_empty())
                 || has_jwt_query(request.query.as_deref())
             {
                 return Err(refused(
@@ -222,9 +302,6 @@ impl Policy {
                     std::time::SystemTime::UNIX_EPOCH + Duration::from_nanos(u64::MAX - 1_000_000);
                 std::time::SystemTime::from(*expires) <= wire_max
             });
-            if request.event.auth().is_some() {
-                return Ok((grant, None));
-            }
             let handle = NEXT_CONNECTION_HANDLE.fetch_add(1, Ordering::Relaxed);
             let (producer, consumer) = moq_auth::lease::Producer::new(grant.clone());
             let chain = chain.into_iter().collect();
@@ -236,7 +313,6 @@ impl Policy {
         let Some(key) = &self.auth_key else {
             return Err(refused("client JWT authentication is not configured"));
         };
-        let attached = request.event.auth().is_some();
         let query_token = if attached {
             Vec::new()
         } else {

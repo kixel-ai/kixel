@@ -240,6 +240,32 @@ impl Cli {
             .map(|hash| normalize_hash(hash))
             .collect::<Result<_>>()?;
 
+        ensure!(
+            self.control.is_some() || self.control_token_file.is_none(),
+            "--control-token-file needs --control"
+        );
+        if self.control.is_some() {
+            ensure!(
+                file.peer.is_empty()
+                    && file.upstream.is_empty()
+                    && revoked_certs.is_empty()
+                    && file.auth_key.is_none()
+                    && file.token_file.is_none()
+                    && file.mesh_ca.is_empty()
+                    && file.peer_cert.is_none()
+                    && file.peer_key.is_none()
+                    && file
+                        .kixel
+                        .as_ref()
+                        .and_then(KixelSetting::enabled)
+                        .is_none()
+                    && relay.cluster.listen.cert.is_empty()
+                    && relay.cluster.listen.key.is_empty()
+                    && relay.cluster.listen.root.is_empty()
+                    && relay.connect.tls == Default::default(),
+                "--control owns peers, upstreams, credentials, mesh TLS, revocations and kixel.enabled"
+            );
+        }
         let auth_key = file
             .auth_key
             .as_ref()
@@ -358,7 +384,8 @@ impl Cli {
             "inbound-only peers need --cluster-listen"
         );
         ensure!(
-            relay.cluster.listen.bind.is_none()
+            self.control.is_some()
+                || relay.cluster.listen.bind.is_none()
                 || (!relay.cluster.listen.root.is_empty()
                     && !relay.cluster.listen.cert.is_empty()
                     && !relay.cluster.listen.key.is_empty()),
@@ -466,10 +493,13 @@ impl Cli {
                 peer = peer
                     .with_import(publish.clone())
                     .with_export(subscribe.clone());
-                if cert_hashes.is_empty()
-                    || !cert_hashes.iter().all(|hash| revoked_certs.contains(hash))
-                {
+                if cert_hashes.is_empty() {
                     relay.cluster.connect.push(peer);
+                } else {
+                    let pins: Vec<_> = cert_hashes.difference(&revoked_certs).collect();
+                    if !pins.is_empty() {
+                        relay.cluster.connect.push(peer.with_fingerprints(pins));
+                    }
                 }
             }
             admission_peers.push(PeerAdmission {
@@ -487,7 +517,9 @@ impl Cli {
         Ok(NodeConfig {
             relay,
             policy: Policy {
-                auth_key,
+                auth_key: auth_key
+                    .map(|key| moq_auth::VerifyingSet::new([key]))
+                    .transpose()?,
                 peers: admission_peers,
                 revoked_certs,
                 kixel,
@@ -625,7 +657,7 @@ pub(crate) fn parse_bool(value: &str) -> Result<bool, String> {
         _ => Err(format!("invalid boolean {value:?}")),
     }
 }
-fn read_token(path: &Path) -> Result<String> {
+pub(crate) fn read_token(path: &Path) -> Result<String> {
     let token = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read token file {}", path.display()))?;
     ensure!(
@@ -635,7 +667,7 @@ fn read_token(path: &Path) -> Result<String> {
     );
     Ok(token.trim().to_owned())
 }
-fn token_root(token: &str) -> Result<String> {
+pub(crate) fn token_root(token: &str) -> Result<String> {
     let payload = token
         .split('.')
         .nth(1)
@@ -672,7 +704,7 @@ pub(crate) fn prefixes_or_empty(input: &PrefixInput) -> Result<moq_net::Prefixes
         _ => parse_prefixes(input.values()),
     }
 }
-fn ensure_secure_url(value: &str) -> Result<()> {
+pub(crate) fn ensure_secure_url(value: &str) -> Result<()> {
     let url = url::Url::parse(value).with_context(|| format!("invalid peer URL {value:?}"))?;
     ensure!(
         matches!(url.scheme(), "https" | "moqt" | "moql" | "wss" | "tls"),

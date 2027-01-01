@@ -4,6 +4,35 @@
 
 See [VISION.md](VISION.md) for architecture, scope, and non-goals.
 
+## Connecting a node
+
+Use the full node URL from kixel.ai. Keep its control token in a private file
+or set `KIXEL_CONTROL_TOKEN`. The file takes precedence.
+
+```sh
+kixel --control "$CONTROL_URL" --control-token-file ./control.token \
+  --cluster-listen 10.0.0.8:4443 \
+  --listen 0.0.0.0:4433 --listen-cert ./public.pem --listen-key ./public.key
+```
+
+Use a private address assigned to this machine and a fixed UDP port for
+`--cluster-listen`. The node generates its own mesh key and requests a
+certificate for that IP. The public listener keeps its separate TLS identity
+and authenticates local clients with project JWTs. Control mode replaces
+static peers, upstreams, mesh credentials, auth keys and the tunnel switch.
+When the panel disables tunnels, running proxies close and new starts with
+`--dial` or `--expose` fail.
+
+Keep `$XDG_STATE_HOME/kixel` (by default `~/.local/state/kixel`) on private,
+persistent storage. Each control URL has its own directory with the private
+key, certificate and last validated policy, including upstream credentials and
+revocations. During a control outage a restart can use that policy while the
+certificate remains valid. An explicit authentication failure stops the node.
+
+In static mode `--peer URL,cert=HASH` and TOML `cert_hashes` restrict both
+inbound and outbound mTLS to the listed, unrevoked SHA-256 leaf hashes. TLS
+still verifies the certificate chain and server name.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.

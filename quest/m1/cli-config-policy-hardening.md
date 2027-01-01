@@ -15,7 +15,7 @@ and prove core policy and config invariants mechanically with property tests.
 Non-goals: proxy runtime bounds/lifecycle/UDP fallback fixes (owned by
 [proxy-hardening.md](/quest/m1/proxy-hardening.md)); implementing the
 `kixel.ai` control client or `Peer::with_fingerprints` (owned by
-[control-client.md](/quest/m1/control-client.md)); or adding a web/HTTP relay
+the control client); or adding a web/HTTP relay
 listener to `kixel`.
 
 ## Plan
@@ -98,7 +98,7 @@ Implementation guidance:
      `self.kixel`.
    - Unify `Policy` rules and `active` leases under one synchronized state lock
      so `admit` + lease registration is atomic (eliminating the TOCTOU window
-     ahead of [control-client.md](/quest/m1/control-client.md)),
+     ahead of the control client),
      `renew_matching` and `revoke_matching` run in a single lock acquisition
      and return the exact count updated/revoked, and malformed `chain_hash`
      arguments return `Result` instead of being silently swallowed via `.ok()`.
@@ -139,4 +139,3 @@ Tests and mechanical proofs:
 ## Related
 
 - [Harden TCP and UDP proxy bounds, lifecycle, and target handling](/quest/m1/proxy-hardening.md) - parallel quest; either order works (if this lands first it introduces the typed proxy mappings before runtime hardening, otherwise it adapts the hardened runtime)
-- [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - builds live revocations on the unified `Policy` lease state

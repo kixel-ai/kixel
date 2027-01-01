@@ -2,6 +2,7 @@
 
 mod cli;
 mod config;
+mod control;
 mod policy;
 mod proxy;
 mod udp;
@@ -31,6 +32,12 @@ pub(crate) use proxy::{
 async fn main() -> Result<()> {
     moq_tokio::crypto::install_default();
     let cli = Cli::parse(std::env::args_os().skip(1)).map_err(|error| anyhow::anyhow!(error))?;
+    if let Some(url) = &cli.control {
+        let control = control::Control::new(url, cli.control_token_file.as_deref())?;
+        let config = cli.resolve()?;
+        config.relay.log.init()?;
+        return control.run(config).await;
+    }
     let NodeConfig {
         relay,
         policy,
@@ -642,6 +649,8 @@ listen = "127.0.0.1:8080"
         active.insert(
             first_handle,
             super::policy::ActiveLease {
+                leaf: leaf.clone(),
+                original_expiry: None,
                 id: "edge-a".into(),
                 chain: first_chain,
                 producer: first_producer,
@@ -651,6 +660,8 @@ listen = "127.0.0.1:8080"
         active.insert(
             second_handle,
             super::policy::ActiveLease {
+                leaf: leaf.clone(),
+                original_expiry: None,
                 id: "edge-a".into(),
                 chain: second_chain,
                 producer: second_producer,
