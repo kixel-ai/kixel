@@ -44,23 +44,38 @@ the boundary):
   and having `moq-dev/moq` depend on `kixel-ai/kixel`; dropping the extraction
   and narrowing `VISION.md`).
 
+Decided 2027-01-01 with the maintainer (`/quest-plan`, Rattle/snek rewrite):
+
+- **Move `kixel-00` extensions into `kixel-ai/kixel` directly as native Rattle
+  (`.rt`) crates + `mir2rs` bindings (building on
+  [`moq-dev/moq#14679`](https://github.com/moq-dev/moq/issues/14679) and
+  upstream `rattle/kixel_{net,route,relay,node}`) rather than extracting
+  hand-written Rust only to rewrite it in `m3`.** ✅ Avoids double-porting
+  `kixel-00` while aligning cleanly with `m3`'s native Rattle binary and
+  `snek`/`mir2rs` crates.io publishing (rejected: leaving `m2` Rust-only and
+  superseding in `m3`).
+
 This quest is sized `[L]` and kept atomic because moving the `kixel-00` wire
-crate, its `N:1` push framing, and its Tokio/relay adapters into
+crate, its `N:1` push framing, and its relay/transport adapters into
 `kixel-ai/kixel` must land together once upstream exposes the decoupling hooks
-so `crates/kixel` continues compiling without duplicate wire types.
+so `kixel` continues compiling without duplicate wire types.
 
 Implementation guidance:
 
 1. **Map every upstream `kixel-00` touchpoint before migrating:**
    - At the current `moq-dev/moq` pin (`eab0fa3`), four upstream crates consume
-     the `kixel-00` modules directly:
-     - `rs/kixel-net`: `_kixel`-gated `link`, `stream`, `datagram`, and `ALPN`
-       (moves to `kixel-ai/kixel`), alongside generic `transport::poll`,
-       sans-IO routing, and `identity` (stays in `moq-dev/moq`).
+     the `kixel-00` modules directly (and upstream is already porting
+     `kixel-00-wip` link control and `Service::MoqPush` to native Rattle in
+     [`moq-dev/moq#14679`](https://github.com/moq-dev/moq/issues/14679) over
+     `rattle/kixel_{net,route,relay,node}`):
+     - `rs/kixel-net` / `rattle/kixel_*`: `_kixel`-gated `link`, `stream`,
+       `datagram`, and `ALPN` (moves to `kixel-ai/kixel` as native Rattle +
+       `mir2rs`), alongside generic `transport::poll`, sans-IO routing, and
+       `identity` (stays in `moq-dev/moq`).
      - `rs/moq-net`: enables `kixel-net/_kixel` unconditionally, stores
        `kixel_net::link::Control` in `src/session.rs`, and hosts `N:1` push
        framing in `src/link/push*` (session hook stays in `moq-net`; `N:1`
-       push framing moves to `kixel-ai/kixel`).
+       push framing moves to `kixel-ai/kixel` as native Rattle + `mir2rs`).
      - `rs/moq-tokio`: hosts `src/link/` (`link.rs`) behind `_kixel` (transport
        extension hook stays in `moq-tokio`; `kixel-00` link adapter moves to
        `kixel-ai/kixel`).
@@ -69,24 +84,27 @@ Implementation guidance:
        to `kixel-ai/kixel`).
    - Align JS/TS package ownership with `@kixel/net` (`moq-dev/moq#15017`) so
      wire-spec and implementation ownership stay clear.
-2. **Move `kixel-00` crate, adapters, and specification into `kixel-ai/kixel`:**
+2. **Move `kixel-00` native Rattle crates, `mir2rs` adapters, and specification into `kixel-ai/kixel`:**
    - Once upstream `moq-net`, `moq-tokio`, and `moq-relay` expose generic
      extension hooks and compile without `kixel-net/_kixel`, move the `kixel-00`
-     wire crate (including `N:1` push framing, tests, fuzz targets, and
-     routing/protocol proofs), the Tokio/relay `kixel-00` adapters, and
-     `draft-lcurley-kixel.md` into `kixel-ai/kixel`'s workspace.
+     native Rattle wire crates (including `N:1` push framing, `1:1` stream
+     tunnels, datagram flows, AnTT proofs, and fuzz/parity suites — bringing in
+     `snek.toml` setup if
+     [snek-workspace-setup.md](/quest/m3/snek-workspace-setup.md) has not yet
+     landed), the `mir2rs` Rust adapters, and `draft-lcurley-kixel.md` into
+     `kixel-ai/kixel`.
    - Update `crates/kixel/Cargo.toml`, `crates/kixel/src/`, and
-     `crates/kixel-test-client/Cargo.toml` to consume the local `kixel-00`
-     crate on top of upstream's extension hooks with zero duplicate crate
-     copies in `Cargo.lock`.
+     `crates/kixel-test-client/Cargo.toml` to consume the local `mir2rs`-backed
+     `kixel-00` crate on top of upstream's extension hooks with zero duplicate
+     crate copies in `Cargo.lock`.
 3. **File the companion cleanup issue in `moq-dev/moq`:**
-   - Once `kixel-ai/kixel` owns and builds the extracted `kixel-00` crate and
-     adapters, file the companion removal issue in `moq-dev/moq` to retire the
-     migrated `_kixel` modules and `draft-lcurley-kixel.md`.
+   - Once `kixel-ai/kixel` owns and proves the extracted `kixel-00` Rattle
+     crates and adapters, file the companion removal issue in `moq-dev/moq` to
+     retire the migrated `_kixel` modules and `draft-lcurley-kixel.md`.
 
-Tests: `just ci`, `nix build .#kixel --no-link`, native Linux
-`nix flake check`, and `cargo tree -d` confirming no duplicate `kixel-net` /
-`moq-*` versions.
+Tests: `snek prove --check` on extracted `kixel-00` Rattle crates, `just ci`,
+`nix build .#kixel --no-link`, native Linux `nix flake check`, and
+`cargo tree -d` confirming no duplicate `kixel-net` / `moq-*` versions.
 
 ## Hosts
 
@@ -95,8 +113,10 @@ Tests: `just ci`, `nix build .#kixel --no-link`, native Linux
 
 ## Waiting
 
-- moq-dev/moq: `kixel-00` wire format stabilizes, `rs/kixel-net` drops its private `_kixel` gate for a clean split from generic poll/router primitives, and `rs/moq-net`, `rs/moq-tokio`, and `rs/moq-relay` expose public extension hooks so all three compile without depending on `kixel-00` wire modules (`kixel-net/_kixel`, `link::Control`, `src/link/push*`, `src/link.rs`, `src/kixel.rs`). Check: on `moq-dev/moq` `main`, `moq-net`, `moq-tokio`, and `moq-relay` build cleanly without `kixel-net/_kixel` and expose the extension hooks needed to mount `kixel-00` externally.
+- moq-dev/moq: `kixel-00` wire format stabilizes, `rs/kixel-net` drops its private `_kixel` gate for a clean split from generic poll/router primitives, [`moq-dev/moq#14679`](https://github.com/moq-dev/moq/issues/14679) ports `kixel-00` link control and `Service::MoqPush` to native Rattle, and `rs/moq-net`, `rs/moq-tokio`, and `rs/moq-relay` expose public extension hooks so all three compile without depending on `kixel-00` wire modules (`kixel-net/_kixel`, `link::Control`, `src/link/push*`, `src/link.rs`, `src/kixel.rs`). Check: on `moq-dev/moq` `main`, `moq-net`, `moq-tokio`, and `moq-relay` build cleanly without `kixel-net/_kixel` and expose the extension hooks needed to mount `kixel-00` externally.
 
 ## Related
 
-- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m2/stable-moq-deps.md) - publishes the extracted `kixel-00` crate and switches all `moq-dev/moq` dependencies to crates.io
+- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m2/stable-moq-deps.md) - publishes the extracted `kixel-00` `mir2rs` library crate via `snek release` and switches upstream `moq-dev/moq` dependencies to crates.io
+- [Set up snek and rattle workspace scaffolding with a first proven mir2rs crate](/quest/m3/snek-workspace-setup.md) - sets up `snek.toml` and `rattle/` proving gates ahead of or alongside this extraction
+- [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - consumes the extracted `kixel-00` native Rattle crates directly without `mir2rs`
