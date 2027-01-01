@@ -11,7 +11,6 @@ use anyhow::{Context, Result, ensure};
 use api::{Api, Stream};
 use base64::Engine;
 use identity::{Identity, State};
-pub(crate) use snapshot::Rules;
 use snapshot::{Dials, Snapshot};
 use std::{
     path::{Path, PathBuf},
@@ -165,10 +164,9 @@ async fn serve(
         node.relay.kixel.enabled = Some(enabled);
         node.relay.drain_timeout = Some(Duration::ZERO.into());
         state.write("ca.pem", snapshot.mesh_ca.as_bytes())?;
-        let mut relay = moq_relay::Relay::load(node.relay.clone()).await?;
+        let relay = moq_relay::Relay::load(node.relay.clone()).await?;
         let cluster = relay.cluster().clone();
         let trigger = relay.shutdown_trigger().clone();
-        let mut admissions = relay.admissions().context("missing embedded admissions")?;
         let proxies = if enabled {
             crate::spawn_proxies(&node.proxy, &relay).await?
         } else {
@@ -180,27 +178,23 @@ async fn serve(
         let mut dials = Dials::default();
         #[cfg(test)]
         let public = relay.quic_addr().unwrap();
-        let mut running = std::pin::pin!(crate::run_tasks(relay, proxies.tasks));
+        #[cfg(test)]
+        let bound = proxies.bound.clone();
+        let mut running = std::pin::pin!(crate::run_node(relay, node.policy.clone(), proxies));
         loop {
-            let rules = dials.apply(&cluster, plan)?;
-            let deadlines = rules.deadlines.clone();
-            node.policy.replace(rules);
+            node.policy.replace(dials.apply(&cluster, plan)?);
             #[cfg(test)]
             if let Some(tx) = &api.observed {
                 let _ = tx.send(test::Observed {
                     cluster: cluster.clone(),
                     trigger: trigger.clone(),
                     public,
-                    bound: proxies.bound.clone(),
+                    bound: bound.clone(),
                 });
             }
-            let mut update = std::pin::pin!(next(api, &mut stream));
-            let incoming = loop {
-                tokio::select! {
-                    result = &mut running => return result,
-                    result = &mut update => break result?,
-                    Some(admission) = admissions.next() => node.policy.respond(admission, &deadlines),
-                }
+            let incoming = tokio::select! {
+                result = &mut running => return result,
+                result = next(api, &mut stream) => result?,
             };
             plan = incoming.plan(&api.id)?;
             state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;

@@ -33,6 +33,7 @@ moq-relay = { git = "https://github.com/moq-dev/moq.git", branch = "main", defau
 moq-tokio = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["_kixel"] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["test-util"] }
 futures-util = "0.3"
 kio = { git = "https://github.com/moq-dev/moq.git", branch = "main" }

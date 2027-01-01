@@ -1,9 +1,9 @@
 //! Configuration loading and resolution for the kixel node.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashSet},
+    net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -14,7 +14,7 @@ use crate::{
     LOCAL_COST, UPSTREAM_COST,
     cli::Cli,
     policy::{PeerAdmission, Policy},
-    proxy::{DialMapping, ExposeMapping, ProxyConfig},
+    proxy::{DialMapping, ExposeMapping, ProxyConfig, ProxyProtocol},
 };
 
 #[derive(Clone, Debug, Deserialize)]
@@ -178,7 +178,9 @@ impl Cli {
         if self.kixel.is_some() {
             file.kixel = self.kixel.map(KixelSetting::Bool);
         }
-        let limit_routing = self.kixel_client_pushes.is_some()
+        let limit_routing = relay.kixel.client != Default::default()
+            || relay.kixel.peer != Default::default()
+            || self.kixel_client_pushes.is_some()
             || self.kixel_client_push_groups.is_some()
             || self.kixel_client_push_buffer.is_some()
             || self.kixel_peer_pushes.is_some()
@@ -206,19 +208,8 @@ impl Cli {
                 .parse()
                 .context("invalid --kixel-peer-push-buffer")?;
         }
-        file.allow_non_loopback |= self.allow_non_loopback;
-        file.expose
-            .extend(self.expose.into_iter().map(|mapping| ExposeMappingFile {
-                path: mapping.path,
-                target: mapping.target,
-                protocol: None,
-            }));
-        file.dial
-            .extend(self.dial.into_iter().map(|mapping| DialMappingFile {
-                path: mapping.path,
-                bind: mapping.bind,
-                protocol: None,
-            }));
+        file.expose.extend(self.expose);
+        file.dial.extend(self.dial);
         if !self.upstreams.is_empty() {
             file.upstream.extend(
                 self.upstreams
@@ -272,66 +263,28 @@ impl Cli {
             .map(moq_auth::VerifyingKey::from_file)
             .transpose()
             .context("failed to load --auth-key")?;
-        let endpoint_push_routing = file
-            .upstream
-            .iter()
-            .chain(file.peer.iter())
-            .any(EndpointInput::has_push_routing);
-        let proxy_routing = !file.expose.is_empty() || !file.dial.is_empty();
-        let kixel = match file.kixel.as_ref().and_then(KixelSetting::enabled) {
-            Some(enabled) => {
-                ensure!(
-                    enabled || (!endpoint_push_routing && !proxy_routing),
-                    "kixel.enabled=true is required when push/listen routing or TCP proxies are configured"
-                );
-                enabled
-            }
-            None => endpoint_push_routing || proxy_routing || limit_routing,
-        };
-        let proxy = ProxyConfig {
-            expose: file
-                .expose
+        let needs_kixel = limit_routing
+            || !file.expose.is_empty()
+            || !file.dial.is_empty()
+            || file
+                .upstream
                 .iter()
-                .map(|mapping| {
-                    crate::udp::with_protocol(mapping.target.clone(), mapping.protocol.as_deref())
-                        .map(|target| ExposeMapping {
-                            path: mapping.path.clone(),
-                            target,
-                        })
-                })
-                .collect::<Result<_>>()?,
-            dial: file
-                .dial
-                .iter()
-                .map(|mapping| {
-                    crate::udp::with_protocol(mapping.bind.clone(), mapping.protocol.as_deref())
-                        .map(|bind| DialMapping {
-                            path: mapping.path.clone(),
-                            bind,
-                        })
-                })
-                .collect::<Result<_>>()?,
-            allow_non_loopback: file.allow_non_loopback,
-        };
-        for mapping in &proxy.expose {
-            ensure!(!mapping.path.is_empty(), "proxy path cannot be empty");
-            ensure!(!mapping.target.is_empty(), "expose target cannot be empty");
-            moq_net::Path::new(&mapping.path)
-                .with_context(|| format!("invalid proxy path {:?}", mapping.path))?;
-        }
-        for mapping in &proxy.dial {
-            ensure!(!mapping.path.is_empty(), "proxy path cannot be empty");
-            moq_net::Path::new(&mapping.path)
-                .with_context(|| format!("invalid proxy path {:?}", mapping.path))?;
-            let bind: std::net::SocketAddr = crate::udp::address(&mapping.bind)
-                .parse()
-                .with_context(|| format!("invalid dial bind address {:?}", mapping.bind))?;
-            ensure!(
-                proxy.allow_non_loopback || bind.ip().is_loopback(),
-                "dial bind address {} is not loopback; pass --allow-non-loopback or set allow_non_loopback = true",
-                bind
-            );
-        }
+                .chain(&file.peer)
+                .any(EndpointInput::has_kixel_routing);
+        let kixel = file
+            .kixel
+            .as_ref()
+            .and_then(KixelSetting::enabled)
+            .unwrap_or(needs_kixel);
+        ensure!(
+            kixel || !needs_kixel,
+            "kixel.enabled=true is required for dial/accept/push/listen routing, TCP/UDP proxies or kixel limits"
+        );
+        let proxy = resolve_proxies(
+            file.expose,
+            file.dial,
+            self.allow_non_loopback.unwrap_or(file.allow_non_loopback),
+        )?;
         if let Some(cert) = file.peer_cert.clone() {
             if relay.cluster.listen.bind.is_some() {
                 relay.cluster.listen.cert = vec![cert.clone()];
@@ -349,7 +302,7 @@ impl Cli {
                 relay.cluster.listen.root = file.mesh_ca.clone();
             }
             relay.connect.tls.root = file.mesh_ca;
-            relay.connect.tls.system_roots = Some(true);
+            relay.connect.tls.system_roots.get_or_insert(true);
         }
         // The public listener is JWT-only. Keep the mesh CA on the dedicated
         // cluster listener and never ask local clients for certificates.
@@ -444,6 +397,8 @@ impl Cli {
         }
 
         let mut admission_peers = Vec::new();
+        let mut peer_ids = HashSet::new();
+        let mut peer_hashes = HashSet::new();
         for input in file.peer {
             let endpoint = input.into_endpoint();
             ensure!(
@@ -455,6 +410,12 @@ impl Cli {
                 .iter()
                 .map(|hash| normalize_hash(hash.as_str()))
                 .collect::<Result<_>>()?;
+            for hash in &cert_hashes {
+                ensure!(
+                    peer_hashes.insert(hash.clone()),
+                    "duplicate peer certificate hash {hash}"
+                );
+            }
             let url = endpoint.url.clone();
             if let Some(url) = &url {
                 ensure!(!url.is_empty(), "peer URL cannot be empty");
@@ -471,6 +432,7 @@ impl Cli {
                 .or_else(|| url.clone())
                 .or_else(|| cert_hashes.iter().next().cloned())
                 .context("peer needs id or URL")?;
+            ensure!(peer_ids.insert(id.clone()), "duplicate peer id {id:?}");
             let publish = prefixes_or_all(&endpoint.publish)?;
             let subscribe = prefixes_or_all(&endpoint.subscribe)?;
             let push = prefixes_or_empty(&endpoint.push)?;
@@ -480,7 +442,9 @@ impl Cli {
             if let Some(url) = url {
                 let mut peer = moq_relay::cluster::Peer::new(url)
                     .with_cost(endpoint.cost.unwrap_or(LOCAL_COST));
-                if let Some(root) = endpoint.root.clone() {
+                // Outbound peers default to the global root. Inbound grants
+                // default to the requested path, so preserve an explicit "" there.
+                if let Some(root) = endpoint.root.as_deref().filter(|root| !root.is_empty()) {
                     peer = peer.with_root(root);
                 }
                 if kixel {
@@ -516,15 +480,7 @@ impl Cli {
         }
         Ok(NodeConfig {
             relay,
-            policy: Policy {
-                auth_key: auth_key
-                    .map(|key| moq_auth::VerifyingSet::new([key]))
-                    .transpose()?,
-                peers: admission_peers,
-                revoked_certs,
-                kixel,
-                active: Arc::new(Mutex::new(HashMap::new())),
-            },
+            policy: Policy::new(auth_key, admission_peers, revoked_certs, kixel),
             proxy,
         })
     }
@@ -570,12 +526,17 @@ impl EndpointInput {
         }
     }
 
-    fn has_push_routing(&self) -> bool {
+    fn has_kixel_routing(&self) -> bool {
         match self {
             Self::Url(_) => false,
-            Self::Object(endpoint) => {
-                !endpoint.push.values().is_empty() || !endpoint.listen.values().is_empty()
-            }
+            Self::Object(endpoint) => [
+                &endpoint.dial,
+                &endpoint.accept,
+                &endpoint.push,
+                &endpoint.listen,
+            ]
+            .iter()
+            .any(|scope| !scope.values().is_empty()),
         }
     }
 }
@@ -634,11 +595,12 @@ pub(crate) fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)
             !has_root(listen_tls_root),
             "[listen.tls] root is not supported by kixel; public listeners are JWT-only"
         );
-        let web = table.get("web").and_then(toml::Value::as_table);
-        ensure!(
-            !has_root(table.get("web")) && !has_root(web.and_then(|web| web.get("https"))),
-            "[web] root and [web.https] root are not supported by kixel; public listeners are JWT-only"
-        );
+        for key in ["web", "internal"] {
+            ensure!(
+                !table.contains_key(key),
+                "[{key}] is not supported by kixel"
+            );
+        }
     }
     Ok((
         toml::Value::try_into(value).context("invalid relay configuration")?,
@@ -685,6 +647,16 @@ pub(crate) fn normalize_hash(hash: &str) -> Result<String> {
         .get(..7)
         .filter(|prefix| prefix.eq_ignore_ascii_case("sha256:"))
         .map_or(hash, |_| &hash[7..]);
+    if hash.contains(':') {
+        // Also accept a separator after the last byte, as in older config files.
+        ensure!(
+            hash.strip_suffix(':')
+                .unwrap_or(hash)
+                .split(':')
+                .all(|byte| byte.len() == 2),
+            "certificate hash separators must delimit hexadecimal bytes"
+        );
+    }
     let value = hash.to_ascii_lowercase().replace(':', "");
     ensure!(
         value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -730,3 +702,91 @@ fn parse_prefixes(values: &[String]) -> Result<moq_net::Prefixes> {
         })
         .collect()
 }
+
+fn proxy_endpoint<'a>(
+    address: &'a str,
+    protocol: Option<&str>,
+) -> Result<(ProxyProtocol, &'a str)> {
+    let parse = |value| match value {
+        "tcp" => Ok(ProxyProtocol::Tcp),
+        "udp" => Ok(ProxyProtocol::Udp),
+        _ => anyhow::bail!("unsupported proxy protocol {value:?}"),
+    };
+    let configured = protocol.map(parse).transpose()?;
+    let (protocol, address) = match address.split_once("://") {
+        Some((scheme, address)) => {
+            let scheme = parse(scheme)?;
+            ensure!(
+                configured.is_none_or(|p| p == scheme),
+                "proxy protocol conflicts with endpoint scheme"
+            );
+            (scheme, address)
+        }
+        None => (configured.unwrap_or(ProxyProtocol::Tcp), address),
+    };
+    ensure!(!address.is_empty(), "proxy address cannot be empty");
+    ensure!(!address.contains("://"), "multiple proxy endpoint schemes");
+    Ok((protocol, address))
+}
+
+fn proxy_path(path: &str) -> Result<moq_net::Path> {
+    ensure!(!path.is_empty(), "proxy path cannot be empty");
+    moq_net::Path::new(path).with_context(|| format!("invalid proxy path {path:?}"))
+}
+
+fn resolve_proxies(
+    expose: Vec<ExposeMappingFile>,
+    dial: Vec<DialMappingFile>,
+    allow_non_loopback: bool,
+) -> Result<ProxyConfig> {
+    let mut proxy = ProxyConfig::default();
+    let mut paths = HashSet::new();
+    for mapping in expose {
+        let (protocol, target) = proxy_endpoint(&mapping.target, mapping.protocol.as_deref())?;
+        // Validate HOST:PORT without resolving DNS until a connection arrives.
+        ensure!(
+            target.parse::<SocketAddr>().is_ok()
+                || target.rsplit_once(':').is_some_and(|(host, port)| {
+                    !host.is_empty()
+                        && !host.contains([':', '/', '[', ']', '@', '?', '#'])
+                        && !host.contains(char::is_whitespace)
+                        && port.parse::<u16>().is_ok()
+                }),
+            "invalid expose target {target:?}, expected HOST:PORT"
+        );
+        let path = proxy_path(&mapping.path)?;
+        ensure!(
+            paths.insert((protocol, path.clone())),
+            "duplicate {protocol:?} expose path {path}"
+        );
+        proxy.expose.push(ExposeMapping {
+            protocol,
+            path,
+            target: target.to_owned(),
+        });
+    }
+    let mut binds = HashSet::new();
+    for mapping in dial {
+        let (protocol, bind) = proxy_endpoint(&mapping.bind, mapping.protocol.as_deref())?;
+        let bind: SocketAddr = bind
+            .parse()
+            .with_context(|| format!("invalid dial bind address {bind:?}"))?;
+        ensure!(
+            allow_non_loopback || bind.ip().is_loopback(),
+            "dial bind address {bind} is not loopback; pass --allow-non-loopback or set allow_non_loopback = true"
+        );
+        ensure!(
+            bind.port() == 0 || binds.insert((protocol, bind)),
+            "duplicate {protocol:?} dial bind {bind}"
+        );
+        proxy.dial.push(DialMapping {
+            protocol,
+            path: proxy_path(&mapping.path)?,
+            bind,
+        });
+    }
+    Ok(proxy)
+}
+
+#[cfg(test)]
+mod test;

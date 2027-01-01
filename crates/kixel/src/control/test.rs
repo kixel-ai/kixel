@@ -213,7 +213,7 @@ impl Panel {
             self.addr.to_string().into(),
         ];
         args.extend(extra.iter().map(std::ffi::OsString::from));
-        let cli = crate::Cli::parse(args).unwrap();
+        let cli = crate::test::parse(args);
         let mut control = Control::new(
             cli.control.as_ref().unwrap(),
             cli.control_token_file.as_deref(),
@@ -587,11 +587,10 @@ async fn pins() {
         (format!("{wrong},cert={good}"), true, false),
     ] {
         let mut cli = client.static_cli("leaf.pem");
-        cli.peers = crate::Cli::parse([
+        cli.peers = crate::test::parse([
             "--peer".into(),
             format!("https://{},cert={pins}", server.addr).into(),
         ])
-        .unwrap()
         .peers;
         if revoke {
             cli.revoked_certs.insert(good.into());

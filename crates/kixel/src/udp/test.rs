@@ -1,26 +1,5 @@
 use super::*;
 
-#[test]
-fn endpoint_protocols_are_explicit_and_normalized() {
-    assert!(is_udp(None, "udp://127.0.0.1:1").unwrap());
-    assert!(is_udp(Some("udp"), "127.0.0.1:1").unwrap());
-    assert!(!is_udp(Some("tcp"), "127.0.0.1:1").unwrap());
-    assert_eq!(address("udp://127.0.0.1:1"), "127.0.0.1:1");
-    assert_eq!(
-        with_protocol("127.0.0.1:1".into(), Some("udp")).unwrap(),
-        "udp://127.0.0.1:1"
-    );
-    assert_eq!(
-        with_protocol("tcp://127.0.0.1:1".into(), Some("tcp")).unwrap(),
-        "127.0.0.1:1"
-    );
-    assert_eq!(
-        with_protocol("tcp://127.0.0.1:1".into(), None).unwrap(),
-        "127.0.0.1:1"
-    );
-    assert!(with_protocol("127.0.0.1:1".into(), Some("sctp")).is_err());
-}
-
 #[tokio::test]
 async fn oversized_packets_are_dropped_before_flow_send() {
     kio::clock::host_time();

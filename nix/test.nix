@@ -1,4 +1,4 @@
-{ pkgs, module, package, src, lockFile }:
+{ pkgs, module, package, src, lockFile, outputHashes }:
 
 let
   testClient = pkgs.rustPlatform.buildRustPackage {
@@ -6,10 +6,7 @@ let
     version = "0.1.0";
     inherit src;
     cargoLock = {
-      lockFile = lockFile;
-      outputHashes = {
-        "kio-0.8.0" = "sha256-AOJ0wde0yiNgdEj/FWt63R8ZHCdSpGDn81iKGLJJciU=";
-      };
+      inherit lockFile outputHashes;
     };
     cargoBuildFlags = [ "--package" "kixel-test-client" ];
     doCheck = false;

@@ -14,7 +14,7 @@ use super::identity;
 use crate::{
     LOCAL_COST, UPSTREAM_COST,
     config::{ensure_secure_url, normalize_hash, token_root},
-    policy::PeerAdmission,
+    policy::{PeerAdmission, Rules},
 };
 
 #[derive(Deserialize, Serialize)]
@@ -89,14 +89,6 @@ impl Link {
         }
         Ok(peer)
     }
-}
-
-pub(crate) struct Rules {
-    pub keys: moq_auth::VerifyingSet,
-    pub peers: Vec<PeerAdmission>,
-    pub revoked: BTreeSet<String>,
-    pub deadlines: BTreeMap<String, Wall>,
-    pub kixel: bool,
 }
 
 pub(super) struct Plan {

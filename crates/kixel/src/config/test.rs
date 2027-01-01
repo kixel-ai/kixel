@@ -1,0 +1,555 @@
+use super::*;
+use crate::test::{parse, prefixes};
+use base64::Engine;
+use proptest::prelude::*;
+use std::ffi::OsString;
+
+#[test]
+fn public_listener_never_reuses_mesh_identity() {
+    let cli = Cli {
+        listen: Some("127.0.0.1:0".into()),
+        listen_cert: Some("public.pem".into()),
+        listen_key: Some("public.key".into()),
+        cluster_listen: Some("127.0.0.1:0".into()),
+        mesh_ca: vec!["mesh-ca.pem".into()],
+        peer_cert: Some("mesh.pem".into()),
+        peer_key: Some("mesh.key".into()),
+        ..Default::default()
+    };
+    let config = cli
+        .clone()
+        .resolve()
+        .expect("separate public and mesh identities");
+    assert_eq!(
+        config.relay.listen.config.tls.cert,
+        [PathBuf::from("public.pem")]
+    );
+    assert_eq!(
+        config.relay.listen.config.tls.key,
+        [PathBuf::from("public.key")]
+    );
+    assert_eq!(
+        config.relay.cluster.listen.cert,
+        [PathBuf::from("mesh.pem")]
+    );
+    assert_eq!(config.relay.cluster.listen.key, [PathBuf::from("mesh.key")]);
+    assert_eq!(
+        config.relay.connect.tls.cert,
+        Some(PathBuf::from("mesh.pem"))
+    );
+    assert_eq!(
+        config.relay.connect.tls.key,
+        Some(PathBuf::from("mesh.key"))
+    );
+
+    let mut missing_public = cli;
+    missing_public.listen_cert = None;
+    missing_public.listen_key = None;
+    assert!(
+        missing_public.resolve().is_err(),
+        "mesh identity does not silently become the public certificate"
+    );
+}
+#[test]
+fn peer_defaults_are_scoped() {
+    let peer = Endpoint::from_url("moqt://127.0.0.1:443".into());
+    assert!(peer.push.values().is_empty());
+    assert!(peer.listen.values().is_empty());
+    assert!(peer.dial.values().is_empty());
+    assert!(peer.accept.values().is_empty());
+    assert!(
+        prefixes_or_all(&PrefixInput::Many(Vec::new()))
+            .unwrap()
+            .is_empty()
+    );
+}
+#[test]
+fn kixel_push_limits_are_available_from_cli_and_config() {
+    let cli = parse([
+        OsString::from("--listen-cert"),
+        OsString::from("listen.pem"),
+        OsString::from("--listen-key"),
+        OsString::from("listen.key"),
+        OsString::from("--kixel-client-pushes"),
+        OsString::from("3"),
+        OsString::from("--kixel-client-push-groups"),
+        OsString::from("4"),
+        OsString::from("--kixel-client-push-buffer"),
+        OsString::from("2KiB"),
+        OsString::from("--kixel-peer-pushes"),
+        OsString::from("5"),
+        OsString::from("--kixel-peer-push-groups"),
+        OsString::from("6"),
+        OsString::from("--kixel-peer-push-buffer"),
+        OsString::from("3KiB"),
+    ])
+    .resolve()
+    .unwrap();
+    assert_eq!(cli.relay.kixel.client.pushes, 3);
+    assert_eq!(cli.relay.kixel.client.push_groups, 4);
+    assert_eq!(
+        cli.relay.kixel.client.push_buffer.resolve().unwrap(),
+        Some(2 << 10)
+    );
+    assert_eq!(cli.relay.kixel.peer.pushes, 5);
+    assert_eq!(cli.relay.kixel.peer.push_groups, 6);
+    assert_eq!(
+        cli.relay.kixel.peer.push_buffer.resolve().unwrap(),
+        Some(3 << 10)
+    );
+}
+
+#[test]
+fn push_routing_enables_kixel_and_keeps_directional_peer_scopes() {
+    let mut peer = Endpoint::from_url("moqt://peer.example/".into());
+    peer.push = PrefixInput::One("ingest".into());
+    peer.listen = PrefixInput::One("collect".into());
+    let config = Cli {
+        peers: vec![peer],
+        listen_cert: Some(PathBuf::from("listen.pem")),
+        listen_key: Some(PathBuf::from("listen.key")),
+        mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
+        peer_cert: Some(PathBuf::from("peer.pem")),
+        peer_key: Some(PathBuf::from("peer.key")),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    assert_eq!(config.relay.kixel.enabled, Some(true));
+    let peer = &config.relay.cluster.connect[0];
+    assert_eq!(peer.push(), Some(&prefixes(&["ingest"])));
+    assert_eq!(peer.listen(), Some(&prefixes(&["collect"])));
+
+    let disabled = Cli {
+        kixel: Some(false),
+        peers: vec![Endpoint {
+            push: PrefixInput::One("ingest".into()),
+            ..Endpoint::from_url("moqt://peer.example/".into())
+        }],
+        listen_cert: Some(PathBuf::from("listen.pem")),
+        listen_key: Some(PathBuf::from("listen.key")),
+        mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
+        peer_cert: Some(PathBuf::from("peer.pem")),
+        peer_key: Some(PathBuf::from("peer.key")),
+        ..Default::default()
+    };
+    assert!(disabled.resolve().is_err());
+
+    let limits = Cli {
+        kixel_client_pushes: Some(3),
+        listen_cert: Some(PathBuf::from("listen.pem")),
+        listen_key: Some(PathBuf::from("listen.key")),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    assert_eq!(limits.relay.kixel.enabled, Some(true));
+}
+#[test]
+fn resolve_sets_upstream_and_peer_scopes_without_transit_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("node");
+    let payload = serde_json::to_string(&moq_auth::Claims::default()).unwrap();
+    let token = format!(
+        "e30.{}.sig",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+    );
+    std::fs::write(&token_path, token).unwrap();
+    let mut upstream = Endpoint::from_url("https://upstream.example/".into());
+    upstream.publish = PrefixInput::One("tenant-a".into());
+    upstream.subscribe = PrefixInput::One("tenant-a".into());
+    upstream.token_file = Some(token_path.clone());
+    let mut peer = Endpoint::from_url("moqt://peer.example/".into());
+    peer.publish = PrefixInput::One("tenant-a".into());
+    peer.subscribe = PrefixInput::One("tenant-a".into());
+    let config = Cli {
+        kixel: Some(true),
+        upstreams: vec![upstream],
+        peers: vec![peer],
+        listen_cert: Some(PathBuf::from("listen.pem")),
+        listen_key: Some(PathBuf::from("listen.key")),
+        mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
+        peer_cert: Some(PathBuf::from("peer.pem")),
+        peer_key: Some(PathBuf::from("peer.key")),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    assert_eq!(config.relay.cluster.connect.len(), 2);
+    let upstream = &config.relay.cluster.connect[0];
+    assert!(upstream.upstream());
+    assert_eq!(upstream.cost(), Some(UPSTREAM_COST));
+    assert_eq!(upstream.dial(), Some(&moq_net::Prefixes::new()));
+    assert_eq!(upstream.accept(), Some(&moq_net::Prefixes::new()));
+    assert_eq!(upstream.import(), Some(&prefixes(&["tenant-a"])));
+    assert_eq!(upstream.export(), Some(&prefixes(&["tenant-a"])));
+    let peer = &config.relay.cluster.connect[1];
+    assert!(!peer.upstream());
+    assert_eq!(peer.cost(), Some(LOCAL_COST));
+    assert_eq!(peer.dial(), Some(&moq_net::Prefixes::new()));
+    assert_eq!(peer.accept(), Some(&moq_net::Prefixes::new()));
+}
+#[test]
+fn inbound_only_peer_from_toml_is_admission_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    let hash = "ab".repeat(32);
+    std::fs::write(
+        &path,
+        format!(
+            "cluster_listen = \"127.0.0.1:0\"\n[listen.tls]\ncert = [\"public.pem\"]\nkey = [\"public.key\"]\n\n[[peer]]\nid = \"edge\"\ncert_hashes = [\"{hash}\"]\n"
+        ),
+    )
+    .unwrap();
+    let node = Cli {
+        config: Some(path.clone()),
+        mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
+        peer_cert: Some(PathBuf::from("mesh.pem")),
+        peer_key: Some(PathBuf::from("mesh.key")),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    let lease = node
+        .policy
+        .admit(&crate::test::tls_request(&hash, &[]))
+        .unwrap();
+    assert_eq!(node.policy.revoke_matching(Some("edge"), None).unwrap(), 1);
+    assert!(lease.poll_closed(&kio::Waiter::noop()).is_ready());
+    assert!(node.relay.cluster.connect.is_empty());
+}
+
+#[test]
+fn load_file_rejects_unsupported_relay_sections() {
+    for body in [
+        "[listen.tls]\nroot = [\"ca.pem\"]\n",
+        "[web]",
+        "[internal]",
+        "[web.http]",
+        "[web]\nroot = [\"ca.pem\"]\n",
+        "[web.https]\nroot = [\"ca.pem\"]\n",
+        "[auth]\nurl = \"https://auth.example\"\n",
+        "[cluster]\nconnect = [\"https://peer.example\"]\n",
+        "[cluster]\ntoken = \"cluster.jwt\"\n",
+        "[cluster.api]\nurl = \"https://peers.example\"\n",
+        "[cluster.lan]\nenabled = true\n",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        std::fs::write(&path, body).unwrap();
+        let result = load_file(&path);
+        assert!(result.is_err(), "accepted forbidden TOML: {body}");
+    }
+}
+
+#[test]
+fn load_file_covers_wrapper_and_relay_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("node");
+    std::fs::write(
+            &path,
+            r#"
+auth_key = "auth.jwk"
+mesh_ca = ["mesh-ca.pem"]
+peer_cert = "mesh.pem"
+peer_key = "mesh.key"
+token_file = "upstream.jwt"
+kixel = true
+upstream = ["https://upstream.example/tenant-a"]
+revoked_certs = ["aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa:aa"]
+cluster_listen = "127.0.0.1:4443"
+allow_non_loopback = true
+
+[[peer]]
+id = "edge"
+cert_hashes = ["bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb:bb"]
+
+[[expose]]
+path = "cam"
+target = "127.0.0.1:9000"
+
+[[dial]]
+path = "cam"
+bind = "127.0.0.1:9001"
+
+[listen]
+bind = "127.0.0.1:4433"
+[listen.tls]
+cert = ["public.pem"]
+key = ["public.key"]
+
+[cluster]
+node = "moql://node.example/"
+
+"#,
+        )
+        .unwrap();
+    let (relay, settings) = load_file(&path).unwrap();
+    assert_eq!(settings.auth_key, Some(PathBuf::from("auth.jwk")));
+    assert_eq!(settings.mesh_ca, [PathBuf::from("mesh-ca.pem")]);
+    assert_eq!(settings.peer_cert, Some(PathBuf::from("mesh.pem")));
+    assert_eq!(settings.peer_key, Some(PathBuf::from("mesh.key")));
+    assert_eq!(settings.token_file, Some(PathBuf::from("upstream.jwt")));
+    assert_eq!(
+        settings.kixel.as_ref().and_then(KixelSetting::enabled),
+        Some(true)
+    );
+    assert_eq!(settings.upstream.len(), 1);
+    assert_eq!(settings.peer.len(), 1);
+    assert_eq!(settings.revoked_certs.len(), 1);
+    assert_eq!(settings.cluster_listen.as_deref(), Some("127.0.0.1:4443"));
+    assert!(settings.allow_non_loopback);
+    assert_eq!(settings.expose[0].path, "cam");
+    assert_eq!(settings.dial[0].bind, "127.0.0.1:9001");
+    assert_eq!(
+        relay.listen.config.bind.unwrap().to_string(),
+        "127.0.0.1:4433"
+    );
+    assert_eq!(relay.listen.config.tls.cert, [PathBuf::from("public.pem")]);
+    assert_eq!(relay.cluster.node.as_deref(), Some("moql://node.example/"));
+}
+
+#[test]
+fn load_file_accepts_kixel_bool_and_table_forms() {
+    for (index, (body, enabled)) in [
+        ("bool-true", ("kixel = true", true)),
+        (
+            "table-true",
+            ("[kixel]\nenabled = true\n[kixel.client]\ntunnels = 7", true),
+        ),
+        ("table-false", ("[kixel]\nenabled = false", false)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("node");
+        std::fs::write(&path, body).unwrap();
+        let (relay, settings) = load_file(&path).unwrap();
+        assert_eq!(
+            settings.kixel.as_ref().and_then(KixelSetting::enabled),
+            Some(enabled)
+        );
+        if index == "table-true" {
+            assert_eq!(relay.kixel.client.tunnels, 7);
+        }
+    }
+}
+
+fn configured(body: &str, flags: &[&str]) -> Result<NodeConfig> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("node.toml");
+    std::fs::write(&path, body)?;
+    let args = [
+        "--listen-cert=public.pem",
+        "--listen-key=public.key",
+        "--mesh-ca=ca.pem",
+        "--peer-cert=peer.pem",
+        "--peer-key=peer.key",
+        "--config",
+    ]
+    .map(OsString::from)
+    .into_iter()
+    .chain([path.into_os_string()])
+    .chain(flags.iter().map(OsString::from));
+    parse(args).resolve()
+}
+
+#[test]
+fn peer_identity_and_roots_are_unambiguous() {
+    let hash = "ac".repeat(32);
+    let first = format!(
+        "[connect.tls]\nsystem_roots=false\n[[peer]]\nid='a'\nurl='moql://one'\nroot=''\nsubscribe='public'\ncert_hashes=['{hash}']\n"
+    );
+    let node = configured(&first, &[]).unwrap();
+    assert_eq!(node.relay.connect.tls.system_roots, Some(false));
+    assert_eq!(node.relay.cluster.connect[0].root(), None);
+    let request = crate::test::tls_request(&hash, &[]);
+    let grant = node.policy.admit(&request).unwrap().grant();
+    let granted = moq_relay::auth::Granted::new(&request.path, &grant).unwrap();
+    assert_eq!(request.path, "/tenant-a");
+    assert!(granted.root.is_empty());
+    assert_eq!(granted.subscribe.path, prefixes(&["public"]));
+
+    let implicit = configured(&first.replace("root=''", ""), &[]).unwrap();
+    let grant = implicit.policy.admit(&request).unwrap().grant();
+    let granted = moq_relay::auth::Granted::new(&request.path, &grant).unwrap();
+    assert_eq!(granted.root.as_str(), "tenant-a");
+    for (second, error) in [
+        ("id='a'".to_owned(), "duplicate peer id"),
+        (
+            format!("cert_hashes=['SHA256:{}']", hash.to_uppercase()),
+            "duplicate peer certificate hash",
+        ),
+    ] {
+        let body = format!("{first}[[peer]]\nurl='moql://two'\n{second}");
+        assert!(
+            configured(&body, &[])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(error)
+        );
+    }
+}
+
+#[test]
+fn proxy_uniqueness_spans_toml_and_flags_and_respects_transport() {
+    let file = "[[expose]]\npath='dns'\ntarget='localhost:53'\nprotocol='tcp'\n[[dial]]\npath='dns'\nbind='[::1]:53'";
+    for flag in [
+        "--dial=tcp://[0:0:0:0:0:0:0:1]:53=second",
+        "--expose=dns=tcp://other:53",
+    ] {
+        assert!(
+            configured(file, &[flag])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("duplicate")
+        );
+    }
+    let node = configured(
+        file,
+        &[
+            "--dial=udp://[::1]:53=dns",
+            "--expose=dns=udp://localhost:53",
+            "--dial=[::1]:0=a",
+            "--dial=[::1]:0=b",
+        ],
+    )
+    .unwrap();
+    assert_eq!(node.proxy.dial.len(), 4);
+    assert_eq!(node.proxy.expose[0].protocol, ProxyProtocol::Tcp);
+    assert_eq!(node.proxy.expose[1].protocol, ProxyProtocol::Udp);
+    assert_eq!(node.proxy.expose[1].target, "localhost:53");
+    assert_eq!(node.relay.kixel.enabled, Some(true));
+}
+
+#[test]
+fn proxy_config_rejects_invalid_endpoints_before_startup() {
+    for target in [
+        "http://host:80",
+        "udp://",
+        "tcp://tcp://host:22",
+        "host",
+        "host:65536",
+        ":22",
+        "://host:22",
+    ] {
+        assert!(
+            configured("", &[&format!("--expose=x={target}")]).is_err(),
+            "{target}"
+        );
+    }
+    for flag in [
+        "--dial=http://127.0.0.1:80=x",
+        "--dial=tcp://=x",
+        "--dial=udp://localhost:53=x",
+    ] {
+        assert!(configured("", &[flag]).is_err(), "{flag}");
+    }
+    let conflict = "[[expose]]\npath='x'\ntarget='udp://host:22'\nprotocol='tcp'";
+    assert!(
+        configured(conflict, &[])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("conflicts")
+    );
+    let public = "[[dial]]\npath='x'\nbind='0.0.0.0:22'\nprotocol='udp'";
+    assert!(
+        configured(public, &[])
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("not loopback")
+    );
+    let allowed = format!("allow_non_loopback=true\n{public}");
+    assert!(configured(&allowed, &[]).is_ok());
+    assert!(configured(&allowed, &["--allow-non-loopback=false"]).is_err());
+}
+
+#[test]
+fn toml_limits_enable_kixel_and_conflict_with_disabled_mode() {
+    for role in ["client", "peer"] {
+        for limit in [
+            "tunnels=7",
+            "flows=9",
+            "buffer='1KiB'",
+            "pushes=3",
+            "push_groups=4",
+            "push_buffer='5KiB'",
+        ] {
+            let file = format!("[kixel.{role}]\n{limit}");
+            assert_eq!(
+                configured(&file, &[]).unwrap().relay.kixel.enabled,
+                Some(true)
+            );
+            let disabled = format!("[kixel]\nenabled=false\n{file}");
+            assert!(
+                configured(&disabled, &[])
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("kixel.enabled=true")
+            );
+        }
+    }
+}
+
+proptest! {
+    #[test]
+    fn hash_forms_normalize_to_the_same_bytes(bytes in any::<[u8; 32]>(), offset in 0..64usize) {
+        let digest: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let colon = bytes.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(":");
+        for input in [&digest, &colon, &format!(" SHA256:{colon} ")] {
+            prop_assert_eq!(normalize_hash(input).unwrap(), digest.as_str());
+        }
+        let mut invalid = digest.clone();
+        invalid.replace_range(offset..=offset, "z");
+        prop_assert!(normalize_hash(&invalid).is_err());
+        prop_assert!(normalize_hash(&digest[..offset]).is_err());
+        invalid = digest;
+        invalid.insert(offset, ':');
+        prop_assert!(normalize_hash(&invalid).is_err());
+    }
+
+    #[test]
+    fn endpoint_protocols_must_agree(addr in any::<SocketAddr>(), udp in any::<bool>(), unknown in "[a-z]{4,10}") {
+        let (protocol, name, other) = if udp { (ProxyProtocol::Udp,"udp","tcp") } else { (ProxyProtocol::Tcp,"tcp","udp") };
+        let text = addr.to_string();
+        let endpoint = format!("{name}://{addr}");
+        for (input, field) in [(&text, Some(name)), (&endpoint, None), (&endpoint, Some(name))] {
+            prop_assert_eq!(proxy_endpoint(input, field).unwrap(), (protocol, text.as_str()));
+        }
+        prop_assert!(proxy_endpoint(&endpoint, Some(other)).is_err());
+        prop_assert!(proxy_endpoint(&text, Some(&unknown)).is_err());
+        let malformed = format!("{unknown}://{text}");
+        prop_assert!(proxy_endpoint(&malformed, None).is_err());
+    }
+
+    #[test]
+    fn non_loopback_dials_require_opt_in(addr in any::<SocketAddr>(), scheme in prop::sample::select(vec!["", "tcp://", "udp://"])) {
+        let arg = format!("--dial={scheme}{addr}=test");
+        let args = ["--listen-cert=cert", "--listen-key=key", &arg].map(OsString::from);
+        let result = parse(args.clone()).resolve();
+        prop_assert_eq!(result.is_ok(), addr.ip().is_loopback());
+        let allowed = parse(args.into_iter().chain(["--allow-non-loopback".into()])).resolve().unwrap();
+        prop_assert_eq!(allowed.proxy.dial[0].bind.to_string(), addr.to_string());
+    }
+
+    #[test]
+    fn disabled_kixel_never_ignores_a_route_or_limit(
+        scope in prop::sample::select(vec!["dial", "accept", "push", "listen"]),
+        kind in prop::sample::select(vec!["peer", "upstream"]),
+        role in prop::sample::select(vec!["client", "peer"]),
+        limit in prop::sample::select(vec!["pushes=1", "push-groups=2", "push-buffer=1KiB"]),
+        path in "[a-z]{1,16}", scheme in prop::sample::select(vec!["tcp", "udp"]),
+    ) {
+        let body = format!("kixel=false\n[[{kind}]]\nurl='moql://host'\n{scope}='{path}'");
+        let error = configured(&body, &[]).err().unwrap();
+        prop_assert!(error.to_string().contains("kixel.enabled=true"));
+        for flag in [format!("--kixel-{role}-{limit}"), format!("--expose={path}={scheme}://host:123"),
+                     format!("--dial={scheme}://127.0.0.1:0={path}")] {
+            let error = configured("", &["--kixel=false", &flag]).err().unwrap();
+            prop_assert!(error.to_string().contains("kixel.enabled=true"));
+        }
+    }
+}
