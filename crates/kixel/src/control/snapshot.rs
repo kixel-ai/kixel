@@ -1,6 +1,7 @@
 //! Compile a complete control event before exposing any of its grants.
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::Duration,
 };
 
@@ -53,7 +54,9 @@ struct Certificate {
 struct Link {
     url: String,
     root: String,
+    #[serde(default)]
     dial: Prefixes,
+    #[serde(default)]
     accept: Prefixes,
     #[serde(default)]
     push: Prefixes,
@@ -64,7 +67,19 @@ struct Link {
 impl Link {
     fn peer(&self, enabled: bool, urls: &mut BTreeSet<String>) -> Result<Peer> {
         ensure_secure_url(&self.url)?;
-        let url = url::Url::parse(&self.url)?;
+        let mut url = url::Url::parse(&self.url)?;
+        ensure!(
+            url.has_host() && self.url.contains("://"),
+            "missing control peer authority"
+        );
+        // Match the relay's dial identity before checking duplicates and
+        // looking up the live connection that owns retained pins.
+        let path = format!("/{}", moq_auth::path::normalize(url.path()));
+        ensure!(!Cluster::is_lan_path(&path), "reserved LAN discovery path");
+        url.set_path(&path);
+        if let Some(url::Host::Domain(host)) = url.host() {
+            url.set_host(Some(&host.to_ascii_lowercase()))?;
+        }
         ensure!(
             url.query().is_none() && url.fragment().is_none(),
             "unexpected control peer URL parameters"
@@ -74,7 +89,7 @@ impl Link {
             "duplicate control URL"
         );
         moq_net::Path::new(&self.root)?;
-        let mut peer = Peer::new(&self.url).with_root(&self.root);
+        let mut peer = Peer::new(url.as_str()).with_root(&self.root);
         if enabled {
             peer = peer
                 .with_dial(self.dial.clone())
@@ -93,6 +108,7 @@ impl Link {
 
 pub(super) struct Plan {
     pub rules: Rules,
+    authorities: Arc<BTreeSet<String>>,
     dials: Vec<(Peer, Option<String>)>,
 }
 
@@ -100,6 +116,10 @@ impl Snapshot {
     pub fn plan(&self, id: &str) -> Result<Plan> {
         ensure!(self.id == id, "snapshot belongs to another node");
         identity::roots(&self.mesh_ca)?;
+        let authorities = moq_tokio::tls::Certificates::from_pem(self.mesh_ca.as_bytes())?
+            .fingerprints()
+            .into_iter()
+            .collect();
         let keys = self
             .auth_keys
             .iter()
@@ -184,6 +204,7 @@ impl Snapshot {
             });
         }
         Ok(Plan {
+            authorities: Arc::new(authorities),
             rules: Rules {
                 keys,
                 peers,
@@ -199,14 +220,22 @@ impl Snapshot {
 #[derive(Default)]
 pub(super) struct Dials(BTreeMap<String, Registration>);
 
+// The panel removes unexpired leaves on issuer revocation. An expired
+// leaf is already absent, so remember its possible issuers through rotation.
+#[derive(Clone)]
+struct Pin {
+    expires: Wall,
+    authorities: Arc<BTreeSet<String>>,
+}
+
 struct Registration {
     target: Peer,
     handle: Dial,
     id: Option<String>,
-    allowed: BTreeMap<String, Wall>,
+    allowed: BTreeMap<String, Pin>,
     // Only the pins present when we first observed each live session could
     // have authenticated it. This bounds history even across many renewals.
-    sessions: BTreeMap<(u64, u64), BTreeMap<String, Wall>>,
+    sessions: BTreeMap<(u64, u64), BTreeMap<String, Pin>>,
 }
 
 impl Dials {
@@ -228,7 +257,25 @@ impl Dials {
                 .fingerprints()
                 .unwrap_or_default()
                 .iter()
-                .map(|hash| (hash.clone(), rules.deadlines[hash]))
+                .map(|hash| {
+                    let mut authorities = plan.authorities.clone();
+                    if let Some(pin) = old
+                        .as_ref()
+                        .filter(|entry| entry.id == id)
+                        .and_then(|entry| entry.allowed.get(hash))
+                        && !pin.authorities.is_subset(&authorities)
+                    {
+                        authorities =
+                            Arc::new(pin.authorities.union(&authorities).cloned().collect());
+                    }
+                    (
+                        hash.clone(),
+                        Pin {
+                            expires: rules.deadlines[hash],
+                            authorities,
+                        },
+                    )
+                })
                 .collect();
             let mut sessions = BTreeMap::new();
             if id.is_some()
@@ -244,8 +291,14 @@ impl Dials {
                         .unwrap_or_else(|| previous.allowed.clone());
                     // Unlisting a still-valid leaf is a withdrawal. Natural
                     // expiry alone preserves the session, never a new TLS dial.
-                    candidates.retain(|hash, end| {
-                        !rules.revoked.contains(hash) && (*end <= now || allowed.contains_key(hash))
+                    candidates.retain(|hash, pin| {
+                        if let Some(current) = allowed.get(hash) {
+                            *pin = current.clone();
+                            return true;
+                        }
+                        pin.expires <= now
+                            && !rules.revoked.contains(hash)
+                            && pin.authorities.is_disjoint(&rules.revoked)
                     });
                     pins.extend(candidates.keys().cloned());
                     sessions.insert(owner, candidates);

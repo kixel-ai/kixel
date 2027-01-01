@@ -146,7 +146,8 @@ pub(super) fn unavailable(error: &anyhow::Error) -> bool {
             // Response::chunk maps broken HTTP frames to Decode. All JSON
             // parsing happens separately, after reading complete frames.
             || e.is_decode()
-            || e.status().is_some_and(|s| s.is_server_error())
+            || e.status().is_some_and(|s| s.is_server_error() || matches!(s,
+                reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS))
             || (e.is_request() && e.status().is_none())
     }) || error
         .downcast_ref::<std::io::Error>()

@@ -18,7 +18,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
 };
 use time::OffsetDateTime;
@@ -79,6 +79,20 @@ impl Mesh {
         })
     }
 
+    fn direct() -> Arc<Self> {
+        moq_tokio::crypto::install_default();
+        kio::clock::host_time();
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let key = KeyPair::generate().unwrap();
+        let root = params.self_signed(&key).unwrap().pem();
+        Arc::new(Self {
+            root,
+            signer: Issuer::new(params, key),
+            intermediate: String::new(),
+        })
+    }
+
     fn sign(&self, mut request: CertificateSigningRequestParams, short: bool) -> Value {
         let expires =
             OffsetDateTime::now_utc() + if short { WAIT } else { Duration::from_hours(1) };
@@ -112,6 +126,8 @@ struct Panel {
     snapshot: Value,
     events: watch::Sender<Value>,
     issued: mpsc::UnboundedReceiver<Value>,
+    authority: watch::Sender<Arc<Mesh>>,
+    status: Arc<AtomicU16>,
 }
 
 fn bearer(headers: &HeaderMap) {
@@ -129,6 +145,9 @@ impl Panel {
         let (events, rx) = watch::channel(snapshot.clone());
         let (tx, issued) = mpsc::unbounded_channel();
         let first = Arc::new(AtomicBool::new(short));
+        let (authority, signer) = watch::channel(mesh);
+        let status = Arc::new(AtomicU16::new(200));
+        let response_status = status.clone();
         let app = Router::new()
             .route(
                 &format!("{base}/csr"),
@@ -136,6 +155,13 @@ impl Panel {
                     move |headers: HeaderMap, Json(body): Json<Value>| async move {
                         if headers["authorization"] != format!("Bearer {TOKEN}") {
                             return Err(axum::http::StatusCode::UNAUTHORIZED);
+                        }
+                        let status = axum::http::StatusCode::from_u16(
+                            response_status.load(Ordering::SeqCst),
+                        )
+                        .unwrap();
+                        if !status.is_success() {
+                            return Err(status);
                         }
                         assert_eq!(body.as_object().unwrap().len(), 3);
                         assert_eq!(body["advertisedIp"], addr.ip().to_string());
@@ -149,7 +175,9 @@ impl Panel {
                             csr.params.subject_alt_names,
                             [SanType::IpAddress(addr.ip())]
                         );
-                        let response = mesh.sign(csr, first.swap(false, Ordering::SeqCst));
+                        let response = signer
+                            .borrow()
+                            .sign(csr, first.swap(false, Ordering::SeqCst));
                         tx.send(response.clone()).unwrap();
                         Ok(Json(response))
                     },
@@ -191,6 +219,8 @@ impl Panel {
             snapshot,
             events,
             issued,
+            authority,
+            status,
         }
     }
 
@@ -417,11 +447,35 @@ async fn traffic(client: &Node, bind: SocketAddr) -> TcpStream {
 
 #[tokio::test]
 async fn renewal_preserves_a_tcp_tunnel_past_both_leaf_expiries() {
-    tokio::task::LocalSet::new().run_until(renewal()).await;
+    tokio::task::LocalSet::new()
+        .run_until(renewal(Revoke::Leaf))
+        .await;
 }
 
-async fn renewal() {
-    let mesh = Mesh::new();
+#[tokio::test]
+async fn revoking_a_current_ca_closes_a_tunnel_on_an_expired_leaf() {
+    tokio::task::LocalSet::new()
+        .run_until(renewal(Revoke::CurrentCa))
+        .await;
+}
+
+#[tokio::test]
+async fn retiring_a_ca_preserves_the_tunnel_until_revoked() {
+    tokio::task::LocalSet::new()
+        .run_until(renewal(Revoke::RetiredCa))
+        .await;
+}
+
+enum Revoke {
+    Leaf,
+    CurrentCa,
+    RetiredCa,
+}
+
+async fn renewal(revoke: Revoke) {
+    let mesh = Mesh::direct();
+    let original = mesh.root.clone();
+    let replacement = Mesh::direct();
     let mut server = Panel::new(mesh.clone(), "server", true).await;
     let mut client = Panel::new(mesh, "client", true).await;
     let mut serving = server
@@ -443,6 +497,14 @@ async fn renewal() {
     let ids = dialing.links(1).await;
     let mut tcp = traffic(&dialing, bind).await;
 
+    // Both peers rotate to a new signer while old handshakes are live.
+    let roots = format!("{original}{}", replacement.root);
+    server.snapshot["mesh_ca"] = json!(roots);
+    client.snapshot["mesh_ca"] = json!(roots);
+    server.authority.send_replace(replacement.clone());
+    client.authority.send_replace(replacement.clone());
+    server.apply(&mut serving).await;
+    client.apply(&mut dialing).await;
     let new_server = server.certificate().await;
     let new_client = client.certificate().await;
     assert_ne!(new_server["hash"], old_server["hash"]);
@@ -469,7 +531,21 @@ async fn renewal() {
     assert_eq!(ids, dialing.links(1).await);
     // Fresh handshakes use the reloaded listener and client identities.
     let fresh = client.connect(server.addr).await.unwrap();
-    client.snapshot["revoked_certs"] = json!([old_server["hash"]]);
+    // A retired authority has no effect on an established connection.
+    if matches!(revoke, Revoke::RetiredCa) {
+        client.snapshot["mesh_ca"] = json!(replacement.root);
+        client.apply(&mut dialing).await;
+        echo(&mut tcp).await;
+    }
+    client.snapshot["revoked_certs"] = json!(["aa".repeat(32)]);
+    client.apply(&mut dialing).await;
+    echo(&mut tcp).await;
+    assert_eq!(ids, dialing.links(1).await);
+    let hash = match revoke {
+        Revoke::Leaf => old_server["hash"].clone(),
+        Revoke::CurrentCa | Revoke::RetiredCa => json!(fingerprint(&original)),
+    };
+    client.snapshot["revoked_certs"] = json!([hash]);
     client.apply(&mut dialing).await;
     let mut b = [0];
     assert!(
@@ -477,18 +553,20 @@ async fn renewal() {
     );
     assert!(fresh.connected());
     fresh.close().await.unwrap();
-    // Present a byte-for-byte copy of the old identity on a new listener.
-    let expired = server.static_listener("old.pem", &new_client).await;
-    let error = client
-        .connect(expired.0)
-        .await
-        .expect_err("expired TLS accepted");
-    assert!(
-        format!("{error:?}").contains("certificate expired"),
-        "{error:?}"
-    );
-    expired.1.start();
-    expired.2.await.unwrap().unwrap();
+    if matches!(revoke, Revoke::Leaf) {
+        // Present a byte-for-byte copy of the old identity on a new listener.
+        let expired = server.static_listener("old.pem", &new_client).await;
+        let error = client
+            .connect(expired.0)
+            .await
+            .expect_err("expired TLS accepted");
+        assert!(
+            format!("{error:?}").contains("certificate expired"),
+            "{error:?}"
+        );
+        expired.1.start();
+        expired.2.await.unwrap().unwrap();
+    }
     dialing.stop().await;
     serving.stop().await;
 }
@@ -676,9 +754,47 @@ async fn offline() {
     server.apply(&mut node).await;
     let _ = timeout(WAIT, connection.closed()).await.unwrap();
     assert!(client.connect(server.addr).await.is_err());
-    server.snapshot["peers"] = json!([client.peer(&cert)]);
+    server.snapshot["extra"] = json!({"future":true});
+    let mut peer = client.peer(&cert);
+    let fields = peer.as_object_mut().unwrap();
+    fields.remove("dial");
+    fields.remove("accept");
+    fields.insert("another_field".into(), json!(123));
+    server.snapshot["peers"] = json!([peer]);
     server.apply(&mut node).await;
-    node.stop().await;
+    let live = client.connect(server.addr).await.unwrap();
+    let previous = fs::read(server.path("snapshot.json")).unwrap();
+    let previous_ca = fs::read(server.path("ca.pem")).unwrap();
+    let mut invalid = server.snapshot.clone();
+    invalid["peers"][0]["url"] = json!(format!("https://{}//.cluster/invalid", client.addr));
+    invalid["kixel"] = json!(false);
+    invalid["mesh_ca"] = json!(format!(
+        "{}{}",
+        server.snapshot["mesh_ca"].as_str().unwrap(),
+        Mesh::new().root
+    ));
+    server.events.send_replace(invalid);
+    let err = timeout(WAIT, node.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("reserved LAN"), "{err}");
+    assert!(node.rx.try_recv().is_err());
+    assert_eq!(fs::read(server.path("snapshot.json")).unwrap(), previous);
+    assert_eq!(fs::read(server.path("ca.pem")).unwrap(), previous_ca);
+    drop(node.live);
+    let _ = timeout(WAIT, live.closed())
+        .await
+        .expect("invalid policy must stop live links");
+    // A supervisor restart cannot bypass the same invalid online response.
+    let err = timeout(WAIT, server.launch(&[]).0)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(err.to_string().contains("reserved LAN"), "{err}");
+    assert_eq!(fs::read(server.path("snapshot.json")).unwrap(), previous);
     server.server.abort();
     let _ = (&mut server.server).await;
     for name in [
@@ -967,6 +1083,11 @@ async fn a_rejected_credential_cannot_unlock_cached_state() {
 async fn denied() {
     let panel = Panel::new(Mesh::new(), "node", false).await;
     panel.start(&[]).await.stop().await;
+    for status in [408, 429, 503] {
+        panel.status.store(status, Ordering::SeqCst);
+        panel.start(&[]).await.stop().await;
+    }
+    panel.status.store(200, Ordering::SeqCst);
     // A denial is authoritative, even though a valid offline boot is possible.
     fs::write(panel.dir.path().join("control.token"), "invalid").unwrap();
     let err = timeout(WAIT, panel.launch(&[]).0)

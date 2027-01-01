@@ -27,7 +27,13 @@ Keep `$XDG_STATE_HOME/kixel` (by default `~/.local/state/kixel`) on private,
 persistent storage. Each control URL has its own directory with the private
 key, certificate and last validated policy, including upstream credentials and
 revocations. During a control outage a restart can use that policy while the
-certificate remains valid. An explicit authentication failure stops the node.
+certificate remains valid. An explicit authentication failure or malformed
+policy stops the node. A restart with the same malformed response also fails.
+During an outage the node cannot learn about new revocations.
+
+Use short-lived client JWTs. Removing a project verification key blocks new
+admissions and refreshes signed by that key. Existing client grants last until
+expiry or disconnect. Peer certificate revocation closes live mesh sessions.
 
 In static mode `--peer URL,cert=HASH` and TOML `cert_hashes` restrict both
 inbound and outbound mTLS to the listed, unrevoked SHA-256 leaf hashes. TLS
