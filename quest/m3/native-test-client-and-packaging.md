@@ -39,7 +39,7 @@ changing the `services.kixel` NixOS module schema.
      `kixel_tls_rind` driver instead of `Cargo.lock` / `crates/`.
    - Verify `nix/nixos.nix` keeps `AF_NETLINK` allowed when
      `services.kixel.control != null` (added in
-     [dynamic-lan-ip.md](/quest/m2/dynamic-lan-ip.md)) and extend
+     [PR #42](https://github.com/kixel-ai/kixel/pull/42)) and extend
      `nix/test.nix` to cover a wildcard `cluster_listen = "0.0.0.0:4445"`
      enrollment in the NixOS VM check alongside explicit IP binding.
    - Run `nix build .#kixel --no-link` and native Linux `nix flake check`
