@@ -10,6 +10,7 @@ fmt:
 
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo clippy --package kixel --bins -- -D warnings
 
 test:
     cargo test --workspace --all-features

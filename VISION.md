@@ -17,16 +17,14 @@ fans out**, plus a drop-in in-network cache for `kixel.ai` traffic.
     a LAN, venue, VPC, or robot fleet to cache and fan out `kixel.ai` traffic
     locally (one upstream copy, zero per-viewer uplink tax), peer directly
     between local nodes, and proxy TCP/UDP traffic.
-  - **Thin local bridges:** Minimal connectors for bringing local devices
-    (cameras, mics) onto the mesh as needed. Robotics bridges (ROS 2, MAVLink,
-    LeRobot) live in [`moq-dev/robots`](https://github.com/moq-dev/robots) and
-    speak standard MoQ to a local `kixel` node or any `moq-relay`.
+  - **Thin local bridges (only when pulled):** Minimal separate-crate connectors
+    for local devices not already covered by upstream `moq-cli`.
 
 ## Architecture and focus
 
-- **`kixel.ai` is the control panel.** Clean slate: `kixel.ai` tells each
-  `kixel` node which nodes to connect to and hands out its auth credentials.
-  Treat `kixel` as the fast, simple local data plane and cache for `kixel.ai`.
+- **`kixel.ai` is the control panel.** `kixel.ai` tells each `kixel` node
+  which nodes to connect to and hands out its auth credentials. Treat `kixel`
+  as the fast, simple local data plane and cache for `kixel.ai`.
 - **Zero subscribers = zero cost.** Keep pub/sub lazy and demand-driven across
   local relays and the CDN; prefer `N:1` anycast `PUBLISH`/`LISTEN` over
   announce gossip storms.

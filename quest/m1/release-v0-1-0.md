@@ -10,7 +10,7 @@ Nix installs end to end so `kixel.ai`'s Mesh dashboard and federation docs can
 ship live without a "coming soon" placeholder.
 
 Non-goals: Homebrew, `apt`, `dnf`, or `crabx` channels (deferred until pulled);
-`m2` local bridges or `kixel-net` extraction.
+`m2` `kixel-net` extraction.
 
 ## Plan
 
@@ -18,22 +18,22 @@ Decided 2026-12-31 (maintainer, `/quest-plan`):
 
 - **Ship `v0.1.0` across `curl | sh` (GitHub Releases + P-256 sig), Docker
   (`ghcr.io/kixel-ai/kixel`), and Nix (`github:kixel-ai/kixel`).** ✅ Unblocks
-  `moq-dev/moq.pro`'s live `/project/[slug]/mesh` dashboard and
-  `doc/federation.md` immediately once `m1` lands (rejected: holding `v0.1.0`
-  for Homebrew/`crabx` channels).
+  `kixel.ai`'s live Mesh dashboard and federation docs immediately once `m1`
+  lands (rejected: holding `v0.1.0` for Homebrew/`crabx` channels).
 
 Release procedure:
 
 1. Confirm `crates/kixel/Cargo.toml` version is `0.1.0`, `main` passes
    `just check` and `nix flake check`, and `RELEASE_SIGNING_KEY` is configured
-   in `kixel-ai/kixel` GitHub Actions secrets matching `RELEASE_KEYS` in
-   `moq-dev/moq.pro`.
+   in `kixel-ai/kixel` GitHub Actions secrets matching `kixel.ai`'s release
+   verification key.
 2. Tag and push `v0.1.0` on `main`, wait for `.github/workflows/release.yml` to
    complete, and confirm the GitHub Release contains all three `.tar.gz`
    archives plus `SHA256SUMS` and `SHA256SUMS.sig`.
 3. Verify all three v0.1 install channels end to end:
    - `curl -fsSL https://kixel.ai/install | KIXEL_INSTALL_DIR="$(mktemp -d)" sh`
-     verifies `SHA256SUMS.sig` against `RELEASE_KEYS` and prints `kixel 0.1.0`.
+     verifies `SHA256SUMS.sig` against `kixel.ai`'s release verification key
+     and prints `kixel 0.1.0`.
    - `docker run --rm ghcr.io/kixel-ai/kixel:v0.1.0 --version` prints
      `kixel 0.1.0`.
    - `nix run github:kixel-ai/kixel/v0.1.0 -- --version` prints `kixel 0.1.0`.
@@ -47,5 +47,5 @@ Release procedure:
 
 ## Waiting
 
-- Maintainer (action): configure the `RELEASE_SIGNING_KEY` GitHub Actions secret on `kixel-ai/kixel` (P-256 private key PEM matching `RELEASE_KEYS` in `moq-dev/moq.pro`'s `app/wrangler.jsonc`). Check: `gh secret list -R kixel-ai/kixel` includes `RELEASE_SIGNING_KEY`. The tag push and release asset check remain in step 2 of the Plan after prerequisites merge.
-- moq-dev/moq.pro: update `kixel.ai/install` and `/releases/*` to download signed tarballs from public GitHub Releases (`quest/m2/kixel-control/install-from-github.md`). Check: `curl -fsSL https://kixel.ai/install` fetches from `github.com/kixel-ai/kixel/releases` and supports static musl Linux and macOS tarballs.
+- Maintainer (action): configure the `RELEASE_SIGNING_KEY` GitHub Actions secret on `kixel-ai/kixel` (P-256 private key PEM matching `kixel.ai`'s release verification key). Check: `gh secret list -R kixel-ai/kixel` includes `RELEASE_SIGNING_KEY`. The tag push and release asset check remain in step 2 of the Plan after prerequisites merge.
+- kixel.ai: update `kixel.ai/install` and release download endpoints to fetch signed tarballs from public GitHub Releases. Check: `curl -fsSL https://kixel.ai/install` fetches from `github.com/kixel-ai/kixel/releases` and supports static musl Linux and macOS tarballs.
