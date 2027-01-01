@@ -75,19 +75,47 @@ pub(crate) async fn proxy_tunnel_to_tcp(
     Ok(())
 }
 
+// Cancellation can drop a worker before its first poll or during either
+// copy. Only EOF in both directions makes an ordinary close unambiguous.
+pub(crate) struct ProxyTcp {
+    stream: TcpStream,
+    complete: bool,
+}
+
+impl ProxyTcp {
+    pub(crate) fn new(stream: TcpStream) -> io::Result<Self> {
+        let tcp = Self {
+            stream,
+            complete: false,
+        };
+        tcp.stream.set_nodelay(true)?;
+        Ok(tcp)
+    }
+}
+
+impl Drop for ProxyTcp {
+    fn drop(&mut self) {
+        if !self.complete
+            && let Err(error) = self.stream.set_zero_linger()
+        {
+            tracing::warn!(%error, "failed to reset TCP proxy connection");
+        }
+    }
+}
+
 pub(crate) async fn bridge_tcp_tunnel(
-    mut tcp: tokio::net::TcpStream,
+    mut tcp: ProxyTcp,
     send: kixel_net::stream::SendStream,
     recv: kixel_net::stream::RecvStream,
 ) {
-    let (read, write) = tcp.split();
+    let (read, write) = tcp.stream.split();
     let result = tokio::try_join!(
         proxy_tcp_to_tunnel(read, send),
         proxy_tunnel_to_tcp(recv, write),
     );
-    if let Err(error) = result {
-        tracing::debug!(%error, "TCP proxy stopped");
-        reset(&tcp);
+    match result {
+        Ok(_) => tcp.complete = true,
+        Err(error) => tracing::debug!(%error, "TCP proxy stopped"),
     }
 }
 
@@ -116,20 +144,23 @@ pub(crate) fn prepare_expose(
 // Leave half of the dialer's answer budget for the refusal to travel back.
 pub(crate) const TARGET_TIMEOUT: Duration = Duration::from_secs(PROXY_DIAL_TIMEOUT.as_secs() / 2);
 
-async fn connect_tcp(target: &str) -> io::Result<TcpStream> {
-    let tcp = TcpStream::connect(target).await?;
-    tcp.set_nodelay(true)?;
-    Ok(tcp)
+async fn connect_tcp(target: &str) -> io::Result<ProxyTcp> {
+    ProxyTcp::new(TcpStream::connect(target).await?)
 }
 
 async fn expose_tcp(
     incoming: kixel_net::stream::Incoming,
-    connect: impl Future<Output = io::Result<TcpStream>>,
+    connect: impl Future<Output = io::Result<ProxyTcp>>,
 ) {
     let tcp = match tokio::time::timeout(TARGET_TIMEOUT, connect).await {
         Ok(Ok(tcp)) => tcp,
-        error => {
-            tracing::warn!(?error, path = %incoming.path(), "TCP target setup failed");
+        Ok(Err(error)) => {
+            tracing::warn!(%error, path = %incoming.path(), "TCP target setup failed");
+            incoming.refuse(RefuseCode::REFUSED);
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(path = %incoming.path(), "TCP target setup timed out");
             incoming.refuse(RefuseCode::REFUSED);
             return;
         }
@@ -179,12 +210,6 @@ pub(crate) async fn prepare_dial(mapping: DialMapping) -> Result<DialRuntime> {
         path,
         permits: Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS)),
     })
-}
-
-fn reset(tcp: &TcpStream) {
-    if let Err(error) = tcp.set_zero_linger() {
-        tracing::warn!(%error, "failed to reset TCP proxy connection");
-    }
 }
 
 fn resource_exhausted(error: &io::Error) -> bool {
@@ -250,16 +275,17 @@ async fn run_dial(
             }
             Err(error) => return Err(error).context("accept local dial"),
         };
+        let tcp = match ProxyTcp::new(tcp) {
+            Ok(tcp) => tcp,
+            Err(error) => {
+                tracing::warn!(%error, "failed to configure local TCP connection");
+                continue;
+            }
+        };
         let Ok(permit) = permits.clone().try_acquire_owned() else {
             tracing::warn!("local dial connection limit reached");
-            reset(&tcp);
             continue;
         };
-        if let Err(error) = tcp.set_nodelay(true) {
-            tracing::warn!(%error, "failed to configure local TCP connection");
-            reset(&tcp);
-            continue;
-        }
         let tunnels = tunnels.clone();
         let path = path.clone();
         workers.spawn(async move {
@@ -268,7 +294,6 @@ async fn run_dial(
                 Ok((send, recv)) => bridge_tcp_tunnel(tcp, send, recv).await,
                 Err(error) => {
                     tracing::warn!(%error, "failed to open TCP tunnel");
-                    reset(&tcp);
                 }
             }
         });

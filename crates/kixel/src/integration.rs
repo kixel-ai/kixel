@@ -1749,12 +1749,12 @@ async fn tcp_proxy_bridge_preserves_large_payloads_and_half_close() {
     let (target_user, _) = target_listener.accept().await.expect("accept test target");
 
     let left = tokio::spawn(super::bridge_tcp_tunnel(
-        proxy_client,
+        super::proxy::ProxyTcp::new(proxy_client).unwrap(),
         dialed.send,
         dial_recv,
     ));
     let right = tokio::spawn(super::bridge_tcp_tunnel(
-        target_connector,
+        super::proxy::ProxyTcp::new(target_connector).unwrap(),
         far_send,
         far_recv,
     ));
@@ -2655,13 +2655,30 @@ async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
     tokio::join!(expect_reset(addr), async {
         acceptor.accept().await.refuse(stream::RefuseCode::REFUSED);
     });
+    let mut pending = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _unanswered = acceptor.accept().await;
     let mut held = Vec::new();
-    for _ in 0..super::PROXY_MAX_CONNECTIONS {
+    for _ in 1..super::PROXY_MAX_CONNECTIONS {
         let client = tokio::net::TcpStream::connect(addr).await.unwrap();
         held.push((client, acceptor.accept().await.accept()));
     }
     expect_reset(addr).await;
+    let (client, (send, _)) = &mut held[0];
+    assert_eq!(send.write(b"partial").await.unwrap(), 7);
+    let mut data = [0; 7];
+    client.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"partial");
     stop_node(node).await;
+    for client in held
+        .iter_mut()
+        .map(|(client, _)| client)
+        .chain([&mut pending])
+    {
+        assert_eq!(
+            client.read(&mut [0]).await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+    }
     tokio::net::TcpListener::bind(addr)
         .await
         .expect("shutdown with live tunnels");
