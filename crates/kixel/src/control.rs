@@ -169,7 +169,7 @@ async fn serve(
         let cluster = relay.cluster().clone();
         let trigger = relay.shutdown_trigger().clone();
         let mut admissions = relay.admissions().context("missing embedded admissions")?;
-        let mut proxies = if enabled {
+        let proxies = if enabled {
             crate::spawn_proxies(&node.proxy, &relay).await?
         } else {
             if !node.proxy.expose.is_empty() || !node.proxy.dial.is_empty() {
@@ -180,7 +180,7 @@ async fn serve(
         let mut dials = Dials::default();
         #[cfg(test)]
         let public = relay.quic_addr().unwrap();
-        let mut running = std::pin::pin!(relay.run());
+        let mut running = std::pin::pin!(crate::run_tasks(relay, proxies.tasks));
         loop {
             let rules = dials.apply(&cluster, plan)?;
             let deadlines = rules.deadlines.clone();
@@ -207,7 +207,6 @@ async fn serve(
             if incoming.kixel != enabled {
                 snapshot = incoming;
                 trigger.start();
-                proxies.tasks.shutdown().await;
                 running.await?;
                 break;
             }

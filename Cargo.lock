@@ -1287,6 +1287,7 @@ dependencies = [
  "futures-util",
  "kio",
  "kixel-net",
+ "libc",
  "moq-auth",
  "moq-crypto",
  "moq-net",
@@ -1305,6 +1306,7 @@ dependencies = [
  "tracing",
  "url",
  "usage-rs",
+ "windows-sys 0.61.2",
  "x509-parser",
 ]
 
