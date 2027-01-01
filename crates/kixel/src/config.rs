@@ -231,6 +231,10 @@ impl Cli {
                     && relay.connect.tls == Default::default(),
                 "--control owns peers, upstreams, credentials, mesh TLS, revocations and kixel.enabled"
             );
+            ensure!(
+                relay.stats == Default::default() && relay.cluster.tier.is_none(),
+                "--control owns stats and cluster.tier"
+            );
         }
         let auth_key = file
             .auth_key

@@ -30,6 +30,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+mod reports;
+
 const TOKEN: &str = "only-for-control";
 const WAIT: Duration = crate::proxy::PROXY_DIAL_TIMEOUT;
 
@@ -310,6 +312,13 @@ impl Panel {
         control.api.observed = Some(tx);
         let config = cli.resolve().unwrap();
         (tokio::task::spawn_local(control.run(config)), rx)
+    }
+
+    /// Let the relay drain for longer than any test waits.
+    fn slow_drain(&self) {
+        let path = self.dir.path().join("node.toml");
+        let config = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("drain_timeout = '1m'\n{config}")).unwrap();
     }
 
     async fn start(&self, extra: &[&str]) -> Node {
@@ -1334,7 +1343,8 @@ fn token(signing: &moq_auth::SigningKey, id: &str) -> String {
     signing.sign(&claims).unwrap().to_string()
 }
 
-async fn upstream(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) -> (Panel, Node) {
+// A node whose public listener serves clients holding the project's JWTs.
+async fn public(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) -> Panel {
     let mut panel = Panel::new(mesh.clone(), name, false).await;
     let key = KeyPair::generate().unwrap();
     let csr = CertificateParams::new(["localhost".to_owned()])
@@ -1359,8 +1369,13 @@ async fn upstream(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) 
         ),
     )
     .unwrap();
-    panel.snapshot["kixel"] = json!(false);
     panel.snapshot["auth_keys"] = json!([signing.verifying().unwrap().to_jwk()]);
+    panel
+}
+
+async fn upstream(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) -> (Panel, Node) {
+    let mut panel = public(mesh, name, signing).await;
+    panel.snapshot["kixel"] = json!(false);
     let node = panel.start(&[]).await;
     (panel, node)
 }
@@ -1534,15 +1549,7 @@ async fn toggle_revoke() {
     let mesh = Mesh::new();
     let mut client = Panel::new(mesh.clone(), "client", false).await;
     let mut server = Panel::new(mesh, "server", false).await;
-    let path = client.dir.path().join("node.toml");
-    fs::write(
-        &path,
-        format!(
-            "drain_timeout = '1m'\n{}",
-            fs::read_to_string(&path).unwrap()
-        ),
-    )
-    .unwrap();
+    client.slow_drain();
     let mut dialing = client.start(&[]).await;
     let client_cert = client.certificate().await;
     server.snapshot["peers"] = json!([client.peer(&client_cert)]);

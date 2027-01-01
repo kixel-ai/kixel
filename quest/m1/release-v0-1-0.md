@@ -57,7 +57,6 @@ Release procedure:
 
 ## Required
 
-- [Report node relay totals upstream for kixel.ai Mesh](/quest/m1/node-stats-upstream.md) - publishes `.kixel/node/<id>` totals read by the Mesh dashboard
 - [Simplify services.kixel NixOS module and support control enrollment](/quest/m1/nixos-control.md) - settles the pre-v0.1.0 NixOS module API before tagging
 - [Verify release signatures offline against an in-repo public key](/quest/m1/release-key-verify.md) - replaces live `kixel.ai/install` scraping in `release.yml` before cutting v0.1.0
 
