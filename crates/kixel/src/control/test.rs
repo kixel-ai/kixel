@@ -31,6 +31,7 @@ use tokio::{
 };
 
 mod reports;
+mod roam;
 
 const TOKEN: &str = "only-for-control";
 const WAIT: Duration = crate::proxy::PROXY_DIAL_TIMEOUT;
@@ -42,17 +43,14 @@ fn fingerprint(pem: &str) -> String {
         .clone()
 }
 
-// Route selection sends no packet. Enroll a real private interface, as the
-// panel rejects a loopback, unspecified or public IP in a CSR.
+// A public default route does not preclude a usable private interface.
 fn address() -> SocketAddr {
-    let socket = UdpSocket::bind("0.0.0.0:0").unwrap();
-    socket.connect("192.0.2.1:9").unwrap();
-    let addr = socket.local_addr().unwrap();
-    assert!(
-        identity::private(addr.ip()),
-        "test needs a private LAN interface"
-    );
-    addr
+    let ip = lan::interfaces()
+        .unwrap()
+        .into_iter()
+        .find(|ip| ip.is_ipv4() && identity::private(*ip))
+        .expect("test needs a private LAN interface");
+    UdpSocket::bind((ip, 0)).unwrap().local_addr().unwrap()
 }
 
 struct Mesh {
@@ -144,6 +142,9 @@ impl Replies {
 struct Panel {
     dir: tempfile::TempDir,
     addr: SocketAddr,
+    bind: SocketAddr,
+    expected_ip: watch::Sender<IpAddr>,
+    detector: Arc<dyn lan::Detector>,
     url: String,
     server: JoinHandle<()>,
     snapshot: Value,
@@ -165,6 +166,7 @@ fn bearer(headers: &HeaderMap) {
 impl Panel {
     async fn new(mesh: Arc<Mesh>, id: &str, short: bool) -> Self {
         let addr = address();
+        let (expected_ip, advertised) = watch::channel(addr.ip());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("/v1/projects/project/sites/site/nodes/{id}");
         let url = format!("http://{}{base}", listener.local_addr().unwrap());
@@ -202,17 +204,15 @@ impl Panel {
                             return Err((status, [("location", "/unused")]));
                         }
                         assert_eq!(body.as_object().unwrap().len(), 3);
-                        assert_eq!(body["advertisedIp"], addr.ip().to_string());
+                        let expected = *advertised.borrow();
+                        assert_eq!(body["advertisedIp"], expected.to_string());
                         assert_eq!(body["listenPort"], addr.port());
                         assert!(!body.to_string().contains("PRIVATE KEY"));
                         let csr = CertificateSigningRequestParams::from_pem(
                             body["csrPem"].as_str().unwrap(),
                         )
                         .unwrap();
-                        assert_eq!(
-                            csr.params.subject_alt_names,
-                            [SanType::IpAddress(addr.ip())]
-                        );
+                        assert_eq!(csr.params.subject_alt_names, [SanType::IpAddress(expected)]);
                         let mut response = signer
                             .borrow()
                             .sign(csr, first.swap(false, Ordering::SeqCst));
@@ -267,6 +267,9 @@ impl Panel {
         Self {
             dir,
             addr,
+            bind: addr,
+            expected_ip,
+            detector: Arc::new(lan::System),
             url,
             server,
             snapshot,
@@ -283,7 +286,13 @@ impl Panel {
     }
 
     fn path(&self, name: &str) -> PathBuf {
-        self.dir.path().join("state").join(name)
+        let state = self.dir.path().join("state");
+        if name == "identity.json" {
+            return state.join(
+                identity::identity_name(&fs::read(state.join("leaf.pem")).unwrap()).unwrap(),
+            );
+        }
+        state.join(name)
     }
 
     fn launch(
@@ -298,7 +307,7 @@ impl Panel {
             "--config".into(),
             self.dir.path().join("node.toml").into_os_string(),
             "--cluster-listen".into(),
-            self.addr.to_string().into(),
+            self.bind.to_string().into(),
         ];
         args.extend(extra.iter().map(std::ffi::OsString::from));
         let cli = crate::test::parse(args);
@@ -308,6 +317,7 @@ impl Panel {
         )
         .unwrap();
         control.dir = self.path("");
+        control.detector = self.detector.clone();
         let (tx, rx) = mpsc::unbounded_channel();
         control.api.observed = Some(tx);
         let config = cli.resolve().unwrap();
@@ -1680,10 +1690,8 @@ fn reject_mixed_credentials_invalid_addresses_and_foreign_snapshots() {
             .to_string()
             .contains("--control owns")
     );
-    for addr in ["0.0.0.0:443", "192.0.2.1:443", "[::1]:443", "10.0.0.1:0"] {
-        let dir = tempfile::tempdir().unwrap();
-        let state = State::open(dir.path().join("node"), addr.parse().unwrap()).unwrap();
-        assert!(state.csr().is_err());
+    for addr in ["192.0.2.1:443", "[::1]:443", "10.0.0.1:0"] {
+        assert!(lan::advertised(addr.parse().unwrap(), &lan::System).is_err());
     }
     let snapshot: Snapshot = serde_json::from_value(json!({
         "id":"another","mesh_ca":Mesh::new().root,"auth_keys":[],"kixel":false,

@@ -48,7 +48,7 @@ cut over.
      (`SIGINT`/`SIGTERM`) across `snapshot.kixel` rebuilds, and declare
      explicit `specs/Allows.antt` syscall bounds + Linux Landlock confinement
      (matching `nix/nixos.nix` sandboxing, including `AF_NETLINK` added by
-     [dynamic-lan-ip.md](/quest/m2/dynamic-lan-ip.md) when `services.kixel.control`
+     [PR #42](https://github.com/kixel-ai/kixel/pull/42) when `services.kixel.control`
      is configured).
 2. **Port the full real-node integration & refusal suite:**
    - Exercise every Plan-required invariant end-to-end against real native
@@ -78,7 +78,6 @@ Linux (`x86_64`, `aarch64`) and macOS (`aarch64`), and `just ci`.
 ## Required
 
 - [Authorize client JWT dial and accept scopes for direct kixel-net tunnels](/quest/m2/client-jwt-tunnels.md) - settles client JWT `dial`/`accept` parity before cutting over
-- [Auto-detect private LAN IP and re-enroll on DHCP changes](/quest/m2/dynamic-lan-ip.md) - settles wildcard LAN IP discovery, DHCP roam, and `nix/nixos.nix` `AF_NETLINK` sandboxing
 - [Support headless mesh and proxy-only mode without a public client listener](/quest/m2/headless-proxy-mode.md) - settles headless listener opt-out parity before cutting over
 - [Split and move kixel-00 extensions and draft-lcurley-kixel from moq-dev/moq into kixel-ai/kixel](/quest/m2/extract-kixel-net.md) - moves `kixel-00` crates into `kixel-ai/kixel`
 - [Port kixel-00 1:1 stream tunnels and datagram flows to native Rattle](/quest/m3/rattle-kixel-00-stream-datagram.md) - completes the native Rattle `Service::Stream` (`0x10`) and `Service::Datagram` (`0x11`) crates

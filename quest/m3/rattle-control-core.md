@@ -5,7 +5,7 @@
 Rewrite all pure control-plane parsing, validation, compilation, and lifecycle
 state machines across `crates/kixel/src/control.rs`, `control/api.rs`,
 `control/identity.rs`, `control/snapshot.rs`, `control/report.rs`, and
-`control/lan.rs` (added by PR #42 / [dynamic-lan-ip.md](/quest/m2/dynamic-lan-ip.md))
+`control/lan.rs` (added by [PR #42](https://github.com/kixel-ai/kixel/pull/42))
 into proven single-owner sans-IO `#![never_panics]` `#![total]` Rattle crate(s)
 (`rattle/kixel_control`), wire `crates/kixel/src/control/` onto their `mir2rs`
 output, and delete the replaced hand-written Rust logic while preserving full
@@ -64,7 +64,7 @@ or `std::fs` I/O yet (those move in
      `control/snapshot.rs`, `control/report.rs`, and `control/lan.rs` with thin
      async/HTTP/FS/TLS adapters calling `kixel_control` via `mir2rs`.
    - Keep all `control/test.rs`, `control/test/reports.rs`, and
-     `control/test/roam.rs` (once PR #42 merges) tests passing, run
+     `control/test/roam.rs` tests passing, run
      `snek prove --write` + `snek upload` + `snek rs materialize`, and verify
      refusal/revocation/roam mutation tests still fail if their Rattle guards
      are removed.
@@ -77,5 +77,5 @@ Tests: `snek prove --check kixel_control`, `snek upload --check`, and `just ci`.
 
 ## Related
 
-- [Auto-detect private LAN IP and re-enroll on DHCP changes](/quest/m2/dynamic-lan-ip.md) - in-flight PR #42 adding `control/lan.rs` and PEM-addressed identity persistence (incorporate cleanly if already merged, or design `lan.rt` to match)
+- [PR #42](https://github.com/kixel-ai/kixel/pull/42) - added `control/lan.rs` and PEM-addressed identity persistence, which `lan.rt` must match
 - [moq-dev/moq#14982](https://github.com/moq-dev/moq/issues/14982) - `moq_json` Rattle graduation in `moq-dev/moq`

@@ -69,7 +69,3 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 ## Waiting
 
 - moq-dev/moq: `moq-relay` / `moq-tokio` allows disabling the public client listener (`serves_quic() == false` without falling back to `DEFAULT_BIND` `[::]:443` or requiring `listen.tls`) while keeping `cluster.listen` and outbound `cluster.connect` active. Check: `moq-relay`'s `Config` on `moq-dev/moq` `main` can assemble and run a `Relay` with no public client listener and no `listen.tls` configuration.
-
-## Related
-
-- [Auto-detect private LAN IP and re-enroll on DHCP changes](/quest/m2/dynamic-lan-ip.md) - combines with headless mode for zero-boilerplate robot and LAN sidecar deploys
