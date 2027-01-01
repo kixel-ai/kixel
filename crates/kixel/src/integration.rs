@@ -32,8 +32,8 @@ use moq_relay::{cluster, sim};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::test::{prefixes, tls_request};
-use super::{Endpoint, KixelSetting, LOCAL_COST, PeerAdmission, Policy, PrefixInput};
+use crate::test::{prefixes, tls_request};
+use crate::{Endpoint, KixelSetting, LOCAL_COST, PeerAdmission, Policy, PrefixInput};
 
 fn sim_run<F>(test: F)
 where
@@ -193,8 +193,8 @@ fn mesh_files(dir: &Path) -> MeshFiles {
     }
 }
 
-fn node_cli(identity: &IdentityFiles, mesh: &MeshFiles, auth_key: &Path) -> super::Cli {
-    super::Cli {
+fn node_cli(identity: &IdentityFiles, mesh: &MeshFiles, auth_key: &Path) -> crate::Cli {
+    crate::Cli {
         listen: Some("127.0.0.1:0".into()),
         listen_cert: Some(identity.public_cert.clone()),
         listen_key: Some(identity.public_key.clone()),
@@ -207,24 +207,24 @@ fn node_cli(identity: &IdentityFiles, mesh: &MeshFiles, auth_key: &Path) -> supe
     }
 }
 
-fn inbound_endpoint(id: &str, hash: &str) -> super::Endpoint {
-    super::Endpoint {
+fn inbound_endpoint(id: &str, hash: &str) -> crate::Endpoint {
+    crate::Endpoint {
         url: None,
         id: Some(id.into()),
         root: Some("tenant-a".into()),
-        cert_hashes: vec![super::CertificateHash::Text(hash.into())],
+        cert_hashes: vec![crate::CertificateHash::Text(hash.into())],
         ..Default::default()
     }
 }
 
-fn inbound_tunnel_endpoint(id: &str, hash: &str, path: &str) -> super::Endpoint {
-    super::Endpoint {
+fn inbound_tunnel_endpoint(id: &str, hash: &str, path: &str) -> crate::Endpoint {
+    crate::Endpoint {
         url: None,
         id: Some(id.into()),
         root: None,
-        cert_hashes: vec![super::CertificateHash::Text(hash.into())],
-        dial: super::PrefixInput::One(path.into()),
-        accept: super::PrefixInput::One(path.into()),
+        cert_hashes: vec![crate::CertificateHash::Text(hash.into())],
+        dial: crate::PrefixInput::One(path.into()),
+        accept: crate::PrefixInput::One(path.into()),
         ..Default::default()
     }
 }
@@ -241,7 +241,7 @@ struct RunningNode {
     flows: Option<moq_relay::kixel::Flows>,
 }
 
-async fn start_node(config: super::NodeConfig) -> RunningNode {
+async fn start_node(config: crate::NodeConfig) -> RunningNode {
     let relay = moq_relay::Relay::load(config.relay)
         .await
         .expect("load kixel relay");
@@ -256,11 +256,11 @@ async fn start_node(config: super::NodeConfig) -> RunningNode {
         .kixel()
         .map(moq_relay::kixel::Kixel::tunnels);
     let flows = relay.cluster().kixel().map(moq_relay::kixel::Kixel::flows);
-    let proxies = super::spawn_proxies(&config.proxy, &relay)
+    let proxies = crate::spawn_proxies(&config.proxy, &relay)
         .await
         .expect("start proxies");
     let bound = proxies.bound.clone();
-    let relay_task = tokio::spawn(super::run_node(relay, config.policy, proxies));
+    let relay_task = tokio::spawn(crate::run_node(relay, config.policy, proxies));
     ready.wait().await.expect("relay ready");
     RunningNode {
         origin,
@@ -915,9 +915,9 @@ fn local_mtls_admission_rejects_wrong_ca_unlisted_and_revoked_chain() {
     let mut endpoint = Endpoint::from_url("moqt://127.0.0.1:443".into());
     endpoint
         .cert_hashes
-        .push(super::CertificateHash::Text(leaf));
+        .push(crate::CertificateHash::Text(leaf));
     endpoint.root = Some("tenant-a".into());
-    let node = super::Cli {
+    let node = crate::Cli {
         listen_cert: Some("listen.pem".into()),
         listen_key: Some("listen.key".into()),
         cluster_listen: Some("127.0.0.1:0".into()),
@@ -1057,8 +1057,8 @@ fn explicit_scopes_keep_kixel_tunnels_empty_by_default() {
     peer.subscribe = PrefixInput::Many(Vec::new());
     peer.dial = PrefixInput::Many(Vec::new());
     peer.accept = PrefixInput::Many(Vec::new());
-    assert!(super::prefixes_or_all(&peer.publish).unwrap().is_empty());
-    assert!(super::prefixes_or_empty(&peer.dial).unwrap().is_empty());
+    assert!(crate::prefixes_or_all(&peer.publish).unwrap().is_empty());
+    assert!(crate::prefixes_or_empty(&peer.dial).unwrap().is_empty());
     assert_eq!(KixelSetting::Bool(false).enabled(), Some(false));
 }
 
@@ -1072,7 +1072,7 @@ fn upstream_token_root_is_checked_against_the_url_without_being_doubled() {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
     );
     std::fs::write(&token_path, token).expect("token file");
-    let base = || super::Cli {
+    let base = || crate::Cli {
         listen_cert: Some("listen.pem".into()),
         listen_key: Some("listen.key".into()),
         token_file: Some(token_path.clone()),
@@ -1082,12 +1082,12 @@ fn upstream_token_root_is_checked_against_the_url_without_being_doubled() {
     let mut rootless = base();
     rootless
         .upstreams
-        .push(super::Endpoint::from_url("https://relay.example/".into()));
+        .push(crate::Endpoint::from_url("https://relay.example/".into()));
     let rootless = rootless.resolve().expect("rootless upstream");
     assert_eq!(rootless.relay.cluster.connect[0].root(), None);
 
     let mut nested = base();
-    nested.upstreams.push(super::Endpoint::from_url(
+    nested.upstreams.push(crate::Endpoint::from_url(
         "https://relay.example/tenant-a/room".into(),
     ));
     let nested = nested.resolve().expect("nested upstream");
@@ -1097,7 +1097,7 @@ fn upstream_token_root_is_checked_against_the_url_without_being_doubled() {
     );
 
     let mut explicit = base();
-    explicit.upstreams.push(super::Endpoint {
+    explicit.upstreams.push(crate::Endpoint {
         url: Some("https://relay.example/tenant-a/room".into()),
         root: Some("tenant-a".into()),
         ..Default::default()
@@ -1106,7 +1106,7 @@ fn upstream_token_root_is_checked_against_the_url_without_being_doubled() {
     assert_eq!(explicit.relay.cluster.connect[0].root(), Some("tenant-a"));
 
     let mut mismatch = base();
-    mismatch.upstreams.push(super::Endpoint::from_url(
+    mismatch.upstreams.push(crate::Endpoint::from_url(
         "https://relay.example/other".into(),
     ));
     assert!(
@@ -1515,7 +1515,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         ),
     )
     .expect("write inbound-only node config");
-    let local_cli = super::Cli {
+    let local_cli = crate::Cli {
         config: Some(local_config_path),
         ..Default::default()
     };
@@ -1531,7 +1531,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
 
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.token_file = Some(token_file);
-    edge_cli.upstreams.push(super::Endpoint {
+    edge_cli.upstreams.push(crate::Endpoint {
         url: Some(format!(
             "https://localhost:{}/tenant-a",
             upstream.public.port()
@@ -1539,10 +1539,10 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         cost: Some(10),
         ..Default::default()
     });
-    edge_cli.peers.push(super::Endpoint {
+    edge_cli.peers.push(crate::Endpoint {
         url: Some(format!("moql://localhost:{}/", local.cluster.port())),
         root: Some("tenant-a".into()),
-        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
+        cert_hashes: vec![crate::CertificateHash::Text(local_identity.hash.clone())],
         ..Default::default()
     });
     edge_cli.revoked_certs.insert(revoked_identity.hash.clone());
@@ -1803,13 +1803,13 @@ async fn tcp_proxy_bridge_preserves_large_payloads_and_half_close() {
         .expect("connect test target");
     let (target_user, _) = target_listener.accept().await.expect("accept test target");
 
-    let left = tokio::spawn(super::bridge_tcp_tunnel(
-        super::proxy::ProxyTcp::new(proxy_client).unwrap(),
+    let left = tokio::spawn(crate::bridge_tcp_tunnel(
+        crate::proxy::ProxyTcp::new(proxy_client).unwrap(),
         dialed.send,
         dial_recv,
     ));
-    let right = tokio::spawn(super::bridge_tcp_tunnel(
-        super::proxy::ProxyTcp::new(target_connector).unwrap(),
+    let right = tokio::spawn(crate::bridge_tcp_tunnel(
+        crate::proxy::ProxyTcp::new(target_connector).unwrap(),
         far_send,
         far_recv,
     ));
@@ -1860,14 +1860,14 @@ async fn tcp_proxy_reports_reset_and_refused_expose_target() {
     let target = tokio::net::TcpSocket::new_v4().unwrap();
     target.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let target_addr = target.local_addr().unwrap();
-    let runtime = super::ExposeRuntime {
+    let runtime = crate::ExposeRuntime {
         acceptor,
         target: target_addr.to_string(),
         permits: Arc::new(tokio::sync::Semaphore::new(1)),
     };
-    let task = tokio::spawn(super::proxy::serve(
+    let task = tokio::spawn(crate::proxy::serve(
         moq_relay::shutdown::Observer::disabled(),
-        async move |workers| super::run_expose(runtime, workers).await,
+        async move |workers| crate::run_expose(runtime, workers).await,
     ));
 
     let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
@@ -1915,26 +1915,26 @@ async fn tcp_proxy_refuses_connections_over_the_mapping_limit() {
         .expect("bind target");
     let target_addr = target_listener.local_addr().expect("target address");
     let target_task = tokio::spawn(async move {
-        let mut targets = Vec::with_capacity(super::PROXY_MAX_CONNECTIONS);
-        for _ in 0..super::PROXY_MAX_CONNECTIONS {
+        let mut targets = Vec::with_capacity(crate::PROXY_MAX_CONNECTIONS);
+        for _ in 0..crate::PROXY_MAX_CONNECTIONS {
             targets.push(target_listener.accept().await.expect("accept target").0);
         }
         std::future::pending::<()>().await;
         #[allow(unreachable_code)]
         targets
     });
-    let runtime = super::ExposeRuntime {
+    let runtime = crate::ExposeRuntime {
         acceptor,
         target: target_addr.to_string(),
-        permits: Arc::new(tokio::sync::Semaphore::new(super::PROXY_MAX_CONNECTIONS)),
+        permits: Arc::new(tokio::sync::Semaphore::new(crate::PROXY_MAX_CONNECTIONS)),
     };
-    let task = tokio::spawn(super::proxy::serve(
+    let task = tokio::spawn(crate::proxy::serve(
         moq_relay::shutdown::Observer::disabled(),
-        async move |workers| super::run_expose(runtime, workers).await,
+        async move |workers| crate::run_expose(runtime, workers).await,
     ));
 
-    let mut held = Vec::with_capacity(super::PROXY_MAX_CONNECTIONS);
-    for _ in 0..super::PROXY_MAX_CONNECTIONS {
+    let mut held = Vec::with_capacity(crate::PROXY_MAX_CONNECTIONS);
+    for _ in 0..crate::PROXY_MAX_CONNECTIONS {
         let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
             .await
             .expect("dial capacity tunnel");
@@ -2008,7 +2008,7 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
     let local_identity = mesh.nodes.get("local").expect("local identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
-    local_cli.expose.push(super::config::ExposeMappingFile {
+    local_cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: path.into(),
         target: target_addr.to_string(),
@@ -2019,14 +2019,14 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
     let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
-    edge_cli.peers.push(super::Endpoint {
+    edge_cli.peers.push(crate::Endpoint {
         url: Some(format!("moql://localhost:{}/", local.cluster.port())),
-        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
-        dial: super::PrefixInput::One(path.into()),
-        accept: super::PrefixInput::One(path.into()),
+        cert_hashes: vec![crate::CertificateHash::Text(local_identity.hash.clone())],
+        dial: crate::PrefixInput::One(path.into()),
+        accept: crate::PrefixInput::One(path.into()),
         ..Default::default()
     });
-    edge_cli.dial.push(super::config::DialMappingFile {
+    edge_cli.dial.push(crate::config::DialMappingFile {
         protocol: None,
         path: path.into(),
         bind: "127.0.0.1:0".into(),
@@ -2094,12 +2094,12 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
     let local_identity = mesh.nodes.get("local").expect("local identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
-    local_cli.expose.push(super::config::ExposeMappingFile {
+    local_cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: path.into(),
         target: target_addr.to_string(),
     });
-    local_cli.expose.push(super::config::ExposeMappingFile {
+    local_cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: ready_path.into(),
         target: target_addr.to_string(),
@@ -2112,14 +2112,14 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
     let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
-    edge_cli.peers.push(super::Endpoint {
+    edge_cli.peers.push(crate::Endpoint {
         url: Some(format!("moql://localhost:{}/", local.cluster.port())),
-        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
-        dial: super::PrefixInput::Many(vec![path.into(), ready_path.into()]),
-        accept: super::PrefixInput::Many(vec![path.into(), ready_path.into()]),
+        cert_hashes: vec![crate::CertificateHash::Text(local_identity.hash.clone())],
+        dial: crate::PrefixInput::Many(vec![path.into(), ready_path.into()]),
+        accept: crate::PrefixInput::Many(vec![path.into(), ready_path.into()]),
         ..Default::default()
     });
-    edge_cli.dial.push(super::config::DialMappingFile {
+    edge_cli.dial.push(crate::config::DialMappingFile {
         protocol: None,
         path: path.into(),
         bind: "127.0.0.1:0".into(),
@@ -2177,7 +2177,7 @@ async fn tcp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
     let local_identity = mesh.nodes.get("local").expect("local identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
-    edge_cli.dial.push(super::config::DialMappingFile {
+    edge_cli.dial.push(crate::config::DialMappingFile {
         protocol: None,
         path: path.into(),
         bind: "127.0.0.1:0".into(),
@@ -2189,14 +2189,14 @@ async fn tcp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
     let bind_addr = edge.bound[0];
 
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
-    local_cli.expose.push(super::config::ExposeMappingFile {
+    local_cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: path.into(),
         target: target_addr.to_string(),
     });
-    local_cli.peers.push(super::Endpoint {
+    local_cli.peers.push(crate::Endpoint {
         url: Some(format!("moql://localhost:{}/", edge.cluster.port())),
-        cert_hashes: vec![super::CertificateHash::Text(edge_identity.hash.clone())],
+        cert_hashes: vec![crate::CertificateHash::Text(edge_identity.hash.clone())],
         ..Default::default()
     });
     let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
@@ -2258,7 +2258,7 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
     let middle_identity = mesh.nodes.get("upstream").expect("middle identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
-    local_cli.expose.push(super::config::ExposeMappingFile {
+    local_cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: path.into(),
         target: target_addr.to_string(),
@@ -2272,11 +2272,11 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
 
     let mut middle_cli = node_cli(middle_identity, &mesh, &auth_key);
     middle_cli.kixel = Some(true);
-    middle_cli.peers.push(super::Endpoint {
+    middle_cli.peers.push(crate::Endpoint {
         url: Some(format!("moql://localhost:{}/", local.cluster.port())),
-        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
-        dial: super::PrefixInput::One(path.into()),
-        accept: super::PrefixInput::One(path.into()),
+        cert_hashes: vec![crate::CertificateHash::Text(local_identity.hash.clone())],
+        dial: crate::PrefixInput::One(path.into()),
+        accept: crate::PrefixInput::One(path.into()),
         ..Default::default()
     });
     middle_cli
@@ -2285,14 +2285,14 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
     let middle = start_node(middle_cli.resolve().expect("resolve relay hop")).await;
 
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
-    edge_cli.peers.push(super::Endpoint {
+    edge_cli.peers.push(crate::Endpoint {
         url: Some(format!("moql://localhost:{}/", middle.cluster.port())),
-        cert_hashes: vec![super::CertificateHash::Text(middle_identity.hash.clone())],
-        dial: super::PrefixInput::One(path.into()),
-        accept: super::PrefixInput::One(path.into()),
+        cert_hashes: vec![crate::CertificateHash::Text(middle_identity.hash.clone())],
+        dial: crate::PrefixInput::One(path.into()),
+        accept: crate::PrefixInput::One(path.into()),
         ..Default::default()
     });
-    edge_cli.dial.push(super::config::DialMappingFile {
+    edge_cli.dial.push(crate::config::DialMappingFile {
         protocol: None,
         path: path.into(),
         bind: "127.0.0.1:0".into(),
@@ -2355,7 +2355,7 @@ async fn udp_proxy_crosses_two_mtls_kixel_nodes() {
     let local_identity = mesh.nodes.get("local").expect("local identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
-    local_cli.expose.push(super::config::ExposeMappingFile {
+    local_cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: path.into(),
         target: format!("udp://{target_addr}"),
@@ -2366,14 +2366,14 @@ async fn udp_proxy_crosses_two_mtls_kixel_nodes() {
     let local = start_node(local_cli.resolve().expect("resolve UDP expose node")).await;
 
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
-    edge_cli.peers.push(super::Endpoint {
+    edge_cli.peers.push(crate::Endpoint {
         url: format!("moql://localhost:{}/", local.cluster.port()).into(),
-        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
-        dial: super::PrefixInput::One(path.into()),
-        accept: super::PrefixInput::One(path.into()),
+        cert_hashes: vec![crate::CertificateHash::Text(local_identity.hash.clone())],
+        dial: crate::PrefixInput::One(path.into()),
+        accept: crate::PrefixInput::One(path.into()),
         ..Default::default()
     });
-    edge_cli.dial.push(super::config::DialMappingFile {
+    edge_cli.dial.push(crate::config::DialMappingFile {
         protocol: None,
         path: path.into(),
         bind: "udp://127.0.0.1:0".into(),
@@ -2457,7 +2457,7 @@ async fn udp_proxy_crosses_an_embedded_kixel_relay_hop() {
     let middle_identity = mesh.nodes.get("upstream").expect("middle identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
-    local_cli.expose.push(super::config::ExposeMappingFile {
+    local_cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: path.into(),
         target: format!("udp://{target_addr}"),
@@ -2471,11 +2471,11 @@ async fn udp_proxy_crosses_an_embedded_kixel_relay_hop() {
 
     let mut middle_cli = node_cli(middle_identity, &mesh, &auth_key);
     middle_cli.kixel = Some(true);
-    middle_cli.peers.push(super::Endpoint {
+    middle_cli.peers.push(crate::Endpoint {
         url: format!("moql://localhost:{}/", local.cluster.port()).into(),
-        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
-        dial: super::PrefixInput::One(path.into()),
-        accept: super::PrefixInput::One(path.into()),
+        cert_hashes: vec![crate::CertificateHash::Text(local_identity.hash.clone())],
+        dial: crate::PrefixInput::One(path.into()),
+        accept: crate::PrefixInput::One(path.into()),
         ..Default::default()
     });
     middle_cli
@@ -2484,14 +2484,14 @@ async fn udp_proxy_crosses_an_embedded_kixel_relay_hop() {
     let middle = start_node(middle_cli.resolve().expect("resolve relay hop")).await;
 
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
-    edge_cli.peers.push(super::Endpoint {
+    edge_cli.peers.push(crate::Endpoint {
         url: format!("moql://localhost:{}/", middle.cluster.port()).into(),
-        cert_hashes: vec![super::CertificateHash::Text(middle_identity.hash.clone())],
-        dial: super::PrefixInput::One(path.into()),
-        accept: super::PrefixInput::One(path.into()),
+        cert_hashes: vec![crate::CertificateHash::Text(middle_identity.hash.clone())],
+        dial: crate::PrefixInput::One(path.into()),
+        accept: crate::PrefixInput::One(path.into()),
         ..Default::default()
     });
-    edge_cli.dial.push(super::config::DialMappingFile {
+    edge_cli.dial.push(crate::config::DialMappingFile {
         protocol: None,
         path: path.into(),
         bind: "udp://127.0.0.1:0".into(),
@@ -2565,7 +2565,7 @@ async fn udp_proxy_refuses_a_peer_without_inbound_dial_scope() {
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
     for path in [path, ready_path] {
-        local_cli.expose.push(super::config::ExposeMappingFile {
+        local_cli.expose.push(crate::config::ExposeMappingFile {
             protocol: None,
             path: path.into(),
             target: format!("udp://{target_addr}"),
@@ -2579,14 +2579,14 @@ async fn udp_proxy_refuses_a_peer_without_inbound_dial_scope() {
     let local = start_node(local_cli.resolve().expect("resolve UDP expose node")).await;
 
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
-    edge_cli.peers.push(super::Endpoint {
+    edge_cli.peers.push(crate::Endpoint {
         url: format!("moql://localhost:{}/", local.cluster.port()).into(),
-        cert_hashes: vec![super::CertificateHash::Text(local_identity.hash.clone())],
-        dial: super::PrefixInput::Many(vec![path.into(), ready_path.into()]),
-        accept: super::PrefixInput::Many(vec![path.into(), ready_path.into()]),
+        cert_hashes: vec![crate::CertificateHash::Text(local_identity.hash.clone())],
+        dial: crate::PrefixInput::Many(vec![path.into(), ready_path.into()]),
+        accept: crate::PrefixInput::Many(vec![path.into(), ready_path.into()]),
         ..Default::default()
     });
-    edge_cli.dial.push(super::config::DialMappingFile {
+    edge_cli.dial.push(crate::config::DialMappingFile {
         protocol: None,
         path: path.into(),
         bind: "udp://127.0.0.1:0".into(),
@@ -2649,7 +2649,7 @@ async fn udp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
     let local_identity = mesh.nodes.get("local").expect("local identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
-    edge_cli.dial.push(super::config::DialMappingFile {
+    edge_cli.dial.push(crate::config::DialMappingFile {
         protocol: None,
         path: path.into(),
         bind: "udp://127.0.0.1:0".into(),
@@ -2661,14 +2661,14 @@ async fn udp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
     let bind_addr = edge.bound[0];
 
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
-    local_cli.expose.push(super::config::ExposeMappingFile {
+    local_cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: path.into(),
         target: format!("udp://{target_addr}"),
     });
-    local_cli.peers.push(super::Endpoint {
+    local_cli.peers.push(crate::Endpoint {
         url: format!("moql://localhost:{}/", edge.cluster.port()).into(),
-        cert_hashes: vec![super::CertificateHash::Text(edge_identity.hash.clone())],
+        cert_hashes: vec![crate::CertificateHash::Text(edge_identity.hash.clone())],
         ..Default::default()
     });
     let local = start_node(local_cli.resolve().expect("resolve UDP expose node")).await;
@@ -2694,7 +2694,7 @@ async fn udp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
     target_task.abort();
 }
 
-fn proxy_cli(dir: &Path) -> super::Cli {
+fn proxy_cli(dir: &Path) -> crate::Cli {
     moq_tokio::crypto::install_default();
     kio::clock::host_time();
     let mesh = mesh_files(dir);
@@ -2712,7 +2712,7 @@ fn proxy_cli(dir: &Path) -> super::Cli {
 async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
     let dir = tempfile::tempdir().unwrap();
     let mut cli = proxy_cli(dir.path());
-    cli.dial.push(super::config::DialMappingFile {
+    cli.dial.push(crate::config::DialMappingFile {
         protocol: None,
         path: "held".into(),
         bind: "127.0.0.1:0".into(),
@@ -2731,7 +2731,7 @@ async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
     let mut pending = tokio::net::TcpStream::connect(addr).await.unwrap();
     let _unanswered = acceptor.accept().await;
     let mut held = Vec::new();
-    for _ in 1..super::PROXY_MAX_CONNECTIONS {
+    for _ in 1..crate::PROXY_MAX_CONNECTIONS {
         let client = tokio::net::TcpStream::connect(addr).await.unwrap();
         held.push((client, acceptor.accept().await.accept()));
     }
@@ -2772,12 +2772,12 @@ async fn proxy_udp_refuses_unsupported_protocol_failed_setup_and_excess_flows() 
     let dir = tempfile::tempdir().unwrap();
     let mut cli = proxy_cli(dir.path());
     let service = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    cli.expose.push(super::config::ExposeMappingFile {
+    cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: "limit".into(),
         target: format!("udp://{}", service.local_addr().unwrap()),
     });
-    cli.expose.push(super::config::ExposeMappingFile {
+    cli.expose.push(crate::config::ExposeMappingFile {
         protocol: None,
         path: "invalid".into(),
         target: "udp://localhost:53".into(),
@@ -2795,7 +2795,7 @@ async fn proxy_udp_refuses_unsupported_protocol_failed_setup_and_excess_flows() 
         stream::Error::Refused(stream::RefuseCode::REFUSED)
     );
     let mut held = Vec::new();
-    for _ in 0..super::udp::UDP_MAX_SESSIONS {
+    for _ in 0..crate::udp::UDP_MAX_SESSIONS {
         held.push(dial_flow(&node, "limit", "udp").await.unwrap());
     }
     assert_eq!(
@@ -2818,14 +2818,14 @@ async fn proxy_fatal_error_or_panic_stops_node_and_releases_listeners() {
     for panic in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut cli = proxy_cli(dir.path());
-        cli.dial.push(super::config::DialMappingFile {
+        cli.dial.push(crate::config::DialMappingFile {
             protocol: None,
             path: "fatal".into(),
             bind: "udp://127.0.0.1:0".into(),
         });
         let config = cli.resolve().unwrap();
         let relay = moq_relay::Relay::load(config.relay).await.unwrap();
-        let mut proxies = super::spawn_proxies(&config.proxy, &relay).await.unwrap();
+        let mut proxies = crate::spawn_proxies(&config.proxy, &relay).await.unwrap();
         let addr = proxies.bound[0];
         let ready = relay.ready();
         proxies.tasks.spawn(async move {
@@ -2833,7 +2833,7 @@ async fn proxy_fatal_error_or_panic_stops_node_and_releases_listeners() {
             assert!(!panic, "injected panic");
             anyhow::bail!("injected failure")
         });
-        let error = super::run_node(relay, config.policy, proxies)
+        let error = crate::run_node(relay, config.policy, proxies)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains(if panic {
