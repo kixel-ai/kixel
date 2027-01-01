@@ -57,6 +57,10 @@ Implementation guidance:
      deterministic readiness/completion signals or simulated clocks where
      feasible, keeping any unavoidable negative-assertion bound minimal and
      explicitly justified.
+   - Bound QUIC worker threads in test fixtures (e.g. `runtime.workers = "shared"`
+     in `integration/` and `control/test.rs` helpers) so parallel `cargo test`
+     on high-core Linux hosts does not spawn `N_cores` QUIC worker threads per
+     test node and fail with `Resource temporarily unavailable (os error 11)`.
 
 Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 `nix flake check` (verifying real QUIC+TLS pub/sub in the VM and that removing
