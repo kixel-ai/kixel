@@ -42,7 +42,9 @@ impl Detector for System {
                 if family.is_ipv4() {
                     socket.connect("192.0.2.1:9")?;
                 } else {
-                    socket.connect("[2001:db8::1]:9")?;
+                    // Toward a global address the kernel prefers a global
+                    // source, which is never eligible. Ask for a ULA.
+                    socket.connect("[fd00::1]:9")?;
                 }
                 Ok(socket.local_addr()?.ip())
             })

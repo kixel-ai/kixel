@@ -18,10 +18,12 @@ kixel --control "$CONTROL_URL" --control-token-file ./control.token \
 Use a fixed, nonzero UDP port for `--cluster-listen`. An explicit private IP
 pins both the listener and certificate to that address. For DHCP, use
 `--cluster-listen 0.0.0.0:4443` for IPv4 or `--cluster-listen '[::]:4443'`
-for IPv6. The cluster listener binds all interfaces in that family. The node
-advertises one active RFC 1918, CGNAT (`100.64.0.0/10`) or IPv6 ULA address.
+for IPv6. The cluster listener binds all interfaces in that family, and
+`[::]` also accepts IPv4. The node advertises one active RFC 1918, CGNAT
+(`100.64.0.0/10`) or IPv6 ULA address.
 If several qualify, the OS route must select one of them. If none qualify or
-the choice is ambiguous, startup fails. Set an explicit private IP to select
+the choice is ambiguous, startup fails. A lone container bridge or VPN address
+qualifies even if peers cannot reach it. Set an explicit private IP to select
 a particular interface.
 
 The node generates its own mesh key. On a wildcard bind, it checks for address
