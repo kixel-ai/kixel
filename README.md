@@ -15,9 +15,23 @@ kixel --control "$CONTROL_URL" --control-token-file ./control.token \
   --listen 0.0.0.0:4433 --listen-cert ./public.pem --listen-key ./public.key
 ```
 
-Use a private address assigned to this machine and a fixed UDP port for
-`--cluster-listen`. The node generates its own mesh key and requests a
-certificate for that IP. The public listener keeps its separate TLS identity
+Use a fixed, nonzero UDP port for `--cluster-listen`. An explicit private IP
+pins both the listener and certificate to that address. For DHCP, use
+`--cluster-listen 0.0.0.0:4443` for IPv4 or `--cluster-listen '[::]:4443'`
+for IPv6. The cluster listener binds all interfaces in that family. The node
+advertises one active RFC 1918, CGNAT (`100.64.0.0/10`) or IPv6 ULA address.
+If several qualify, the OS route must select one of them. If none qualify or
+the choice is ambiguous, startup fails. Set an explicit private IP to select
+a particular interface.
+
+The node generates its own mesh key. On a wildcard bind, it checks for address
+changes every five seconds and requests a new certificate without restarting
+the public listener or local proxies. During a temporary loss of address or
+ambiguous route it keeps its last verified identity and policy and continues
+checking. Offline startup requires the cached certificate to match the
+currently selected IP.
+
+The public listener keeps its separate TLS identity
 and authenticates local clients with project JWTs. Control mode replaces
 static peers, upstreams, mesh credentials, auth keys and the tunnel switch.
 When the panel disables tunnels, running proxies close and new starts with

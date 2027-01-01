@@ -2,6 +2,7 @@
 //! sessions, private keys and forwarding state stay on this node.
 mod api;
 mod identity;
+mod lan;
 mod report;
 mod snapshot;
 #[cfg(test)]
@@ -14,6 +15,7 @@ use base64::Engine;
 use identity::{Identity, State};
 use snapshot::{Dials, Snapshot};
 use std::{
+    net::IpAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -25,6 +27,7 @@ const CLUSTER_TIER: &str = "cluster";
 pub(crate) struct Control {
     api: Api,
     dir: PathBuf,
+    detector: std::sync::Arc<dyn lan::Detector>,
 }
 
 impl Control {
@@ -52,6 +55,7 @@ impl Control {
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha.hash(url.as_bytes()));
         Ok(Self {
             api,
+            detector: std::sync::Arc::new(lan::System),
             dir: state.join("kixel").join(name),
         })
     }
@@ -66,31 +70,35 @@ impl Control {
             .context("--control requires --cluster-listen")?
             .resolve()?;
         node.relay.cluster.listen.bind = Some(moq_tokio::listen::Bind::Addr(bind));
-        let state = State::open(self.dir, bind)?;
-        let csr = state.csr()?;
+        let state = State::open(self.dir, bind, self.detector)?;
+        let ip = state.advertised()?;
+        let csr = state.csr(ip)?;
         state.configure(&mut node.relay);
         node.relay.cluster.tier = Some(CLUSTER_TIER.to_owned());
 
         let mut feed = Feed::default();
         let online = async {
             let identity = self.api.enroll(&csr).await?;
-            identity.verify(&state.key, bind.ip(), &identity.mesh_ca_pem)?;
+            identity.verify(&state.key, ip, &identity.mesh_ca_pem)?;
             let (snapshot, plan) = feed.read(&self.api).await?;
             Ok((identity, snapshot, plan))
         }
         .await;
-        let (identity, snapshot, plan, delay) = match online {
+        let (installed, snapshot, plan) = match online {
             Ok((identity, mut snapshot, mut plan)) => {
                 // Local bind or mapping failures must not lose verified revocations.
                 state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
-                let (identity, delay) =
-                    match identity.verify(&state.key, bind.ip(), &snapshot.mesh_ca) {
-                        Ok(lifetime) => (identity, lifetime / 2),
-                        Err(_) => {
-                            rejoin(&self.api, &state, &mut feed, &mut snapshot, &mut plan).await?
-                        }
-                    };
-                (identity, snapshot, plan, delay)
+                let installed = match identity.verify(&state.key, ip, &snapshot.mesh_ca) {
+                    Ok(lifetime) => Installed {
+                        identity,
+                        ip,
+                        delay: lifetime / 2,
+                    },
+                    Err(_) => {
+                        rejoin(&self.api, &state, &mut feed, &mut snapshot, &mut plan).await?
+                    }
+                };
+                (installed, snapshot, plan)
             }
             Err(error) => {
                 feed.recover(error, Phase::Startup)?;
@@ -100,33 +108,35 @@ impl Control {
                 let plan = snapshot
                     .plan(&self.api.id)
                     .context("invalid cached mesh policy")?;
-                let identity: Identity = state
-                    .read("identity.json")
-                    .context("no cached mesh identity")?;
-                identity.verify(&state.key, bind.ip(), &snapshot.mesh_ca)?;
-                (identity, snapshot, plan, Duration::ZERO)
+                let identity = state.cached().context("no cached mesh identity")?;
+                identity.verify(&state.key, ip, &snapshot.mesh_ca)?;
+                (
+                    Installed {
+                        identity,
+                        ip,
+                        delay: Duration::ZERO,
+                    },
+                    snapshot,
+                    plan,
+                )
             }
         };
         if !snapshot.kixel && (!node.proxy.expose.is_empty() || !node.proxy.dial.is_empty()) {
             anyhow::bail!("--expose and --dial require tunnels, but control sent kixel: false");
         }
-        install(&state, &identity)?;
-        serve(
-            &self.api,
-            &state,
-            node,
-            snapshot,
-            plan,
-            feed,
-            (identity, delay),
-        )
-        .await
+        anyhow::ensure!(
+            state.advertised()? == installed.ip,
+            "LAN address changed during startup"
+        );
+        state.publish(&installed.identity)?;
+        serve(&self.api, &state, node, snapshot, plan, feed, installed).await
     }
 }
 
-fn install(state: &State, identity: &Identity) -> Result<()> {
-    state.write("identity.json", &serde_json::to_vec(identity)?)?;
-    state.write("leaf.pem", identity.cert_pem.as_bytes())
+struct Installed {
+    identity: Identity,
+    ip: IpAddr,
+    delay: Duration,
 }
 
 // The issuer changed between enrollment and the first snapshot. Follow
@@ -137,7 +147,7 @@ async fn rejoin(
     feed: &mut Feed,
     snapshot: &mut Snapshot,
     plan: &mut snapshot::Plan,
-) -> Result<(Identity, Duration)> {
+) -> Result<Installed> {
     tracing::warn!("mesh CA changed during enrollment, requesting a new certificate");
     let (roots, mut current) = watch::channel(snapshot.mesh_ca.clone());
     let mut joining = std::pin::pin!(replacement(
@@ -165,21 +175,47 @@ async fn replacement(
     roots: &mut watch::Receiver<String>,
     phase: Phase,
     mut retry: Option<Duration>,
-) -> Result<(Identity, Duration)> {
-    let csr = state.csr()?;
+) -> Result<Installed> {
     loop {
         if let Some(delay) = retry {
             tokio::time::sleep(delay).await;
         }
+        let ip = loop {
+            match state.advertised() {
+                Ok(ip) => break ip,
+                Err(error) if matches!(phase, Phase::Running) => {
+                    tracing::warn!(%error, "keeping current mesh identity during LAN change");
+                    tokio::time::sleep(state.detector.interval()).await;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let csr = state.csr(ip)?;
         let result = api.enroll(&csr).await.and_then(|identity| {
-            identity.verify(&state.key, state.addr.ip(), &identity.mesh_ca_pem)?;
+            identity.verify(&state.key, ip, &identity.mesh_ca_pem)?;
             // The CA can change while the CSR is in flight.
-            let lifetime =
-                identity.verify(&state.key, state.addr.ip(), &roots.borrow_and_update())?;
-            Ok((identity, lifetime / 2))
+            let lifetime = identity.verify(&state.key, ip, &roots.borrow_and_update())?;
+
+            Ok(Installed {
+                identity,
+                ip,
+                delay: lifetime / 2,
+            })
         });
         match result {
-            Ok(verified) => return Ok(verified),
+            Ok(verified) => {
+                // DHCP may have moved again while the CSR was in flight.
+                if state.advertised().is_ok_and(|current| current == ip) {
+                    return Ok(verified);
+                }
+                if matches!(phase, Phase::Startup) {
+                    anyhow::bail!("LAN address changed during enrollment");
+                }
+                tracing::warn!(
+                    "LAN address changed during enrollment, keeping current mesh identity"
+                );
+                retry = Some(api::backoff(retry));
+            }
             Err(error) => {
                 let delay = api::backoff(retry);
                 phase.retry(error, delay, "mesh certificate renewal")?;
@@ -193,23 +229,33 @@ async fn renew(
     api: &Api,
     state: &State,
     mut roots: watch::Receiver<String>,
-    (mut identity, mut delay): (Identity, Duration),
+    mut installed: Installed,
 ) -> Result<std::convert::Infallible> {
     loop {
-        let mut timer = std::pin::pin!(tokio::time::sleep(delay));
+        let mut timer = std::pin::pin!(tokio::time::sleep(installed.delay));
+        let period = state.detector.interval();
+        let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 () = &mut timer => break,
+                _ = poll.tick(), if state.bind.ip().is_unspecified() => {
+                    match state.advertised() {
+                        Ok(ip) if ip != installed.ip => break,
+                        Ok(_) => (),
+                        Err(error) => tracing::warn!(%error, "keeping current mesh identity during LAN change"),
+                    }
+                }
                 changed = roots.changed() => {
                     changed?;
-                    if identity.verify(&state.key, state.addr.ip(), &roots.borrow_and_update()).is_err() {
+                    if installed.identity.verify(&state.key, installed.ip, &roots.borrow_and_update()).is_err() {
                         break;
                     }
                 }
             }
         }
-        (identity, delay) = replacement(api, state, &mut roots, Phase::Running, None).await?;
-        install(state, &identity)?;
+        installed = replacement(api, state, &mut roots, Phase::Running, None).await?;
+        state.publish(&installed.identity)?;
     }
 }
 
@@ -220,7 +266,7 @@ async fn serve(
     mut snapshot: Snapshot,
     mut plan: snapshot::Plan,
     mut feed: Feed,
-    installed: (Identity, Duration),
+    installed: Installed,
 ) -> Result<()> {
     // Own signals across generations so SIGTERM during a rebuild cannot
     // be mistaken for completion of the old relay's drain.
