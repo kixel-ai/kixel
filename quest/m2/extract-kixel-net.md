@@ -1,13 +1,14 @@
-# [M] Split and move kixel-00 extensions and draft-lcurley-kixel from moq-dev/moq into kixel-ai/kixel
+# [L] Split and move kixel-00 extensions and draft-lcurley-kixel from moq-dev/moq into kixel-ai/kixel
 
 ## Goal
 
 Separate generic MoQ transport and routing primitives (which stay in
 `moq-dev/moq` for `moq-net`, `moq-tokio`, and `moq-relay`) from Kixel's custom
 `kixel-00` wire extensions (`1:1` `DIAL` streams/datagrams, `N:1` anycast
-`PUBLISH`/`LISTEN` link framing, and `draft-lcurley-kixel.md`), and move the
-`kixel-00` crate and draft into `kixel-ai/kixel` once `kixel-00` stabilizes so
-`moq-dev/moq` never depends back on `kixel-ai/kixel`.
+`PUBLISH`/`LISTEN` link framing, their Tokio/relay adapters, and
+`draft-lcurley-kixel.md`), and move the `kixel-00` extension crate, adapters,
+and draft into `kixel-ai/kixel` once upstream decouples them and `kixel-00`
+stabilizes, so `moq-dev/moq` never depends back on `kixel-ai/kixel`.
 
 Non-goals: moving generic MoQ transport, poll traits, or sans-IO routing
 primitives (`moq-lite`, `moq-relay`, `moq-tokio`, `moq-auth`, `hang`, or the
@@ -43,35 +44,59 @@ the boundary):
   and having `moq-dev/moq` depend on `kixel-ai/kixel`; dropping the extraction
   and narrowing `VISION.md`).
 
+This quest is sized `[L]` and kept atomic because moving the `kixel-00` wire
+crate, its `N:1` push framing, and its Tokio/relay adapters into
+`kixel-ai/kixel` must land together once upstream exposes the decoupling hooks
+so `crates/kixel` continues compiling without duplicate wire types.
+
 Implementation guidance:
 
-1. **Audit the exact crate split in `moq-dev/moq`:**
-   - Separate the generic networking/routing modules used by standard MoQ
-     (`transport::poll`, sans-IO router, identity) from the `kixel-00` wire
-     modules (`link`, `stream`, `datagram`, `ALPN`).
-   - Confirm how `moq-relay` exposes extension hooks for `kixel-00` without
-     `moq-dev/moq` depending on a crate hosted in `kixel-ai/kixel`, and align
-     package ownership with `@kixel/net` (`moq-dev/moq#15017`).
-2. **Move `kixel-00` crate and specification into `kixel-ai/kixel`:**
-   - Move the `kixel-00` extension crate (preserving its tests, fuzz targets,
-     and routing/protocol proofs) and `draft-lcurley-kixel.md` into
-     `kixel-ai/kixel`'s workspace.
-   - Update `crates/kixel/Cargo.toml` and `crates/kixel-test-client/Cargo.toml`
-     to consume the local workspace crate with zero duplicate crate copies in
-     `Cargo.lock`.
+1. **Map every upstream `kixel-00` touchpoint before migrating:**
+   - At the current `moq-dev/moq` pin (`eab0fa3`), four upstream crates consume
+     the `kixel-00` modules directly:
+     - `rs/kixel-net`: `_kixel`-gated `link`, `stream`, `datagram`, and `ALPN`
+       (moves to `kixel-ai/kixel`), alongside generic `transport::poll`,
+       sans-IO routing, and `identity` (stays in `moq-dev/moq`).
+     - `rs/moq-net`: enables `kixel-net/_kixel` unconditionally, stores
+       `kixel_net::link::Control` in `src/session.rs`, and hosts `N:1` push
+       framing in `src/link/push*` (session hook stays in `moq-net`; `N:1`
+       push framing moves to `kixel-ai/kixel`).
+     - `rs/moq-tokio`: hosts `src/link/` (`link.rs`) behind `_kixel` (transport
+       extension hook stays in `moq-tokio`; `kixel-00` link adapter moves to
+       `kixel-ai/kixel`).
+     - `rs/moq-relay`: hosts `src/kixel/` (`kixel.rs`) behind `_kixel` (relay
+       extension hook stays in `moq-relay`; `kixel-00` relay integration moves
+       to `kixel-ai/kixel`).
+   - Align JS/TS package ownership with `@kixel/net` (`moq-dev/moq#15017`) so
+     wire-spec and implementation ownership stay clear.
+2. **Move `kixel-00` crate, adapters, and specification into `kixel-ai/kixel`:**
+   - Once upstream `moq-net`, `moq-tokio`, and `moq-relay` expose generic
+     extension hooks and compile without `kixel-net/_kixel`, move the `kixel-00`
+     wire crate (including `N:1` push framing, tests, fuzz targets, and
+     routing/protocol proofs), the Tokio/relay `kixel-00` adapters, and
+     `draft-lcurley-kixel.md` into `kixel-ai/kixel`'s workspace.
+   - Update `crates/kixel/Cargo.toml`, `crates/kixel/src/`, and
+     `crates/kixel-test-client/Cargo.toml` to consume the local `kixel-00`
+     crate on top of upstream's extension hooks with zero duplicate crate
+     copies in `Cargo.lock`.
 3. **File the companion cleanup issue in `moq-dev/moq`:**
-   - Once `kixel-ai/kixel` owns and builds the extracted `kixel-00` crate, file
-     the companion removal issue in `moq-dev/moq` to retire the migrated
-     `kixel-00` modules and `draft-lcurley-kixel.md`.
+   - Once `kixel-ai/kixel` owns and builds the extracted `kixel-00` crate and
+     adapters, file the companion removal issue in `moq-dev/moq` to retire the
+     migrated `_kixel` modules and `draft-lcurley-kixel.md`.
 
 Tests: `just ci`, `nix build .#kixel --no-link`, native Linux
 `nix flake check`, and `cargo tree -d` confirming no duplicate `kixel-net` /
 `moq-*` versions.
 
+## Hosts
+
+- linux - `nix flake check` runs the KVM NixOS VM test after updating `Cargo.lock`
+- nix - verifies `nix build .#kixel --no-link` and `nix flake check`
+
 ## Waiting
 
-- moq-dev/moq: `kixel-00` wire format stabilizes, generic poll/router primitives are cleanly separated from `kixel-00` (`link`/`stream`/`datagram`), and `rs/kixel-net` drops its private `_kixel` feature gate. Check: `rs/kixel-net/Cargo.toml` on `moq-dev/moq` `main` no longer gates `link`/`stream`/`datagram` behind `_kixel` and exposes a clean split from generic `moq-net`/`moq-tokio`/`moq-relay` primitives.
+- moq-dev/moq: `kixel-00` wire format stabilizes, `rs/kixel-net` drops its private `_kixel` gate for a clean split from generic poll/router primitives, and `rs/moq-net`, `rs/moq-tokio`, and `rs/moq-relay` expose public extension hooks so all three compile without depending on `kixel-00` wire modules (`kixel-net/_kixel`, `link::Control`, `src/link/push*`, `src/link.rs`, `src/kixel.rs`). Check: on `moq-dev/moq` `main`, `moq-net`, `moq-tokio`, and `moq-relay` build cleanly without `kixel-net/_kixel` and expose the extension hooks needed to mount `kixel-00` externally.
 
 ## Related
 
-- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m2/stable-moq-deps.md) - publishes and consumes stable semver dependencies once `kixel-00` and the crate split settle
+- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m2/stable-moq-deps.md) - publishes the extracted `kixel-00` crate and switches all `moq-dev/moq` dependencies to crates.io

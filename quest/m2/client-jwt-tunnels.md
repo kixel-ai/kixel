@@ -48,12 +48,23 @@ Implementation guidance:
      `publish`/`subscribe`/`push`/`listen`.
    - Add real-node end-to-end tests exercising a local JWT-authenticated client
      opening both a `kixel-net` stream tunnel (`DIAL`/`ACCEPT`) and datagram
-     flow across two peered `kixel` nodes (and refusing unauthorized paths,
-     wrong-direction grants, and `kixel = false`), verifying each refusal test
-     fails if its guard is removed.
+     flow across:
+     - two mTLS-peered `kixel` nodes (allowed path, unauthorized path,
+       wrong-direction grant, and `kixel = false`); and
+     - a token-authenticated upstream link (`with_upstream(true)`), verifying
+       routing succeeds inside the intersection of the client JWT and the
+       upstream link's configured `dial`/`accept` prefixes and is refused when
+       a client JWT with a broader grant targets a path outside the upstream
+       link's scope.
+   - Verify each refusal test fails if its guard is removed.
 
 Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 `nix flake check` (when `Cargo.lock` or `flake.nix` changes).
+
+## Hosts
+
+- linux - `nix flake check` runs the KVM NixOS VM test after bumping `Cargo.lock`
+- nix - verifies `nix build .#kixel --no-link` and `nix flake check`
 
 ## Waiting
 

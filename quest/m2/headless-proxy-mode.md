@@ -37,9 +37,10 @@ Implementation guidance:
      (`--listen-cert`, `--listen-key`, `[listen.tls]`), disable the public
      listener on `moq_relay::Config` instead of requiring public TLS.
    - Fail loud if:
-     - a node has neither a public listener nor any mesh/control/proxy role
-       (`--control`, `--cluster-listen`, peers, upstreams, `--expose`, or
-       `--dial`);
+     - the public listener is disabled and the node has no mesh reachability
+       path (`--control`, `--cluster-listen`, at least one peer, or at least
+       one upstream) — `--expose` or `--dial` alone must not satisfy this
+       check, because a proxy with no mesh link or listener can reach nobody;
      - `--listen-cert`, `--listen-key`, or `--auth-key` is supplied alongside a
        disabled public listener; or
      - a public listener is requested without complete TLS credentials.
@@ -51,13 +52,19 @@ Implementation guidance:
 3. **End-to-end tests and docs (`crates/kixel/src/`, `README.md`):**
    - Add real-node end-to-end tests for both static and `--control` headless
      nodes running TCP/UDP `--expose`/`--dial` proxies with zero public
-     listener bound, plus refusal tests for contradictory flags and idle
-     configs (verifying each refusal test fails if its guard is removed).
+     listener bound, plus refusal tests for contradictory flags, completely
+     empty configs, and `--expose`/`--dial` alone without a mesh path
+     (verifying each refusal test fails if its guard is removed).
    - Document the headless `--control` + `--cluster-listen` + `--expose`/`--dial`
      invocation in `README.md`.
 
 Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 `nix flake check` (when `Cargo.lock` or `flake.nix` changes).
+
+## Hosts
+
+- linux - `nix flake check` runs the KVM NixOS VM test after bumping `Cargo.lock`
+- nix - verifies `nix build .#kixel --no-link` and `nix flake check`
 
 ## Waiting
 

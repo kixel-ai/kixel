@@ -48,6 +48,11 @@ Implementation guidance:
    - Monitor the active private LAN IP (via an injectable detector trait for
      deterministic tests) alongside certificate expiry and `mesh_ca` changes in
      the renewal loop.
+   - While running, if IP detection temporarily returns no usable private IP or
+     becomes ambiguous (the normal intermediate state during a DHCP renewal or
+     Wi-Fi/interface roam), log a warning, keep the current verified identity
+     and cached policy intact, and continue polling without exiting until one
+     unambiguous private IP appears.
    - Because `cluster.listen` stays bound to `0.0.0.0:<port>` / `[::]:<port>`,
      an IP change does not require tearing down the public listener or local
      proxies: generate a fresh CSR with the new `advertised_ip` and same
@@ -60,13 +65,19 @@ Implementation guidance:
      bind, verify that the cached `identity.json` SAN still matches the current
      detected private IP (failing closed / waiting to re-enroll rather than
      serving a mismatched SAN).
-3. **End-to-end and refusal verification (`crates/kixel/src/control/test.rs`):**
+3. **End-to-end verification and documentation
+   (`crates/kixel/src/control/test.rs`, `README.md`):**
    - Test explicit static private IP (unchanged behavior), auto-detected
-     private IP on `0.0.0.0:<port>`, refusal when only loopback or public IPs
-     are detected (verifying the test fails if the private-IP guard is
-     removed), refusal of port `0`, and live IP-change re-enrollment where a
-     peered `kixel` node transitions to the new advertised IP and certificate
-     SAN without restarting.
+     private IP on `0.0.0.0:<port>`, refusal at startup when only loopback or
+     public IPs are detected (verifying the test fails if the private-IP guard
+     is removed), refusal of port `0`, transient empty/ambiguous IP detection
+     during a live roam (node stays alive and re-enrolls once one private IP
+     returns), and live IP-change re-enrollment where a peered `kixel` node
+     transitions to the new advertised IP and certificate SAN without
+     restarting.
+   - Update `README.md` to document `0.0.0.0:<port>` / `[::]:<port>`,
+     automatic DHCP re-enrollment, and when an explicit static private IP is
+     still needed.
 
 Tests: `just ci` (plus `nix build .#kixel --no-link` and native Linux
 `nix flake check` if `Cargo.lock` or `flake.nix` changes).

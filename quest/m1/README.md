@@ -11,7 +11,7 @@ proxies explicit `1:1` TCP streams and UDP datagrams over `kixel-net` `DIAL`,
 ships an unprivileged NixOS `services.kixel` module, and connects to `kixel.ai`
 as its control panel.
 
-Non-goals: moving `kixel-net` out of `moq-dev/moq` (deferred to
+Non-goals: moving the `kixel-00` extensions out of `moq-dev/moq` (deferred to
 [m2](/quest/m2/README.md)); local media bridges (cameras/mics are already
 covered by upstream `moq-cli` `capture`); robotics protocol bridges (ROS 2,
 MAVLink, LeRobot — owned by [`moq-dev/robots`](https://github.com/moq-dev/robots));
