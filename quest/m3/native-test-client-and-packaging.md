@@ -35,12 +35,18 @@ changing the `services.kixel` NixOS module schema.
      offline-reproducible Nix derivation building `rattle/kixel_bin` and
      `rattle/kixel_test_client` for `x86_64-linux` (static), `aarch64-linux`
      (static musl), and `aarch64-darwin`.
-   - Update `nix/flake.nix` `fileset` to track `snek.toml`, `rattle/`, and the
+   - Update `flake.nix`'s `fileset` to track `snek.toml`, `rattle/`, and the
      `kixel_tls_rind` driver instead of `Cargo.lock` / `crates/`.
+   - Verify `nix/nixos.nix` keeps `AF_NETLINK` allowed when
+     `services.kixel.control != null` (added in
+     [dynamic-lan-ip.md](/quest/m2/dynamic-lan-ip.md)) and extend
+     `nix/test.nix` to cover a wildcard `cluster_listen = "0.0.0.0:4445"`
+     enrollment in the NixOS VM check alongside explicit IP binding.
    - Run `nix build .#kixel --no-link` and native Linux `nix flake check`
      (`nixos`, `nixos-control`, `nixos-guards`), verifying secret non-leakage,
      `0700`/`0600` state dir permissions, offline cached restart, HTTP 401
-     refusal, and real QUIC+TLS pub/sub fail when cert trust is broken.
+     refusal, wildcard `AF_NETLINK` enrollment, and real QUIC+TLS pub/sub fail
+     when cert trust is broken.
 3. **Switch `.github/workflows/release.yml` to native Rattle / static hosted `mir2llvm`:**
    - Replace `cargo build --target ...` in `release.yml` with `snek` native /
      static hosted `mir2llvm` builds for `linux-x86_64` (static),

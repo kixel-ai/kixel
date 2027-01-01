@@ -22,14 +22,30 @@ or `release.yml` off Cargo yet; or editing `VISION.md` or `AGENTS.md`.
      `flake.nix` and include `snek` in `devShells.*.default` without breaking
      `packages.kixel` or `nix flake check` (`nix build .#kixel --no-link` must
      still build cleanly offline without network access).
-   - Add root `snek.toml` (`repository = "kixel-ai/kixel"`, `mir-url` matching
-     org MIR storage) and `.gitignore` entries for `.tmp/` / generated scratch
+   - Add root `snek.toml` (`repository = "kixel-ai/kixel"`, `mir-url = "https://mir.moq.dev"`
+     matching the org MIR bucket) and `.gitignore` entries for `.tmp/` scratch
      outputs.
-   - Add `just rattle` / `just prove` / `just mir` recipes in `justfile`, wire
-     diff-scoped Rattle proof/MIR-freshness checks into `quest.toml` (only
-     running when `rattle/`, `snek.toml`, or `flake.lock` changes so Rust-only
-     PRs stay fast), and keep `.github/workflows/check.yml` verifying MIR
-     freshness and generated Rust.
+   - **Keep `v0.1.0` `release.yml` and offline `nix build` working with zero
+     `snek` install during Wave 1:** commit `snek rs materialize` output
+     (`src/generated/` + `manifest.sha256`) for Wave 1 crates inside the Cargo
+     workspace (deleted in Wave 2 by
+     [retire-rust-and-publish-mir2rs-crates.md](/quest/m3/retire-rust-and-publish-mir2rs-crates.md)),
+     so plain `cargo build --locked --release` in `.github/workflows/release.yml`
+     (Ubuntu x86-64/ARM64 and macOS runners) and offline `nix build .#kixel`
+     always succeed without `snek` on `PATH`.
+   - Add `just rattle` / `just prove` / `just mir` recipes in `justfile`: every
+     edit to a `rattle/` crate emitted as Rust runs `snek prove --write`,
+     `snek rs materialize`, and `snek upload` (using `SNEK_R2_*` credentials),
+     and CI/PR gates verify freshness with `snek prove --check`,
+     `snek upload --check`, and `manifest.sha256` verification. All subsequent
+     Wave 1 and Wave 2 Rattle quests follow this exact upload-and-check rule.
+   - Wire diff-scoped Rattle proof, MIR-upload (`snek upload --check`), and
+     materialized-Rust freshness checks into `quest.toml` (triggered on
+     `rattle/`, `snek.toml`, or `flake.lock`), **and** add `rattle/` and
+     `snek.toml` to `[tests.test]` and `[tests.clippy]` `paths` in `quest.toml`
+     so `.rt`-only edits always re-run Rust unit, refusal, and integration
+     tests. Update `.github/workflows/check.yml` to run the same MIR-upload and
+     freshness checks.
 2. **Land the first proven micro-crate (`rattle/kixel_hash/`) wired via `mir2rs`:**
    - Implement `#![never_panics]` `#![total]` `normalize_hash` (strict 64-hex
      SHA-256 normalization, optional case-insensitive `sha256:` prefix, strict
@@ -40,17 +56,22 @@ or `release.yml` off Cargo yet; or editing `VISION.md` or `AGENTS.md`.
      (`normalize_hash` always returns 64 lowercase ASCII hex bytes or an error;
      `is_private_*` rejects loopback, link-local, multicast, unspecified, and
      routable public ranges).
-   - Materialize/emit `mir2rs` Rust bindings for `kixel_hash` and replace the
+   - Run `snek prove --write`, `snek upload`, and `snek rs materialize` to
+     commit the verified `mir2rs` Rust module for `kixel_hash`, and replace the
      hand-written `normalize_hash` (`crates/kixel/src/config.rs`) and `private`
      (`crates/kixel/src/control/identity.rs`) implementations with calls into
-     the `mir2rs` module while keeping all existing unit, property, and
-     integration tests green.
+     the materialized `kixel_hash` module while keeping all existing unit,
+     property, and integration tests green.
 3. **Document proven vs. tested boundaries (`rattle/README.md`):**
    - Document clearly that Rattle proves the 64-bit MIR of `rattle/*` crates,
-     while `mir2rs`, Cargo compilation, and Rust host callers remain tested.
+     while `mir2rs`, Cargo compilation, and Rust host callers remain tested,
+     and document the `snek prove --write` + `snek upload` + `snek rs materialize`
+     workflow.
 
-Tests: `snek prove --check kixel_hash`, `just ci`, `nix build .#kixel --no-link`,
-and native Linux `nix flake check` (because `flake.nix` and `Cargo.lock` change).
+Tests: `snek prove --check kixel_hash`, `snek upload --check`, `just ci`,
+stock-runner release build verification (`cargo build --locked --release --package kixel`
+without `snek` on `PATH`), `nix build .#kixel --no-link`, and native Linux
+`nix flake check` (because `flake.nix` and `Cargo.lock` change).
 
 ## Hosts
 

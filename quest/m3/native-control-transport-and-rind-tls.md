@@ -44,16 +44,27 @@ Decided 2027-01-01 with the maintainer (`/quest-plan`):
 Implementation guidance:
 
 1. **Minimal audited `rind` crypto/TLS/CSR seam (`rattle/kixel_tls_rind/`):**
-   - Expose only memory-only, non-I/O, non-blocking C-ABI operations over
-     `rind` + `rind-rustls` + `rind-rcgen` (`keygen`, `sign_csr`,
-     `verify_mesh_leaf`, `cert_fingerprints`, `tls_client_session` /
-     `tls_server_session` feed/drain/read/write/peer-chain, and JWK/JWT
-     verification via `rind-jsonwebtoken` if not yet covered by upstream
-     `moq_auth`).
-   - Declare exact `imports.axioms` (no sockets, no file opens, bounded output
-     buffers, constant-time/zeroized keys via `rind`) and configure
-     `[foreign.hosted]` in `snek.toml` so `snek` builds and links it cleanly on
-     `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
+   - Expose narrow non-socket, non-blocking C-ABI operations over `rind` +
+     `rind-rustls` + `rind-rcgen` (`keygen`, `sign_csr`, `verify_mesh_leaf`,
+     `cert_fingerprints`, `tls_client_session` / `tls_server_session`
+     feed/drain/read/write/peer-chain, and JWK/JWT verification via
+     `rind-jsonwebtoken` if not yet covered by upstream `moq_auth`).
+   - **Public CA trust roots per platform (for `https://` control panel and
+     upstream links):**
+     - On Linux: read `SSL_CERT_FILE` / `SSL_CERT_DIR` / standard system CA
+       bundles (`/etc/ssl/certs/ca-certificates.crt`,
+       `/etc/ssl/certs/ca-bundle.crt`, `/etc/pki/tls/certs/ca-bundle.crt`) in
+       Rattle `std::fs` ahead of Landlock confinement and pass the PEM bytes
+       into `kixel_tls_rind` (so the driver opens no files on Linux and honors
+       Nix's `SSL_CERT_FILE`).
+     - On macOS (`aarch64-darwin`): verify public server certificates via
+       `rustls-platform-verifier` (`Security.framework`) inside
+       `kixel_tls_rind`, because macOS has no system PEM bundle file; scope
+       this read-only OS trust-store access explicitly in `imports.axioms`.
+   - Declare exact `imports.axioms` (no sockets, no write/arbitrary file opens,
+     bounded output buffers, constant-time/zeroized keys via `rind`) and
+     configure `[foreign.hosted]` in `snek.toml` so `snek` builds and links it
+     cleanly on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
 2. **Native Rattle HTTP/1.1 + SSE client and durable state store (`rattle/kixel_control_io/`):**
    - Implement bounded HTTP/1.1 request/response framing (or adopt
      `kixel-ai/snek#953`'s shared native-Rattle HTTP/1.1 client if ready) over
@@ -64,6 +75,12 @@ Implementation guidance:
      non-blocking `flock`), CSPRNG temporary staging (`getrandom`), `fsync` +
      atomic `rename` + parent-dir `fsync`, and `leaf.pem`/`ca.pem` reload
      notifications.
+   - **Backward compatibility with shipped Rust `v0.1.x` state directories:**
+     preserve the exact `$XDG_STATE_HOME/kixel/<base64url(SHA-256(control_url))>`
+     directory path and exact file formats (`key.pem`, `leaf.pem`, `ca.pem`,
+     `snapshot.json`, `identity.json` plus PR #42's PEM-addressed JSON
+     migration, and `lock`) so upgrading an offline `v0.1.x` node to the native
+     Rattle binary boots cleanly from its cached verified state.
 3. **Verification (proven vs. tested):**
    - **Proven (64-bit Rattle MIR, conditional on `kixel_tls_rind` axioms):**
      `kixel_control_io` proves panic freedom, bounded HTTP/SSE buffers, and
@@ -71,9 +88,11 @@ Implementation guidance:
    - **Tested:** end-to-end tests against a local HTTPS + loopback-HTTP mock
      control server verifying enrollment, CA rotation rejoin, SAN/key/expiry/
      fingerprint refusal (confirming each refusal test fails if its guard is
-     removed), 401/403 non-retry, offline cached restart, lock contention
-     rejection, and secret non-leakage across `x86_64-linux`, `aarch64-linux`,
-     and `aarch64-darwin`.
+     removed), 401/403 non-retry, system-root verification (honoring
+     `SSL_CERT_FILE` on Linux and system trust store on macOS, plus rejecting
+     untrusted certs), cross-binary offline restart on a state directory
+     written by the Rust `kixel` binary, lock contention rejection, and secret
+     non-leakage across `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
 
 Tests: `snek prove --check kixel_control_io` and native hosted integration
 tests on Linux (`x86_64`, `aarch64`) and macOS (`aarch64`).

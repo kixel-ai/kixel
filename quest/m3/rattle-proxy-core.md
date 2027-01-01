@@ -24,8 +24,10 @@ Non-goals: replacing Tokio TCP/UDP sockets or `kixel-net` runtime handles yet
        invariant: only EOF in both `tcp->tunnel` and `tunnel->tcp` marks a
        normal close; any early error, timeout, or drop demands `RST` via
        zero-linger).
-     - Accept-error classifier (`Transient` retry, `ResourceExhausted` 100 ms
-       backoff, or `Fatal`) and timeout budget invariants
+     - Accept-error classifier (`Transient` retry for `ConnectionAborted` /
+       `Interrupted` / `ConnectionReset` / `WouldBlock`, `ResourceExhausted`
+       100 ms backoff for `EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, and Windows
+       `WSAEMFILE`, or `Fatal`) and timeout budget invariants
        (`TARGET_TIMEOUT = PROXY_DIAL_TIMEOUT / 2`).
    - `udp.rt` (from `crates/kixel/src/udp.rs`):
      - Bounded `Sessions` table (`UDP_MAX_SESSIONS = 128`,
@@ -53,10 +55,11 @@ Non-goals: replacing Tokio TCP/UDP sockets or `kixel-net` runtime handles yet
    - Thin `proxy.rs` and `udp.rs` down to socket/channel/timer I/O loops
      driving `kixel_proxy` via `mir2rs`.
    - Keep `proxy/test.rs`, `udp/test.rs`, and multi-node TCP/UDP proxy
-     integration tests green, verifying refusal and capacity-limit tests fail
-     if their Rattle guards are removed.
+     integration tests green, run `snek prove --write` + `snek upload` +
+     `snek rs materialize`, and verify refusal and capacity-limit tests fail if
+     their Rattle guards are removed.
 
-Tests: `snek prove --check kixel_proxy` and `just ci`.
+Tests: `snek prove --check kixel_proxy`, `snek upload --check`, and `just ci`.
 
 ## Required
 

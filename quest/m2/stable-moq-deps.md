@@ -26,18 +26,22 @@ Decided 2027-01-01 with the maintainer (`/quest-plan`, vision audit):
 
 - **Add a dedicated `[S]` `m2` quest to graduate `kixel` off `moq-dev/moq`
   git-main `_kixel` pins onto published crates.io releases once `kixel-00`
-  stabilizes.** ✅ Keeping 9 crates pinned to `branch = "main"` with `_kixel`
-  blocks clean library publishing and requires manual `Cargo.lock` +
-  `flake.nix` `outputHashes` synchronization on every upstream breaking change
-  (rejected: leaving git-main dependencies unscheduled).
+  stabilizes.** ✅ Keeping 7 crates pinned to `branch = "main"` with `_kixel`
+  blocks `cargo install kixel` / crates.io publishing and requires manual
+  `Cargo.lock` + `flake.nix` `outputHashes` synchronization on every upstream
+  breaking change (rejected: leaving git-main dependencies unscheduled).
 
-Decided 2027-01-01 with the maintainer (`/quest-plan`, Rattle/snek rewrite):
+Decided 2027-01-01 with the maintainer (`/quest-plan`, Rattle/snek rewrite —
+supersedes the `cargo install kixel` goal above):
 
 - **Publish `kixel-00` as a `snek`/`mir2rs` library crate via `snek release`
-  and stop targeting `cargo install kixel` on `crates.io`.** ✅ Aligns `m2`
-  graduation with `m3`'s zero-Rust binary retirement while keeping Rust library
-  consumers served cleanly via `snek rs materialize` + `snek release`
-  (rejected: publishing `crates/kixel` as a permanent Cargo binary crate).
+  and drop `cargo install kixel` on `crates.io` in favor of native binary
+  distribution (GitHub Releases, `kixel.ai/install`, OCI, Nix).** ✅ Aligns
+  `m2` graduation with `m3`'s zero-Rust binary retirement while keeping Rust
+  library consumers served cleanly via `snek rs materialize` + `snek release`,
+  and publishes only `kixel-00` without speculative `kixel-core` crates.io
+  baggage (rejected: publishing `crates/kixel` as a permanent Cargo binary
+  crate; publishing an unconsumed `kixel-core` crate).
 
 Implementation guidance:
 
@@ -78,8 +82,9 @@ native Linux `nix flake check`.
 ## Waiting
 
 - moq-dev/moq: `kixel-00` stabilizes and `kio`, `kixel-net`, `moq-auth`, `moq-crypto`, `moq-json`, `moq-net`, `moq-relay`, `moq-stats`, and `moq-tokio` are published on crates.io without private `_kixel` feature gates. Check: crates.io serves releases of those nine crates whose public APIs satisfy `kixel-00` (and `crates/kixel` if not yet retired) without `features = ["_kixel"]`.
+- kixel-ai/snek: [kixel-ai/snek#960](https://github.com/kixel-ai/snek/issues/960) (`mir2rs` cross-crate dependency linking so `kixel-00` shares types with published `moq-*` crates) and [kixel-ai/snek#972](https://github.com/kixel-ai/snek/issues/972) (if `kixel-00` is materialized from a multi-crate `library.toml`). Check: `snek rs verify-package` and `snek release plan` succeed on `kixel-00`.
 
 ## Related
 
 - [Authorize client JWT dial and accept scopes for direct kixel-net tunnels](/quest/m2/client-jwt-tunnels.md) - consumes `moq-auth` directional `dial`/`accept` grants
-- [Retire hand-written Rust crates and publish mir2rs library crates via snek release](/quest/m3/retire-rust-and-publish-mir2rs-crates.md) - retires the remaining Rust binaries and publishes `kixel-core` alongside `kixel-00` via `snek release`
+- [Retire hand-written Rust crates and publish kixel-00 via snek release](/quest/m3/retire-rust-and-publish-mir2rs-crates.md) - retires the remaining Rust binaries and switches `kixel-00` to pure-Rattle `snek release` publishing

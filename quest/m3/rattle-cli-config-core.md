@@ -25,8 +25,10 @@ plan until Wave 2); or adding new CLI flags or config fields.
      `--token=...` and `--control-token=...` so secrets never leak into parser
      diagnostics).
    - `url.rt` & `jwt.rt`: TLS-only peer/upstream URL validator (`https`,
-     `moqt`, `moql`, `wss`, `tls`; rejecting `?jwt=` query params and userinfo
-     credentials) and base64url JWT payload `root` extractor (`token_root`).
+     `moqt`, `moql`, `wss`, `tls`; percent-decoding query parameter names
+     matching `url::form_urlencoded::parse` before rejecting `jwt` query params
+     such as `?%6Awt=TOKEN`, and rejecting userinfo credentials) and base64url
+     JWT payload `root` extractor (`token_root`).
    - `proxy.rt`: `--expose` (`PATH=[udp://|tcp://]HOST:PORT`) and `--dial`
      (`[udp://|tcp://]ADDR=PATH`) parser/validator enforcing non-empty paths,
      no duplicate `(protocol, path)` or nonzero `(protocol, bind)`, valid
@@ -58,10 +60,13 @@ plan until Wave 2); or adding new CLI flags or config fields.
      retire the `usage-rs` dependency if `cli.rt` covers help/version/flags
      cleanly).
    - Keep `cli/test.rs`, `config/test.rs`, and `tests/env.rs` passing unchanged,
-     plus add native Rattle `#[test]` cases covering every refusal guard.
+     add a refusal test for percent-encoded query names
+     (`https://relay.example/?%6Awt=TOKEN`), run `snek prove --write` +
+     `snek upload` + `snek rs materialize`, and add native Rattle `#[test]`
+     cases covering every refusal guard.
 
-Tests: `snek prove --check kixel_config`, `just ci`, and verify refusal tests
-fail if their Rattle guards are removed.
+Tests: `snek prove --check kixel_config`, `snek upload --check`, `just ci`, and
+verify refusal tests fail if their Rattle guards are removed.
 
 ## Required
 

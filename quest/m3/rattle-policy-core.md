@@ -26,11 +26,12 @@ verified JWT claims and handles `moq_auth::lease::Producer` updates until Wave
        `push`/`listen`/`dial`/`accept` gated by `rules.kixel`, `Link::Peer`,
        `tier`, `wire_expiry`-clamped deadline) or structured refusal reason.
      - `admit_client(attached, setup_token, query_str, verified_claims, path)`
-       -> validates single `jwt` query param, UTF-8/OUT_OF_BAND setup token,
-       exact equality when both are present, required attached token on
-       refresh, and projects `publish`/`subscribe` (+ `push`/`listen` and
-       `dial`/`accept` when `m2/client-jwt-tunnels.md` is active, strictly
-       gated by `rules.kixel`).
+       -> validates single `jwt` query param (percent-decoded), UTF-8 /
+       `OUT_OF_BAND` setup token, exact equality when both are present,
+       required attached token on refresh, and projects `publish`/`subscribe`
+       (including `claims.publish.rate` and `claims.subscribe.rate`, plus
+       `push`/`listen` and `dial`/`accept` when `m2/client-jwt-tunnels.md` is
+       active, strictly gated by `rules.kixel`) and `claims.expires`.
      - `replace_rules(new_rules, now, live_lease_ids)` -> returns the exact
        list of `(lease_id, Action::Revoke | Action::Renew(expires))` events,
        revoking any active lease whose chain intersects `revoked`, whose peer
@@ -57,10 +58,13 @@ verified JWT claims and handles `moq_auth::lease::Producer` updates until Wave
      around `kixel_policy` (`admit_loop`, `VerifyingSet::verify`, and applying
      returned `Revoke`/`Renew` actions to `moq_auth::lease::Producer` handles).
    - Keep `crates/kixel/src/policy/test.rs` (including property tests) and
-     real-node mTLS revocation/JWT refusal tests passing, verifying refusal
-     tests fail if their Rattle guards are removed.
+     real-node mTLS revocation/JWT refusal tests passing, add a unit test
+     asserting `claims.publish.rate` and `claims.subscribe.rate` propagate into
+     the admitted grant (verifying the test fails if rate propagation is
+     removed), run `snek prove --write` + `snek upload` + `snek rs materialize`,
+     and verify refusal tests fail if their Rattle guards are removed.
 
-Tests: `snek prove --check kixel_policy` and `just ci`.
+Tests: `snek prove --check kixel_policy`, `snek upload --check`, and `just ci`.
 
 ## Required
 

@@ -36,8 +36,8 @@ cut over.
      `epoll`/`io_uring` (Linux) and `kqueue` (macOS), enforcing `TCP_NODELAY`,
      `TcpStream::set_zero_linger()` on incomplete TCP closes
      ([kixel-ai/rattle#253](https://github.com/kixel-ai/rattle/issues/253)),
-     `EMFILE`/`ENFILE`/`ENOBUFS` accept backoff, DNS multi-IP failover, and
-     bounded UDP session queues/idle eviction.
+     `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` accept backoff, DNS multi-IP
+     failover, and bounded UDP session queues/idle eviction.
    - Private LAN IP discovery & roam (`lan_io.rt`): use `std::os::linux::net`
      `NETLINK_ROUTE` dump + multicast watcher (`RTM_GETADDR` /
      `RTMGRP_*_IFADDR` from `kixel-ai/rattle#248`) on Linux and `getifaddrs` on
@@ -47,8 +47,9 @@ cut over.
    - Cross-generation graceful drain & confinement: use `std::signal::Signals`
      (`SIGINT`/`SIGTERM`) across `snapshot.kixel` rebuilds, and declare
      explicit `specs/Allows.antt` syscall bounds + Linux Landlock confinement
-     (matching `nix/nixos.nix` sandboxing while preserving `AF_NETLINK` when
-     `--control` uses wildcard binds).
+     (matching `nix/nixos.nix` sandboxing, including `AF_NETLINK` added by
+     [dynamic-lan-ip.md](/quest/m2/dynamic-lan-ip.md) when `services.kixel.control`
+     is configured).
 2. **Port the full real-node integration & refusal suite:**
    - Exercise every Plan-required invariant end-to-end against real native
      Rattle `kixel` binaries (covering everything in `crates/kixel/src/integration*`,
@@ -76,14 +77,18 @@ Linux (`x86_64`, `aarch64`) and macOS (`aarch64`), and `just ci`.
 
 ## Required
 
+- [Authorize client JWT dial and accept scopes for direct kixel-net tunnels](/quest/m2/client-jwt-tunnels.md) - settles client JWT `dial`/`accept` parity before cutting over
+- [Auto-detect private LAN IP and re-enroll on DHCP changes](/quest/m2/dynamic-lan-ip.md) - settles wildcard LAN IP discovery, DHCP roam, and `nix/nixos.nix` `AF_NETLINK` sandboxing
+- [Support headless mesh and proxy-only mode without a public client listener](/quest/m2/headless-proxy-mode.md) - settles headless listener opt-out parity before cutting over
+- [Split and move kixel-00 extensions and draft-lcurley-kixel from moq-dev/moq into kixel-ai/kixel](/quest/m2/extract-kixel-net.md) - moves `kixel-00` crates into `kixel-ai/kixel`
+- [Port kixel-00 1:1 stream tunnels and datagram flows to native Rattle](/quest/m3/rattle-kixel-00-stream-datagram.md) - completes the native Rattle `Service::Stream` (`0x10`) and `Service::Datagram` (`0x11`) crates
 - [Rewrite CLI and config resolution into proven Rattle crate kixel_config](/quest/m3/rattle-cli-config-core.md) - provides CLI and config resolution
 - [Rewrite admission policy and peer lease engine into proven Rattle crate kixel_policy](/quest/m3/rattle-policy-core.md) - provides live admission and revocation engine
 - [Rewrite TCP and UDP proxy state machines into proven Rattle crate kixel_proxy](/quest/m3/rattle-proxy-core.md) - provides TCP/UDP proxy state machines
 - [Build native Rattle control transport, state store, and rind TLS/X.509/CSR seam](/quest/m3/native-control-transport-and-rind-tls.md) - provides HTTPS/SSE control client, state store, and `rind` TLS/X.509/CSR seam
-- [Split and move kixel-00 extensions and draft-lcurley-kixel from moq-dev/moq into kixel-ai/kixel](/quest/m2/extract-kixel-net.md) - moves `kixel-00` native Rattle crates into `kixel-ai/kixel`
 
 ## Waiting
 
-- moq-dev/moq: native-Rattle MoQ/QUIC/relay runtime crates (covering QUIC/mTLS transport, `moq_relay`, `moq_auth`, `moq_json`, `moq_stats`, and `kixel-00` `Service::Stream` + `Service::Datagram` + `Service::MoqPush`) are importable via `snek.toml` `[external]`. Check: an external Rattle program can instantiate a native MoQ/QUIC relay and `kixel-00` tunnel/flow/push switch without Rust `moq-relay`/`moq-tokio`.
+- moq-dev/moq: native-Rattle MoQ/QUIC/relay runtime crates (covering QUIC/mTLS transport, `moq_relay`, `moq_auth`, `moq_json`, and `moq_stats`) are importable via `snek.toml` `[external]`. Check: an external Rattle program can instantiate a native MoQ/QUIC relay and mount `kixel-ai/kixel`'s `kixel-00` tunnel/flow/push crates without Rust `moq-relay`/`moq-tokio`.
 - kixel-ai/rattle: [kixel-ai/rattle#253](https://github.com/kixel-ai/rattle/issues/253) (`TcpStream::set_zero_linger()`), `quest/m1/linux-quic-tcp-sockopts-affinity-netlink.md` + [kixel-ai/rattle#248](https://github.com/kixel-ai/rattle/issues/248) (`NETLINK_ROUTE` dump + multicast watcher), and [kixel-ai/rattle#10](https://github.com/kixel-ai/rattle/issues/10) (`io_uring` / UDP offload). Check: all three are present in the pinned `rattle` stdlib bundle.
 - kixel-ai/snek: [kixel-ai/snek#597](https://github.com/kixel-ai/snek/issues/597) (`io_uring` hosted runtime) and [kixel-ai/snek#955](https://github.com/kixel-ai/snek/issues/955) (hosted Linux/macOS networking, `SO_LINGER`, `NETLINK_ROUTE`/`getifaddrs`, signals, and `MacArm64` socket parity). Check: `snek` builds and runs `kixel_bin` on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
