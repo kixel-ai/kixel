@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     fs,
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -50,11 +50,15 @@ fn address() -> SocketAddr {
         .into_iter()
         .find(|ip| ip.is_ipv4() && identity::private(*ip))
         .expect("test needs a private LAN interface");
-    // The node binds this port only after the probe below releases it. A port
-    // the kernel picked could go to any other socket in between, so these come
-    // from below the ranges kernels pick from (32768 up on Linux, 49152 up on
-    // macOS). Each process starts at its own offset, so test runs side by side
-    // do not probe the same ports in step.
+    unused(ip)
+}
+
+// An address for a port that is at times bound by nobody, such as before the
+// node starts. A port the kernel picked could go to any other socket then, so
+// these come from below the ranges kernels pick from (32768 up on Linux, 49152
+// up on macOS). Each process starts at its own offset, so test runs side by
+// side do not probe the same ports in step.
+fn unused(ip: IpAddr) -> SocketAddr {
     const PORTS: std::ops::Range<u32> = 10_000..30_000;
     const STRIDE: u32 = 100;
     static NEXT: AtomicU32 = AtomicU32::new(0);
@@ -62,7 +66,8 @@ fn address() -> SocketAddr {
     loop {
         let offset = (start + NEXT.fetch_add(1, Ordering::Relaxed)) % PORTS.len() as u32;
         let addr = SocketAddr::new(ip, (PORTS.start + offset) as u16);
-        match UdpSocket::bind(addr) {
+        let probe = UdpSocket::bind(addr).and_then(|_| std::net::TcpListener::bind(addr));
+        match probe {
             Ok(_) => return addr,
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
             Err(error) => panic!("probe {addr}: {error}"),
@@ -1647,18 +1652,19 @@ async fn toggle() {
         assert!(err.to_string().contains("kixel: false"), "{err}");
     }
     panel.snapshot["kixel"] = json!(true);
+    // Bound again below once the node has released them.
+    let bound = [(); 2].map(|()| unused(Ipv4Addr::LOCALHOST.into()));
     let mut node = panel
         .start(&[
             "--expose",
             "echo=127.0.0.1:8000",
             "--dial",
-            "127.0.0.1:0=tcp",
+            &format!("{}=tcp", bound[0]),
             "--dial",
-            "udp://127.0.0.1:0=udp",
+            &format!("udp://{}=udp", bound[1]),
         ])
         .await;
-    let bound = node.live.bound.clone();
-    assert_eq!(bound.len(), 2);
+    assert_eq!(node.live.bound, bound);
     assert!(TcpListener::bind(bound[0]).await.is_err());
     assert!(UdpSocket::bind(bound[1]).is_err());
     for enabled in [false, true] {
