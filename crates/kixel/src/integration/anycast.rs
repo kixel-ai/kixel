@@ -1,27 +1,23 @@
 //! `N:1` pushes from publishers to the closest listener.
 
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use kixel_net::{
     link::{Attach, CloseCode, Credential, Service},
     stream::Role,
 };
-use moq_auth::{Algorithm, Claims, Prefix, SigningKey};
+use moq_auth::{Claims, Prefix, SigningKey};
 use moq_net::link::push;
 use moq_net::track::Order;
 use moq_net::{frame::Frame, track::Info};
 
-use super::{mesh_files, node_cli, start_node, tenant_client};
+use super::{Fixture, RunningNode, finish_group, start_node, stop_node, tenant_client};
+use crate::test::resolve;
 
 struct AnycastNode {
-    _dir: tempfile::TempDir,
-    root: PathBuf,
-    signing: SigningKey,
-    origin: moq_net::origin::Producer,
-    public: std::net::SocketAddr,
-    trigger: moq_relay::shutdown::Trigger,
-    relay: tokio::task::JoinHandle<anyhow::Result<()>>,
+    fixture: Fixture,
+    running: RunningNode,
 }
 
 async fn start_anycast_node() -> AnycastNode {
@@ -32,40 +28,15 @@ async fn start_anycast_node_with_limits(
     push_groups: usize,
     push_buffer: moq_relay::Size,
 ) -> AnycastNode {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mesh = mesh_files(dir.path());
-    let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
-    let auth_key = dir.path().join("auth.jwk");
-    signing
-        .verifying()
-        .expect("verifying key")
-        .to_file(&auth_key)
-        .expect("write auth key");
-    let identity = mesh.nodes.get("local").expect("local identity");
-    let mut cli = node_cli(identity, &mesh, &auth_key);
+    let fixture = Fixture::new();
+    let mut cli = fixture.cli("local");
     cli.kixel = Some(true);
-    let mut config = cli.resolve().expect("resolve anycast node");
+    let mut config = resolve(cli);
     config.relay.kixel.client.pushes = 128;
     config.relay.kixel.client.push_groups = push_groups;
     config.relay.kixel.client.push_buffer = push_buffer;
-    let node = start_node(config).await;
-    AnycastNode {
-        _dir: dir,
-        root: mesh.root,
-        signing,
-        origin: node.origin,
-        public: node.public,
-        trigger: node.trigger,
-        relay: node.relay,
-    }
-}
-
-async fn stop_anycast_node(node: AnycastNode) {
-    node.trigger.start();
-    node.relay
-        .await
-        .expect("relay task")
-        .expect("relay shutdown");
+    let running = start_node(config).await;
+    AnycastNode { fixture, running }
 }
 
 fn anycast_jwt(signing: &SigningKey, push: bool, listen: bool) -> String {
@@ -83,8 +54,8 @@ async fn anycast_link(
     node: &AnycastNode,
     jwt: &str,
 ) -> Result<(moq_tokio::link::Link, push::Port, push::Switch)> {
-    let client = tenant_client(&node.root, jwt);
-    let url: url::Url = format!("https://localhost:{}/tenant-a", node.public.port())
+    let client = tenant_client(&node.fixture.mesh.root, jwt);
+    let url: url::Url = format!("https://localhost:{}/tenant-a", node.running.public.port())
         .parse()
         .expect("anycast URL");
     let dialed = kio::clock::timeout(
@@ -121,25 +92,20 @@ fn anycast_source(payload: &'static [u8]) -> (moq_net::track::Producer, moq_net:
                 .with_max_age(None),
         )
         .expect("anycast source");
-    #[allow(deprecated)]
-    source
+    let group = source
         .append_group(Frame::new(moq_net::Timestamp::ZERO, payload))
-        .expect("anycast group")
-        .finish()
-        .expect("finish anycast group");
-    #[allow(deprecated)]
+        .expect("anycast group");
+    finish_group(group);
     let finished = source.clone().finish().expect("finish anycast source");
     (source, finished)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
-    moq_tokio::crypto::install_default();
-    kio::clock::host_time();
     let node = start_anycast_node().await;
-    let mut routes = node.origin.consume().routes();
+    let mut routes = node.running.origin.consume().routes();
     let (listener_link, listener_port, listener_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, false, true))
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
             .await
             .expect("listener link");
     let listener = listener_switch
@@ -150,9 +116,10 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
 
     let mut producers = Vec::new();
     for index in 0..3 {
-        let (link, port, _switch) = anycast_link(&node, &anycast_jwt(&node.signing, true, false))
-            .await
-            .expect("producer link");
+        let (link, port, _switch) =
+            anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, false))
+                .await
+                .expect("producer link");
         let payload = match index {
             0 => b"producer-0".as_slice(),
             1 => b"producer-1".as_slice(),
@@ -197,7 +164,7 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
     }
 
     let (backup_link, backup_port, backup_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, false, true))
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
             .await
             .expect("backup listener link");
     let backup_claim = push::Claim::new(moq_net::Path::new("ingest").expect("backup path"));
@@ -218,7 +185,7 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
     drop(listener_link);
 
     let (producer_link, _producer_port, producer_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, true, false))
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, false))
             .await
             .expect("failover producer link");
     let (source, _finished) = anycast_source(b"failover");
@@ -293,25 +260,30 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         .expect("failover completion timeout")
         .expect("failover completion");
 
-    assert!(
-        kio::clock::timeout(Duration::from_millis(100), routes.next())
-            .await
-            .is_err(),
+    // Every push is over, so a route for one would come ahead of this marker.
+    let _marker = (node.running.origin)
+        .route("marker", Default::default())
+        .expect("marker route");
+    let first = kio::clock::timeout(Duration::from_secs(10), routes.next())
+        .await
+        .expect("marker route timeout")
+        .expect("marker route announcement");
+    assert_eq!(
+        first.announce.prefix.as_str(),
+        "marker",
         "push tracks are absent from broadcast route announcements"
     );
     drop(producers);
     drop(producer_link);
     drop(backup_link);
-    stop_anycast_node(node).await;
+    stop_node(node.running).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anycast_push_buffer_bounds_pending_groups() {
-    moq_tokio::crypto::install_default();
-    kio::clock::host_time();
     let node = start_anycast_node_with_limits(128, moq_relay::Size::from(4 << 10)).await;
     let (_listener_link, _listener_port, listener_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, false, true))
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
             .await
             .expect("listener link");
     let listener = listener_switch
@@ -320,7 +292,7 @@ async fn anycast_push_buffer_bounds_pending_groups() {
         ))
         .expect("listener claim");
     let (_producer_link, producer_port, _producer_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, true, false))
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, false))
             .await
             .expect("producer link");
     let mut sources = Vec::new();
@@ -358,19 +330,16 @@ async fn anycast_push_buffer_bounds_pending_groups() {
         subscribers.push((subscriber, publish));
     }
     for (index, source) in sources.iter().enumerate() {
-        #[allow(deprecated)]
-        source
+        let group = source
             .append_group(Frame::new(
                 moq_net::Timestamp::from_millis(index as u64).expect("timestamp"),
                 vec![index as u8; 16 << 10],
             ))
-            .expect("buffered group")
-            .finish()
-            .expect("finish buffered group");
+            .expect("buffered group");
+        finish_group(group);
     }
     let mut finished = Vec::new();
     for source in sources {
-        #[allow(deprecated)]
         finished.push(source.finish().expect("finish buffered source"));
     }
     let mut seen = Vec::new();
@@ -415,17 +384,15 @@ async fn anycast_push_buffer_bounds_pending_groups() {
         seen.len() < 64,
         "push buffer retained every group: {seen:?}"
     );
-    stop_anycast_node(node).await;
+    stop_node(node.running).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anycast_push_and_listen_grants_are_directional() {
-    moq_tokio::crypto::install_default();
-    kio::clock::host_time();
     let node = start_anycast_node().await;
 
     let (_listener_link, _listener_port, listener_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, false, true))
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
             .await
             .expect("listener link");
     let _listener = listener_switch
@@ -434,7 +401,7 @@ async fn anycast_push_and_listen_grants_are_directional() {
         ))
         .expect("listener claim");
     let (_publisher_link, publisher_port, _publisher_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, false, true))
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
             .await
             .expect("publisher link");
     let (source, _finished) = anycast_source(b"unauthorized-push");
@@ -457,7 +424,7 @@ async fn anycast_push_and_listen_grants_are_directional() {
     );
 
     let (_denied_listener_link, _denied_listener_port, denied_listener_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, true, false))
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, false))
             .await
             .expect("push-only listener link");
     let _denied_listener = denied_listener_switch
@@ -466,7 +433,7 @@ async fn anycast_push_and_listen_grants_are_directional() {
         ))
         .expect("denied listener claim");
     let (_all_publisher_link, all_publisher_port, _all_publisher_switch) =
-        anycast_link(&node, &anycast_jwt(&node.signing, true, true))
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, true))
             .await
             .expect("all-rights publisher link");
     let (source, _finished) = anycast_source(b"unauthorized-listen");
@@ -487,5 +454,5 @@ async fn anycast_push_and_listen_grants_are_directional() {
         ),
         "a push-only grant listened unexpectedly: {result:?}"
     );
-    stop_anycast_node(node).await;
+    stop_node(node.running).await;
 }

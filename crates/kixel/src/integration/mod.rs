@@ -10,6 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use moq_auth::{Algorithm, SigningKey};
+use moq_net::group;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 
 mod admission;
@@ -167,17 +169,53 @@ fn mesh_files(dir: &Path) -> MeshFiles {
     }
 }
 
-fn node_cli(identity: &IdentityFiles, mesh: &MeshFiles, auth_key: &Path) -> crate::Cli {
-    crate::Cli {
-        listen: Some("127.0.0.1:0".into()),
-        listen_cert: Some(identity.public_cert.clone()),
-        listen_key: Some(identity.public_key.clone()),
-        cluster_listen: Some("127.0.0.1:0".into()),
-        auth_key: Some(auth_key.to_owned()),
-        mesh_ca: vec![mesh.root.clone()],
-        peer_cert: Some(identity.cert.clone()),
-        peer_key: Some(identity.key.clone()),
-        ..Default::default()
+/// The CA, node identities, and tenant key that the nodes of one test share.
+struct Fixture {
+    dir: tempfile::TempDir,
+    mesh: MeshFiles,
+    signing: SigningKey,
+    auth_key: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        moq_tokio::crypto::install_default();
+        kio::clock::host_time();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mesh = mesh_files(dir.path());
+        let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
+        let auth_key = dir.path().join("auth.jwk");
+        signing
+            .verifying()
+            .expect("verifying key")
+            .to_file(&auth_key)
+            .expect("write auth key");
+        Self {
+            dir,
+            mesh,
+            signing,
+            auth_key,
+        }
+    }
+
+    fn identity(&self, name: &str) -> &IdentityFiles {
+        self.mesh.nodes.get(name).expect("node identity")
+    }
+
+    /// A node running as `name`, on ports of its own.
+    fn cli(&self, name: &str) -> crate::Cli {
+        let identity = self.identity(name);
+        crate::Cli {
+            listen: Some("127.0.0.1:0".into()),
+            listen_cert: Some(identity.public_cert.clone()),
+            listen_key: Some(identity.public_key.clone()),
+            cluster_listen: Some("127.0.0.1:0".into()),
+            auth_key: Some(self.auth_key.clone()),
+            mesh_ca: vec![self.mesh.root.clone()],
+            peer_cert: Some(identity.cert.clone()),
+            peer_key: Some(identity.key.clone()),
+            ..Default::default()
+        }
     }
 }
 
@@ -245,4 +283,10 @@ fn tenant_client(root: &Path, jwt: &str) -> moq_tokio::Client {
         .expect("init tenant client")
         .with_credentials(vec![jwt.parse().expect("JWT token")])
         .with_reconnect(false)
+}
+
+/// End a group whose one frame lasts a single tick of its track's timescale.
+fn finish_group(group: group::Producer) {
+    let end = group.start + 1;
+    group.finish_at(end).expect("finish group");
 }

@@ -310,7 +310,7 @@ impl Panel {
         control.dir = self.path("");
         let (tx, rx) = mpsc::unbounded_channel();
         control.api.observed = Some(tx);
-        let config = cli.resolve().unwrap();
+        let config = crate::test::resolve(cli);
         (tokio::task::spawn_local(control.run(config)), rx)
     }
 
@@ -691,7 +691,7 @@ impl Panel {
             )],
             ..Default::default()
         });
-        let config = cli.resolve().unwrap();
+        let config = crate::test::resolve(cli);
         let mut relay = moq_relay::Relay::load(config.relay).await.unwrap();
         let addr = relay.cluster_addr().unwrap();
         let trigger = relay.shutdown_trigger().clone();
@@ -765,7 +765,7 @@ async fn pins() {
         if revoke {
             cli.revoked_certs.insert(good.into());
         }
-        let config = cli.resolve().unwrap();
+        let config = crate::test::resolve(cli);
         let mut relay = moq_relay::Relay::load(config.relay).await.unwrap();
         let mut peers = relay.cluster().peers();
         let trigger = relay.shutdown_trigger().clone();

@@ -1,3 +1,4 @@
+use crate::NodeConfig;
 use crate::cli::{Cli, Parsed};
 use std::ffi::OsString;
 
@@ -6,6 +7,15 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Cli {
         Parsed::Run(cli) => *cli,
         Parsed::Answer(answer) => panic!("unexpected answer {answer}"),
     }
+}
+
+/// Resolve a node that a test runs, serving QUIC from the test's own runtime. By
+/// default each listener starts a thread per core, and a suite of nodes at once
+/// then runs a many-core host out of threads.
+pub(crate) fn resolve(cli: Cli) -> NodeConfig {
+    let mut config = cli.resolve().unwrap();
+    config.relay.runtime.workers = moq_relay::runtime::Workers::Shared;
+    config
 }
 
 pub(crate) fn prefixes(values: &[&str]) -> moq_net::Prefixes {

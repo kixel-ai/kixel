@@ -35,16 +35,24 @@ async fn oversized_packets_are_dropped_before_flow_send() {
     accepted
         .send(vec![0_u8; UDP_MAX_PACKET + 1])
         .expect("queue oversized packet");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), socket.recv_from(&mut [0; 128]))
-            .await
-            .is_err(),
+    // A dropped flow still delivers what it holds before it ends the bridge, so
+    // whatever the bridge sent the client is queued ahead of this marker.
+    drop(accepted);
+    bridge
+        .await
+        .expect("bridge task")
+        .expect("bridge outlives an oversized packet");
+    socket.send_to(b"marker", client).await.expect("marker");
+    let mut packet = [0; 128];
+    let (size, _) = socket.recv_from(&mut packet).await.expect("receive marker");
+    assert_eq!(
+        &packet[..size],
+        b"marker",
         "oversized packet reached the local client"
     );
-    bridge.abort();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn idle_flow_is_evicted_without_local_traffic() {
     kio::clock::host_time();
     let (switch, timers) = kixel_net::datagram::Switch::new(None, kio::clock::now());
@@ -68,15 +76,17 @@ async fn idle_flow_is_evicted_without_local_traffic() {
         .expect("accepted");
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
     let (_send, receive) = mpsc::channel(1);
+    let start = Instant::now();
     bridge_flow_socket(
         dialed,
         socket,
         "127.0.0.1:1".parse().expect("client address"),
         receive,
-        Duration::from_millis(1),
+        UDP_IDLE_TIMEOUT,
     )
     .await
     .expect("idle flow closes cleanly");
+    assert!(start.elapsed() >= UDP_IDLE_TIMEOUT);
     drop(accepted);
 }
 

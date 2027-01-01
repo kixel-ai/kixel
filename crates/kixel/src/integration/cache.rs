@@ -9,13 +9,13 @@ use std::{
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
-use moq_auth::{Algorithm, Claims, Prefix, SigningKey};
+use moq_auth::{Claims, Prefix, SigningKey};
 use moq_net::{frame::Frame, origin::RouteKind, track::Info};
 use moq_relay::{cluster, sim};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 
-use super::{IdentityFiles, mesh_files, node_cli, start_node, stop_node, tenant_client};
-use crate::test::{prefixes, tls_request};
+use super::{Fixture, IdentityFiles, finish_group, start_node, stop_node, tenant_client};
+use crate::test::{prefixes, resolve, tls_request};
 use crate::{LOCAL_COST, PeerAdmission, Policy};
 
 fn sim_run<F>(test: F)
@@ -155,8 +155,7 @@ async fn publish_live(
             payload,
         ))
         .expect("publisher group");
-    #[allow(deprecated)]
-    group.finish().expect("finish publisher group");
+    finish_group(group);
     (session, route, track)
 }
 
@@ -243,8 +242,7 @@ fn single_upstream_copy_is_shared_and_closes_when_idle() {
                 b"frame",
             ))
             .expect("group");
-        #[allow(deprecated)]
-        group.finish().expect("finish group");
+        finish_group(group);
         for subscriber in &mut subscribers {
             let mut group = subscriber
                 .recv_group()
@@ -321,8 +319,7 @@ fn upstream_links_never_transit_between_upstreams() {
                 b"frame",
             ))
             .expect("group");
-        #[allow(deprecated)]
-        group.finish().expect("finish group");
+        finish_group(group);
         let mut group = viewer
             .recv_group()
             .await
@@ -390,8 +387,7 @@ fn local_mtls_peer_grant_carries_a_broadcast_over_the_local_link() {
                 b"local-peer",
             ))
             .expect("group");
-        #[allow(deprecated)]
-        group.finish().expect("finish group");
+        finish_group(group);
         let mut group = viewer
             .recv_group()
             .await
@@ -410,30 +406,22 @@ fn local_mtls_peer_grant_carries_a_broadcast_over_the_local_link() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
-    moq_tokio::crypto::install_default();
-    kio::clock::host_time();
-    let dir = tempfile::tempdir().expect("tempdir");
-    let mesh = mesh_files(dir.path());
-    let signing = SigningKey::generate(Algorithm::EdDSA, None).expect("signing key");
-    let auth_key = dir.path().join("auth.jwk");
-    signing
-        .verifying()
-        .expect("verifying key")
-        .to_file(&auth_key)
-        .expect("write auth key");
-    let jwt = tenant_jwt(&signing);
+    let fixture = Fixture::new();
+    let Fixture {
+        dir,
+        mesh,
+        signing,
+        auth_key,
+    } = &fixture;
+    let jwt = tenant_jwt(signing);
     let token_file = dir.path().join("upstream.jwt");
     std::fs::write(&token_file, &jwt).expect("write upstream token");
 
-    let local_identity = mesh.nodes.get("local").expect("local identity");
-    let upstream_identity = mesh.nodes.get("upstream").expect("upstream identity");
-    let edge_identity = mesh.nodes.get("edge").expect("edge identity");
-    let unlisted_identity = mesh.nodes.get("unlisted").expect("unlisted identity");
-    let revoked_identity = mesh.nodes.get("revoked").expect("revoked identity");
-    let revoked_intermediate = mesh
-        .nodes
-        .get("revoked-intermediate")
-        .expect("revoked intermediate identity");
+    let local_identity = fixture.identity("local");
+    let edge_identity = fixture.identity("edge");
+    let unlisted_identity = fixture.identity("unlisted");
+    let revoked_identity = fixture.identity("revoked");
+    let revoked_intermediate = fixture.identity("revoked-intermediate");
 
     let local_config_path = dir.path().join("local-inbound.toml");
     std::fs::write(
@@ -454,17 +442,15 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         config: Some(local_config_path),
         ..Default::default()
     };
-    let local_config = local_cli.resolve().expect("resolve local node");
-    let local = start_node(local_config).await;
+    let local = start_node(resolve(local_cli)).await;
 
-    let mut upstream_cli = node_cli(upstream_identity, &mesh, &auth_key);
+    let mut upstream_cli = fixture.cli("upstream");
     upstream_cli
         .peers
         .push(inbound_endpoint("edge", &edge_identity.hash));
-    let upstream_config = upstream_cli.resolve().expect("resolve upstream node");
-    let upstream = start_node(upstream_config).await;
+    let upstream = start_node(resolve(upstream_cli)).await;
 
-    let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
+    let mut edge_cli = fixture.cli("edge");
     edge_cli.token_file = Some(token_file);
     edge_cli.upstreams.push(crate::Endpoint {
         url: Some(format!(
@@ -492,7 +478,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         "revoked-intermediate",
         &revoked_intermediate.hash,
     ));
-    let edge_config = edge_cli.resolve().expect("resolve edge node");
+    let edge_config = resolve(edge_cli);
     let policy = edge_config.policy.clone();
     let edge = start_node(edge_config).await;
 
