@@ -31,7 +31,12 @@ node keeps the last verified policy and reconnects with backoff. It logs and
 discards the entire invalid update. Existing grants keep their deadlines.
 New revocations take effect when a valid snapshot arrives. A restart in
 these conditions requires a verified cached policy and a valid cached mesh
-identity. An explicit authentication failure still stops the node.
+identity. At startup, the node treats HTTP 408, 429 and server errors as
+outages. Other HTTP refusals prevent startup even with a cache.
+
+While running, the node stops on HTTP 401 or 403 from either control
+endpoint. For other refusals, including redirects, it logs the status and
+retries with backoff. A refusal never extends a grant, pin or certificate.
 
 The node retries failed renewals without replacing its verified identity.
 When a new mesh CA bundle removes the node's issuer, the node applies the

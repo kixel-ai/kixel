@@ -8,7 +8,7 @@ mod test;
 
 use crate::NodeConfig;
 use anyhow::{Context, Result};
-use api::{Api, Feed};
+use api::{Api, Feed, Phase};
 use base64::Engine;
 use identity::{Identity, State};
 use snapshot::{Dials, Snapshot};
@@ -84,7 +84,7 @@ impl Control {
                 (identity, snapshot, plan, delay)
             }
             Err(error) => {
-                feed.recover(error)?;
+                feed.recover(error, Phase::Startup)?;
                 let snapshot: Snapshot = state
                     .read("snapshot.json")
                     .context("no valid control snapshot and no cached mesh policy")?;
@@ -135,12 +135,13 @@ async fn rejoin(
         api,
         state,
         &mut current,
+        Phase::Startup,
         Some(api::backoff(None))
     ));
     loop {
         tokio::select! {
             result = &mut joining => return result,
-            event = feed.next(api) => {
+            event = feed.next(api, Phase::Startup) => {
                 (*snapshot, *plan) = event?;
                 state.write("snapshot.json", &serde_json::to_vec(snapshot)?)?;
                 roots.send_replace(snapshot.mesh_ca.clone());
@@ -153,6 +154,7 @@ async fn replacement(
     api: &Api,
     state: &State,
     roots: &mut watch::Receiver<String>,
+    phase: Phase,
     mut retry: Option<Duration>,
 ) -> Result<(Identity, Duration)> {
     let csr = state.csr()?;
@@ -169,10 +171,9 @@ async fn replacement(
         });
         match result {
             Ok(verified) => return Ok(verified),
-            Err(error) if api::refused(&error) => return Err(error),
-            Err(_) => {
+            Err(error) => {
                 let delay = api::backoff(retry);
-                tracing::error!(?delay, "mesh certificate renewal failed, retrying");
+                phase.retry(error, delay, "mesh certificate renewal")?;
                 retry = Some(delay);
             }
         }
@@ -198,7 +199,7 @@ async fn renew(
                 }
             }
         }
-        (identity, delay) = replacement(api, state, &mut roots, None).await?;
+        (identity, delay) = replacement(api, state, &mut roots, Phase::Running, None).await?;
         install(state, &identity)?;
     }
 }
@@ -263,7 +264,7 @@ async fn serve(
                         bound: bound.clone(),
                     });
                 }
-                let (incoming, next_plan) = feed.next(api).await?;
+                let (incoming, next_plan) = feed.next(api, Phase::Running).await?;
                 // A valid CA withdrawal takes effect even if it invalidates
                 // our own certificate. Wake renewal on the new trust bundle.
                 if *roots.borrow() != incoming.mesh_ca {

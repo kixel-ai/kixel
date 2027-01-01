@@ -2,7 +2,7 @@
 use std::{net::IpAddr, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Client, Response, Url, header};
+use reqwest::{Client, Response, StatusCode, Url, header};
 use tokio::time::Instant;
 
 use super::{
@@ -130,29 +130,59 @@ impl Api {
 }
 
 fn checked(response: Response) -> Result<Response> {
-    let response = response.error_for_status()?;
-    ensure!(
-        response.status().is_success(),
-        "control endpoint refused redirect"
-    );
+    let status = response.status();
+    if !status.is_success() {
+        // Preserve redirects too, without retaining a body, URL or headers.
+        return Err(anyhow::Error::msg(status));
+    }
     Ok(response)
 }
 
-// Only transport failures and temporary HTTP responses count as outages.
-fn unavailable(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-        e.is_timeout()
-            || e.is_connect()
-            || e.is_body()
-            // Response::chunk maps broken HTTP frames to Decode. All JSON
-            // parsing happens separately, after reading complete frames.
-            || e.is_decode()
-            || e.status().is_some_and(|s| s.is_server_error() || matches!(s,
-                reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS))
-            || (e.is_request() && e.status().is_none())
-    }) || error
-        .downcast_ref::<std::io::Error>()
-        .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof)
+#[derive(Clone, Copy)]
+pub(super) enum Phase {
+    Startup,
+    Running,
+}
+
+impl Phase {
+    fn retry_status(self, status: StatusCode) -> bool {
+        match self {
+            Self::Startup => {
+                status.is_server_error()
+                    || matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+                    )
+            }
+            Self::Running => !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        }
+    }
+
+    pub fn retry(
+        self,
+        error: anyhow::Error,
+        delay: Duration,
+        operation: &'static str,
+    ) -> Result<()> {
+        if let Some(&status) = error.downcast_ref::<StatusCode>() {
+            if !self.retry_status(status) {
+                return Err(error.context(format!("{operation} refused with HTTP {status}")));
+            }
+            tracing::error!(operation, %status, ?delay, "control request refused, retrying");
+        } else {
+            // Parser and transport errors may contain raw credentials.
+            let cause = match error.downcast_ref::<reqwest::Error>() {
+                Some(e) if e.is_timeout() => "request timed out",
+                Some(e) if e.is_connect() => "connection failed",
+                Some(_) => "HTTP transport failure",
+                None if error.is::<InvalidSnapshot>() => "invalid control snapshot",
+                None if error.is::<serde_json::Error>() => "invalid CSR response",
+                None => "certificate verification failed",
+            };
+            tracing::error!(operation, cause, ?delay, "control request failed, retrying");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -257,26 +287,28 @@ impl Feed {
         Ok((snapshot, plan))
     }
 
-    pub fn recover(&mut self, error: anyhow::Error) -> Result<()> {
+    pub fn recover(&mut self, error: anyhow::Error, phase: Phase) -> Result<()> {
         let delay = backoff(self.retry.map(|(_, last)| last));
-        if unavailable(&error) {
-            tracing::warn!(%error, ?delay, "control unavailable, retrying");
-        } else if error.is::<InvalidSnapshot>() {
-            // Parser errors may include raw fields such as credentials.
-            tracing::error!(?delay, "rejected invalid control snapshot, retrying");
-        } else {
+        // A bad initial CSR response cannot authorize cached startup.
+        if !error.is::<InvalidSnapshot>()
+            && !error.is::<StatusCode>()
+            && !error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                e.is_timeout() || e.is_connect() || e.is_body() || e.is_decode() || e.is_request()
+            })
+        {
             return Err(error);
         }
+        phase.retry(error, delay, "control sync")?;
         self.stream = None;
         self.retry = Some((Instant::now() + delay, delay));
         Ok(())
     }
 
-    pub async fn next(&mut self, api: &Api) -> Result<(Snapshot, Plan)> {
+    pub async fn next(&mut self, api: &Api, phase: Phase) -> Result<(Snapshot, Plan)> {
         loop {
             match self.read(api).await {
                 Ok(update) => return Ok(update),
-                Err(error) => self.recover(error)?,
+                Err(error) => self.recover(error, phase)?,
             }
         }
     }
@@ -289,13 +321,4 @@ pub(super) fn backoff(previous: Option<Duration>) -> Duration {
         last.saturating_mul(policy.multiplier)
             .min(policy.max.unwrap_or(Duration::MAX))
     })
-}
-
-pub(super) fn refused(error: &anyhow::Error) -> bool {
-    matches!(
-        error
-            .downcast_ref::<reqwest::Error>()
-            .and_then(reqwest::Error::status),
-        Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
-    )
 }

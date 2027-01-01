@@ -18,7 +18,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
 };
 use time::OffsetDateTime;
@@ -119,6 +119,26 @@ pub(super) struct Observed {
     pub(super) bound: Vec<SocketAddr>,
 }
 
+// Script replies before the request, independent of the time it takes to
+// exercise the proxy between attempts. The final status persists.
+#[derive(Clone, Default)]
+struct Replies(Arc<std::sync::Mutex<std::collections::VecDeque<u16>>>);
+
+impl Replies {
+    fn set<const N: usize>(&self, codes: [u16; N]) {
+        *self.0.lock().unwrap() = codes.into();
+    }
+
+    fn next(&self) -> axum::http::StatusCode {
+        let mut codes = self.0.lock().unwrap();
+        let code = codes.front().copied().unwrap_or(200);
+        if codes.len() > 1 {
+            codes.pop_front();
+        }
+        axum::http::StatusCode::from_u16(code).unwrap()
+    }
+}
+
 struct Panel {
     dir: tempfile::TempDir,
     addr: SocketAddr,
@@ -129,10 +149,11 @@ struct Panel {
     issued: mpsc::UnboundedReceiver<Value>,
     attempts: mpsc::UnboundedReceiver<Instant>,
     streams: mpsc::UnboundedReceiver<Instant>,
-    stream_status: Arc<AtomicU16>,
+    refusals: mpsc::UnboundedReceiver<(u16, Instant)>,
+    stream_status: Replies,
     corrupt_csr: Arc<AtomicBool>,
     authority: watch::Sender<Arc<Mesh>>,
-    status: Arc<AtomicU16>,
+    status: Replies,
 }
 
 fn bearer(headers: &HeaderMap) {
@@ -151,13 +172,15 @@ impl Panel {
         let (tx, issued) = mpsc::unbounded_channel();
         let (enroll, attempts) = mpsc::unbounded_channel();
         let (requests, streams) = mpsc::unbounded_channel();
-        let stream_status = Arc::new(AtomicU16::new(200));
+        let (csr_failed, refusals) = mpsc::unbounded_channel();
+        let stream_failed = csr_failed.clone();
+        let stream_status = Replies::default();
         let stream_response = stream_status.clone();
         let corrupt_csr = Arc::new(AtomicBool::new(false));
         let corrupt = corrupt_csr.clone();
         let first = Arc::new(AtomicBool::new(short));
         let (authority, signer) = watch::channel(mesh);
-        let status = Arc::new(AtomicU16::new(200));
+        let status = Replies::default();
         let response_status = status.clone();
         let app = Router::new()
             .route(
@@ -165,15 +188,16 @@ impl Panel {
                 post(
                     move |headers: HeaderMap, Json(body): Json<Value>| async move {
                         if headers["authorization"] != format!("Bearer {TOKEN}") {
-                            return Err(axum::http::StatusCode::UNAUTHORIZED);
+                            return Err((
+                                axum::http::StatusCode::UNAUTHORIZED,
+                                [("location", "/unused")],
+                            ));
                         }
-                        let status = axum::http::StatusCode::from_u16(
-                            response_status.load(Ordering::SeqCst),
-                        )
-                        .unwrap();
+                        let status = response_status.next();
                         let _ = enroll.send(Instant::now());
                         if !status.is_success() {
-                            return Err(status);
+                            let _ = csr_failed.send((status.as_u16(), Instant::now()));
+                            return Err((status, [("location", "/unused")]));
                         }
                         assert_eq!(body.as_object().unwrap().len(), 3);
                         assert_eq!(body["advertisedIp"], addr.ip().to_string());
@@ -203,11 +227,10 @@ impl Panel {
                 get(move |headers: HeaderMap| async move {
                     bearer(&headers);
                     assert_eq!(headers["accept"], "text/event-stream");
-                    let status =
-                        axum::http::StatusCode::from_u16(stream_response.load(Ordering::SeqCst))
-                            .unwrap();
+                    let status = stream_response.next();
                     if !status.is_success() {
-                        return Err(status);
+                        let _ = stream_failed.send((status.as_u16(), Instant::now()));
+                        return Err((status, [("location", "/unused")]));
                     }
                     Ok(Sse::new(futures_util::stream::unfold(
                         (Some(requests), rx),
@@ -249,6 +272,7 @@ impl Panel {
             issued,
             attempts,
             streams,
+            refusals,
             stream_status,
             corrupt_csr,
             authority,
@@ -899,14 +923,39 @@ async fn offline() {
 #[tokio::test]
 async fn invalid_snapshots_preserve_the_live_tunnel_until_a_verified_revocation() {
     tokio::task::LocalSet::new()
-        .run_until(invalid_updates())
+        .run_until(continuity(Interruption::Invalid))
         .await;
 }
 
-async fn invalid_updates() {
+#[tokio::test]
+async fn stream_refusals_preserve_traffic_until_a_verified_revocation() {
+    tokio::task::LocalSet::new()
+        .run_until(continuity(Interruption::Stream))
+        .await;
+}
+
+#[tokio::test]
+async fn renewal_refusals_preserve_traffic_until_a_verified_revocation() {
+    tokio::task::LocalSet::new()
+        .run_until(continuity(Interruption::Renewal))
+        .await;
+}
+
+enum Interruption {
+    Invalid,
+    Stream,
+    Renewal,
+}
+
+async fn continuity(interruption: Interruption) {
     let mesh = Mesh::direct();
     let mut server = Panel::new(mesh.clone(), "server", false).await;
-    let mut client = Panel::new(mesh, "client", true).await;
+    let mut client = Panel::new(
+        mesh,
+        "client",
+        !matches!(interruption, Interruption::Stream),
+    )
+    .await;
     let mut serving = server
         .start(&["--expose", &format!("tcp={}", echo_server().await)])
         .await;
@@ -927,25 +976,49 @@ async fn invalid_updates() {
     let cached = fs::read(client.path("snapshot.json")).unwrap();
     let ca = fs::read(client.path("ca.pem")).unwrap();
     client.snapshot["revoked_certs"] = json!([server_cert["hash"]]);
-    let mut invalid = client.snapshot.clone();
-    invalid["kixel"] = json!(false);
-    invalid["mesh_ca"] = json!(Mesh::direct().root);
-    invalid["peers"][0]["url"] = json!(format!("https://{}//.cluster/bad", server.addr));
-    let sent = Instant::now();
-    client.events.send_replace(invalid);
-    let retry = moq_net::reconnect::Backoff::default();
-    let first = client.stream_started().await;
-    assert!(first - sent >= retry.initial);
-    client.events.send_replace(json!("{"));
-    let second = client.stream_started().await;
-    assert!(second - first >= retry.initial * retry.multiplier);
-    let third = client.stream_started().await;
-    assert!(third - second >= retry.initial * retry.multiplier.pow(2));
-
-    // CSR renewal is independent of the broken snapshot stream.
-    let renewed = client.certificate().await;
-    assert_ne!(renewed["hash"], client_cert["hash"]);
-    client.installed(&renewed).await;
+    if matches!(interruption, Interruption::Invalid) {
+        invalid_updates(&mut client, server.addr).await;
+    } else {
+        let stream = matches!(interruption, Interruption::Stream);
+        let status = if stream {
+            &client.stream_status
+        } else {
+            &client.status
+        };
+        let identity = fs::read(client.path("identity.json")).unwrap();
+        let backoff = moq_net::reconnect::Backoff::default();
+        let mut delay = backoff.initial;
+        let mut previous = None;
+        let codes = [402, 404, 409, 307];
+        status.set(codes);
+        if stream {
+            client.events.send_replace(json!("{")); // force a reconnect
+            delay *= backoff.multiplier;
+        }
+        for code in codes {
+            let (observed, at) = timeout(WAIT, client.refusals.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(observed, code);
+            if let Some(last) = previous {
+                assert!(at - last >= delay);
+                delay *= backoff.multiplier;
+            }
+            previous = Some(at);
+            assert_eq!(identity, fs::read(client.path("identity.json")).unwrap());
+            assert_eq!(ids, dialing.links(1).await);
+            echo(&mut tcp).await;
+            echo(&mut TcpStream::connect(dialing.live.bound[0]).await.unwrap()).await;
+        }
+        status.set([200]);
+    }
+    if !matches!(interruption, Interruption::Stream) {
+        // A broken stream does not block renewal. A refused CSR is retried.
+        let renewed = client.certificate().await;
+        assert_ne!(renewed["hash"], client_cert["hash"]);
+        client.installed(&renewed).await;
+    }
     assert_eq!(cached, fs::read(client.path("snapshot.json")).unwrap());
     assert_eq!(ca, fs::read(client.path("ca.pem")).unwrap());
     assert!(dialing.rx.try_recv().is_err());
@@ -960,6 +1033,23 @@ async fn invalid_updates() {
     assert_eq!(saved["revoked_certs"], client.snapshot["revoked_certs"]);
     dialing.stop().await;
     serving.stop().await;
+}
+
+async fn invalid_updates(client: &mut Panel, server: SocketAddr) {
+    let mut invalid = client.snapshot.clone();
+    invalid["kixel"] = json!(false);
+    invalid["mesh_ca"] = json!(Mesh::direct().root);
+    invalid["peers"][0]["url"] = json!(format!("https://{server}//.cluster/bad"));
+    let sent = Instant::now();
+    client.events.send_replace(invalid);
+    let retry = moq_net::reconnect::Backoff::default();
+    let first = client.stream_started().await;
+    assert!(first - sent >= retry.initial);
+    client.events.send_replace(json!("{"));
+    let second = client.stream_started().await;
+    assert!(second - first >= retry.initial * retry.multiplier);
+    let third = client.stream_started().await;
+    assert!(third - second >= retry.initial * retry.multiplier.pow(2));
 }
 
 #[tokio::test]
@@ -1030,10 +1120,9 @@ async fn revoke_issuer() {
         ]);
         panel.snapshot["peers"] = json!([]);
     }
-    client.status.store(503, Ordering::SeqCst);
+    client.status.set([503, 200]);
     client.apply(&mut dialing).await;
     let first = client.attempted().await;
-    client.status.store(200, Ordering::SeqCst);
     let _ = timeout(WAIT, inbound.closed())
         .await
         .expect("old issuer still admitted");
@@ -1111,24 +1200,48 @@ async fn bad_renewals_keep_the_verified_identity_and_live_sessions() {
         .await;
 }
 
+async fn stopped_by_status(task: JoinHandle<Result<()>>, status: u16) {
+    let error = timeout(WAIT, task).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(
+        error
+            .downcast_ref::<reqwest::StatusCode>()
+            .unwrap()
+            .as_u16(),
+        status
+    );
+    assert!(
+        error.to_string().contains(&format!("HTTP {status}")),
+        "{error}"
+    );
+}
+
 #[tokio::test]
-async fn a_refused_renewal_credential_stops_the_node() {
+async fn credential_refusals_stop_renewal() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let mut panel = Panel::new(Mesh::direct(), "server", false).await;
-            let mut node = panel.start(&[]).await;
-            panel.status.store(403, Ordering::SeqCst);
-            panel.snapshot["mesh_ca"] = json!(Mesh::direct().root);
-            panel.apply(&mut node).await;
-            let error = timeout(WAIT, node.task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<reqwest::Error>().unwrap().status(),
-                Some(reqwest::StatusCode::FORBIDDEN)
-            );
+            for code in [401, 403] {
+                let mut panel = Panel::new(Mesh::direct(), "server", false).await;
+                let mut node = panel.start(&[]).await;
+                panel.status.set([code]);
+                panel.snapshot["mesh_ca"] = json!(Mesh::direct().root);
+                panel.apply(&mut node).await;
+                stopped_by_status(node.task, code).await;
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn credential_refusals_stop_stream() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for code in [401, 403] {
+                let panel = Panel::new(Mesh::direct(), "server", false).await;
+                let node = panel.start(&[]).await;
+                panel.stream_status.set([code]);
+                panel.events.send_replace(json!("{"));
+                stopped_by_status(node.task, code).await;
+            }
         })
         .await;
 }
@@ -1136,37 +1249,63 @@ async fn a_refused_renewal_credential_stops_the_node() {
 #[tokio::test]
 async fn invalid_updates_never_extend_the_last_grant() {
     tokio::task::LocalSet::new()
-        .run_until(async {
-            let mesh = Mesh::direct();
-            let mut server = Panel::new(mesh.clone(), "server", false).await;
-            let mut client = Panel::new(mesh, "client", false).await;
-            let dialing = client.start(&[]).await;
-            let cert = client.certificate().await;
-            let mut peer = client.peer(&cert);
-            let deadline = OffsetDateTime::now_utc() + WAIT / 2;
-            peer["cert_hashes"][0]["expires"] = json!(deadline.unix_timestamp());
-            server.snapshot["peers"] = json!([peer]);
-            let serving = server.start(&[]).await;
-            server.stream_started().await;
-            let link = client.connect(server.addr).await.unwrap();
-            let mut invalid = server.snapshot.clone();
-            invalid["peers"][0]["cert_hashes"] = json!([cert]);
-            invalid["id"] = json!("another");
-            server.events.send_replace(invalid);
-            server.stream_started().await;
-            assert!(link.connected());
-            let _ = timeout(WAIT, link.closed())
-                .await
-                .expect("invalid grant extension");
-            assert!(client.connect(server.addr).await.is_err());
-            serving.stop().await;
-            dialing.stop().await;
-        })
+        .run_until(grant_deadline(false))
         .await;
 }
 
 #[tokio::test]
-async fn invalid_boot_needs_cache_and_stream_refusals_are_fatal() {
+async fn ongoing_refusals_never_extend_the_last_grant() {
+    tokio::task::LocalSet::new()
+        .run_until(grant_deadline(true))
+        .await;
+}
+
+async fn grant_deadline(refusals: bool) {
+    let mesh = Mesh::direct();
+    let mut server = Panel::new(mesh.clone(), "server", refusals).await;
+    let mut client = Panel::new(mesh, "client", false).await;
+    let dialing = client.start(&[]).await;
+    let cert = client.certificate().await;
+    let mut peer = client.peer(&cert);
+    // Put the grant deadline between the server's half-life CSR and expiry.
+    let deadline = OffsetDateTime::now_utc() + WAIT * 3 / 4;
+    peer["cert_hashes"][0]["expires"] = json!(deadline.unix_timestamp());
+    server.snapshot["peers"] = json!([peer]);
+    let serving = server.start(&[]).await;
+    server.stream_started().await;
+    let link = client.connect(server.addr).await.unwrap();
+    let mut invalid = server.snapshot.clone();
+    invalid["peers"][0]["cert_hashes"] = json!([cert]);
+    invalid["id"] = json!("another");
+    if refusals {
+        server.status.set([409]);
+        server.stream_status.set([404]);
+    }
+    server.events.send_replace(invalid);
+    if refusals {
+        timeout(WAIT, async {
+            let mut seen = std::collections::BTreeSet::new();
+            while seen.len() < 2 {
+                seen.insert(server.refusals.recv().await.unwrap().0);
+            }
+            assert_eq!(seen, [404, 409].into());
+        })
+        .await
+        .unwrap();
+    } else {
+        server.stream_started().await;
+    }
+    assert!(link.connected());
+    let _ = timeout(WAIT, link.closed())
+        .await
+        .expect("invalid grant extension");
+    assert!(client.connect(server.addr).await.is_err());
+    serving.stop().await;
+    dialing.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_boot_needs_cache() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let panel = Panel::new(Mesh::direct(), "server", false).await;
@@ -1181,18 +1320,6 @@ async fn invalid_boot_needs_cache_and_stream_refusals_are_fatal() {
                 "{error}"
             );
             assert!(!panel.path("snapshot.json").exists());
-            let node = panel.start(&[]).await;
-            panel.stream_status.store(401, Ordering::SeqCst);
-            panel.events.send_replace(json!("{"));
-            let error = timeout(WAIT, node.task)
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<reqwest::Error>().unwrap().status(),
-                Some(reqwest::StatusCode::UNAUTHORIZED)
-            );
         })
         .await;
 }
@@ -1567,19 +1694,18 @@ async fn denied() {
     let panel = Panel::new(Mesh::new(), "node", false).await;
     panel.start(&[]).await.stop().await;
     for status in [408, 429, 503] {
-        panel.status.store(status, Ordering::SeqCst);
+        panel.status.set([status]);
         panel.start(&[]).await.stop().await;
     }
-    panel.status.store(200, Ordering::SeqCst);
+    for endpoint in [&panel.status, &panel.stream_status] {
+        panel.status.set([200]);
+        for code in [401, 402, 403, 404, 409, 307] {
+            endpoint.set([code]);
+            stopped_by_status(panel.launch(&[]).0, code).await;
+        }
+        endpoint.set([200]);
+    }
     // A denial is authoritative, even though a valid offline boot is possible.
     fs::write(panel.dir.path().join("control.token"), "invalid").unwrap();
-    let err = timeout(WAIT, panel.launch(&[]).0)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(
-        err.downcast_ref::<reqwest::Error>().unwrap().status(),
-        Some(reqwest::StatusCode::UNAUTHORIZED)
-    );
+    stopped_by_status(panel.launch(&[]).0, 401).await;
 }
