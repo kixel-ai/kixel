@@ -27,8 +27,12 @@ impl Control {
     pub fn new(url: &str, token_file: Option<&Path>) -> Result<Self> {
         let token = match token_file {
             Some(file) => crate::config::read_token(file)?,
-            None => std::env::var("KIXEL_CONTROL_TOKEN")
-                .context("--control needs --control-token-file or KIXEL_CONTROL_TOKEN")?,
+            // `env::var` would quote a token that is not UTF-8 in its error.
+            None => std::env::var_os("KIXEL_CONTROL_TOKEN")
+                .context("--control needs --control-token-file or KIXEL_CONTROL_TOKEN")?
+                .into_string()
+                .ok()
+                .context("KIXEL_CONTROL_TOKEN is not UTF-8")?,
         };
         let api = Api::new(url, token)?;
         let state = std::env::var_os("XDG_STATE_HOME")

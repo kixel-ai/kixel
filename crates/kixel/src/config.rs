@@ -101,6 +101,9 @@ pub(crate) struct FileSettings {
     pub(crate) expose: Vec<ExposeMappingFile>,
     pub(crate) dial: Vec<DialMappingFile>,
     pub(crate) allow_non_loopback: bool,
+    /// Everything this wrapper does not own, which moq-relay validates.
+    #[serde(flatten)]
+    relay: toml::Table,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -126,14 +129,14 @@ pub(crate) struct DialMappingFile {
 #[serde(untagged)]
 pub(crate) enum KixelSetting {
     Bool(bool),
-    Table { enabled: Option<bool> },
+    Table(toml::Table),
 }
 
 impl KixelSetting {
     pub(crate) fn enabled(&self) -> Option<bool> {
         match self {
             Self::Bool(enabled) => Some(*enabled),
-            Self::Table { enabled } => *enabled,
+            Self::Table(table) => table.get("enabled").and_then(toml::Value::as_bool),
         }
     }
 }
@@ -178,36 +181,8 @@ impl Cli {
         if self.kixel.is_some() {
             file.kixel = self.kixel.map(KixelSetting::Bool);
         }
-        let limit_routing = relay.kixel.client != Default::default()
-            || relay.kixel.peer != Default::default()
-            || self.kixel_client_pushes.is_some()
-            || self.kixel_client_push_groups.is_some()
-            || self.kixel_client_push_buffer.is_some()
-            || self.kixel_peer_pushes.is_some()
-            || self.kixel_peer_push_groups.is_some()
-            || self.kixel_peer_push_buffer.is_some();
-        if let Some(pushes) = self.kixel_client_pushes {
-            relay.kixel.client.pushes = pushes;
-        }
-        if let Some(push_groups) = self.kixel_client_push_groups {
-            relay.kixel.client.push_groups = push_groups;
-        }
-        if let Some(push_buffer) = self.kixel_client_push_buffer {
-            relay.kixel.client.push_buffer = push_buffer
-                .parse()
-                .context("invalid --kixel-client-push-buffer")?;
-        }
-        if let Some(pushes) = self.kixel_peer_pushes {
-            relay.kixel.peer.pushes = pushes;
-        }
-        if let Some(push_groups) = self.kixel_peer_push_groups {
-            relay.kixel.peer.push_groups = push_groups;
-        }
-        if let Some(push_buffer) = self.kixel_peer_push_buffer {
-            relay.kixel.peer.push_buffer = push_buffer
-                .parse()
-                .context("invalid --kixel-peer-push-buffer")?;
-        }
+        let limit_routing =
+            relay.kixel.client != Default::default() || relay.kixel.peer != Default::default();
         file.expose.extend(self.expose);
         file.dial.extend(self.dial);
         if !self.upstreams.is_empty() {
@@ -544,66 +519,69 @@ impl EndpointInput {
 pub(crate) fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)> {
     let body = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let settings: FileSettings =
+    let mut settings: FileSettings =
         toml::from_str(&body).with_context(|| format!("failed to parse {}", path.display()))?;
-    let mut value: toml::Value =
-        toml::from_str(&body).with_context(|| format!("failed to parse {}", path.display()))?;
-    if let Some(table) = value.as_table_mut() {
-        for key in [
-            "auth_key",
-            "mesh_ca",
-            "peer_cert",
-            "peer_key",
-            "token_file",
-            "upstream",
-            "peer",
-            "revoked_certs",
-            "cluster_listen",
-            "expose",
-            "dial",
-            "allow_non_loopback",
-        ] {
-            table.remove(key);
-        }
-        // The scalar `kixel = true` belongs to this wrapper. Keep the table form
-        // so moq-relay receives its client and peer limits.
-        if table.get("kixel").is_some_and(|value| !value.is_table()) {
-            table.remove("kixel");
-        }
-        ensure!(
-            !table.contains_key("auth"),
-            "auth configuration is controlled by kixel and cannot be set"
-        );
-        if let Some(cluster) = table.get("cluster").and_then(toml::Value::as_table) {
-            for key in ["connect", "token", "api", "lan"] {
-                ensure!(
-                    !cluster.contains_key(key),
-                    "cluster.{key} is not supported by kixel"
-                );
-            }
-        }
-        let has_root = |section: Option<&toml::Value>| {
-            section
-                .and_then(toml::Value::as_table)
-                .is_some_and(|table| table.contains_key("root"))
-        };
-        let listen_tls_root = table
-            .get("listen")
-            .and_then(toml::Value::as_table)
-            .and_then(|listen| listen.get("tls"));
-        ensure!(
-            !has_root(listen_tls_root),
-            "[listen.tls] root is not supported by kixel; public listeners are JWT-only"
-        );
-        for key in ["web", "internal"] {
+    let mut table = std::mem::take(&mut settings.relay);
+    // The scalar `kixel = true` belongs to this wrapper. moq-relay also needs
+    // the table form, for its client and peer limits.
+    if let Some(KixelSetting::Table(kixel)) = &settings.kixel {
+        table.insert("kixel".into(), kixel.clone().into());
+    }
+    ensure!(
+        !table.contains_key("auth"),
+        "auth configuration is controlled by kixel and cannot be set"
+    );
+    if let Some(cluster) = table.get("cluster").and_then(toml::Value::as_table) {
+        for key in ["connect", "token", "api", "lan"] {
             ensure!(
-                !table.contains_key(key),
-                "[{key}] is not supported by kixel"
+                !cluster.contains_key(key),
+                "cluster.{key} is not supported by kixel"
             );
         }
     }
+    let section = |path: [&str; 2]| {
+        table
+            .get(path[0])
+            .and_then(|outer| outer.get(path[1]))
+            .and_then(toml::Value::as_table)
+    };
+    ensure!(
+        !section(["listen", "tls"]).is_some_and(|tls| tls.contains_key("root")),
+        "[listen.tls] root is not supported by kixel; public listeners are JWT-only"
+    );
+    // `resolve` writes each of these over the relay setting, losing its value.
+    const CONNECT: [&str; 2] = ["connect", "tls"];
+    const LISTEN: [&str; 2] = ["cluster", "listen"];
+    let (cert, key) = (settings.peer_cert.is_some(), settings.peer_key.is_some());
+    let root = !settings.mesh_ca.is_empty();
+    for (name, set, path, key) in [
+        ("peer_cert", cert, CONNECT, "cert"),
+        ("peer_cert", cert, LISTEN, "cert"),
+        ("peer_key", key, CONNECT, "key"),
+        ("peer_key", key, LISTEN, "key"),
+        ("mesh_ca", root, CONNECT, "root"),
+        ("mesh_ca", root, LISTEN, "root"),
+        (
+            "cluster_listen",
+            settings.cluster_listen.is_some(),
+            LISTEN,
+            "bind",
+        ),
+    ] {
+        ensure!(
+            !set || !section(path).is_some_and(|table| table.contains_key(key)),
+            "{name} conflicts with [{}] {key}; set only one",
+            path.join(".")
+        );
+    }
+    for key in ["web", "internal"] {
+        ensure!(
+            !table.contains_key(key),
+            "[{key}] is not supported by kixel"
+        );
+    }
     Ok((
-        toml::Value::try_into(value).context("invalid relay configuration")?,
+        table.try_into().context("invalid relay configuration")?,
         settings,
     ))
 }
