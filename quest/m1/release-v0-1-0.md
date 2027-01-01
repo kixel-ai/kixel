@@ -51,10 +51,6 @@ Release procedure:
      `kixel 0.1.0`.
    - `nix run github:kixel-ai/kixel/v0.1.0 -- --version` prints `kixel 0.1.0`.
 
-## Required
-
-- [Report node relay totals upstream for kixel.ai Mesh](/quest/m1/node-stats-upstream.md) - publishes `.kixel/node/<id>` totals read by the Mesh dashboard
-
 ## Waiting
 
 - kixel.ai: deploy the node control endpoint. Check: a `kixel --control` node enrolls, receives a snapshot, renews, and drops a revoked peer against the live `kixel.ai` endpoint, which refuses a CSR for an IP another live node advertises.

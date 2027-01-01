@@ -23,6 +23,14 @@ static peers, upstreams, mesh credentials, auth keys and the tunnel switch.
 When the panel disables tunnels, running proxies close and new starts with
 `--dial` or `--expose` fail.
 
+Under each uplink's root, the node offers its relay totals as the hidden
+broadcast `.kixel/node/<node id>`, with one `totals.json` track in the relay
+stats format. Peer and uplink links count under the `cluster` tier, so the
+default tier counts local clients only. Totals restart from zero with the
+relay and carry no broadcast name or session label. The node sends them only
+while someone is subscribed, and only if its uplink token may publish that
+path. Control mode therefore refuses `[stats]` and `cluster.tier` settings.
+
 Keep `$XDG_STATE_HOME/kixel` (by default `~/.local/state/kixel`) on private,
 persistent storage. Each control URL has its own directory with the private
 key, certificate and last validated policy, including upstream credentials and

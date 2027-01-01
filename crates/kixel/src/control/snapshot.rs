@@ -7,11 +7,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use kio::clock::Wall;
-use moq_net::Prefixes;
+use moq_net::{Path, Prefixes};
 use moq_relay::cluster::{Cluster, Dial, Peer};
 use serde::{Deserialize, Serialize};
 
-use super::identity;
+use super::{CLUSTER_TIER, identity, report};
 use crate::{
     LOCAL_COST, UPSTREAM_COST,
     config::{ensure_secure_url, normalize_hash, token_root},
@@ -110,6 +110,8 @@ pub(super) struct Plan {
     rules: Rules,
     authorities: Arc<BTreeSet<String>>,
     dials: Vec<(Peer, Option<String>)>,
+    /// Where the uplinks expect this node's totals.
+    pub reports: BTreeSet<Path>,
 }
 
 impl Plan {
@@ -147,8 +149,10 @@ impl Snapshot {
         let mut ids = BTreeSet::new();
         let mut peers = vec![];
         let mut dials = vec![];
+        let mut reports = BTreeSet::new();
         for upstream in &self.upstreams {
             token_root(&upstream.token)?;
+            reports.insert(report::path(&upstream.link.root, id)?);
             dials.push((
                 upstream
                     .link
@@ -222,8 +226,10 @@ impl Snapshot {
                 revoked,
                 deadlines,
                 kixel: self.kixel,
+                tier: Some(CLUSTER_TIER.to_owned()),
             },
             dials,
+            reports,
         })
     }
 }
