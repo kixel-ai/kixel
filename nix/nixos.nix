@@ -11,8 +11,9 @@ let
   outsideStore = path: !lib.hasInfix "${builtins.storeDir}/" path;
 
   # `settings` is rendered into the world-readable store, so its secrets must
-  # stay in files that are not. `tokens` holds credentials inline: no value fits.
-  secretNames = [ "key" "peer_key" "secret" "token" "token_file" "tokens" ];
+  # stay in files that are not. `auth_key` may be symmetric, which can also sign.
+  # `tokens` holds credentials inline: no value fits.
+  secretNames = [ "auth_key" "key" "peer_key" "secret" "token" "token_file" "tokens" ];
   exposedSecrets = path: value:
     if lib.isList value then lib.concatMap (exposedSecrets path) value
     else if lib.isAttrs value && !lib.isDerivation value then
@@ -101,7 +102,7 @@ in
       type = types.listOf types.str;
       default = [ ];
       example = [ "--expose" "robots/ssh=127.0.0.1:22" ];
-      description = "Further command-line arguments. Every local user can read them.";
+      description = "Further command-line arguments. Every local user can read them. Nix store paths are refused, as they may name secrets.";
     };
   };
 
@@ -112,6 +113,7 @@ in
     ]) [ "configFile" "controlTokenFile" "environmentFile" ] ++ [
       { assertion = cfg.configFile == null || cfg.settings == { }; message = "services.kixel.configFile and services.kixel.settings are mutually exclusive"; }
       { assertion = cfg.controlTokenFile == null || cfg.control != null; message = "services.kixel.controlTokenFile requires services.kixel.control"; }
+      { assertion = lib.all outsideStore cfg.extraArgs; message = "services.kixel.extraArgs must not name files in the world-readable Nix store"; }
       { assertion = exposed == [ ]; message = "services.kixel.settings must name secrets by absolute path outside the Nix store: ${lib.concatStringsSep ", " exposed}"; }
     ];
 

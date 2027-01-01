@@ -42,9 +42,7 @@ Implementation guidance:
    - Update `crates/kixel-test-client` to trust the test CA cert (passed as a
      CLI arg) and publish/subscribe over real QUIC+TLS
      (`https://localhost:4443/demo` or `moql://localhost:4443/demo`).
-   - Remove the unused `serde_json = "1"` dependency from
-     `crates/kixel-test-client/Cargo.toml`, drop the hardcoded `"moq-lite-07"`
-     version pin if `moq-tokio`'s default protocol version list negotiates
+   - In `crates/kixel-test-client`, drop the hardcoded `"moq-lite-07"` version pin if `moq-tokio`'s default protocol version list negotiates
      cleanly, and replace deprecated `#[allow(deprecated)] group.finish()` calls
      with the current upstream `moq-net` group-close API across both
      `crates/kixel-test-client` and `crates/kixel`.

@@ -6,7 +6,7 @@ let
   inherit (nixpkgs) lib;
 
   # The module only sets these options. Declaring them alone evaluates a case
-  # in milliseconds; `aborts` below covers a complete NixOS system.
+  # in milliseconds; `builds` below covers a complete NixOS system.
   evaluate = settings: (lib.evalModules {
     specialArgs = {
       inherit pkgs;
@@ -33,6 +33,7 @@ let
 
   # Every place the configuration names a secret, or `tokens`, holds one.
   secrets = {
+    "auth_key" = value: { auth_key = value; };
     "peer_key" = value: { peer_key = value; };
     "token_file" = value: { token_file = value; };
     "listen.tls.key" = value: { listen.tls.key = [ secret value ]; };
@@ -58,8 +59,8 @@ let
         inherit control;
         controlTokenFile = secret;
         environmentFile = secret;
-        # Certificates and public keys may live in the store.
-        settings = lib.foldl' lib.recursiveUpdate { auth_key = stored; listen.tls.cert = stored; }
+        # Certificates are public and may live in the store.
+        settings = lib.foldl' lib.recursiveUpdate { listen.tls.cert = stored; }
           (map (set: set secret) (lib.attrValues secrets));
         extraArgs = [ "--allow-non-loopback" ];
       };
@@ -76,6 +77,10 @@ let
     token-without-control = {
       settings = { controlTokenFile = secret; };
       expected = [ "services.kixel.controlTokenFile requires services.kixel.control" ];
+    };
+    stored-argument = {
+      settings = { extraArgs = [ "--peer-key=${stored}" ]; };
+      expected = [ "services.kixel.extraArgs must not name files in the world-readable Nix store" ];
     };
     inline-tokens = {
       settings = { settings.connect.tokens = [ "header.payload.signature" ]; };
