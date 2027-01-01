@@ -8,7 +8,7 @@ mod test;
 
 use crate::NodeConfig;
 use anyhow::{Context, Result};
-use api::{Api, Feed, InvalidSnapshot};
+use api::{Api, Feed};
 use base64::Engine;
 use identity::{Identity, State};
 use snapshot::{Dials, Snapshot};
@@ -16,6 +16,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+use tokio::sync::watch;
 
 pub(crate) struct Control {
     api: Api,
@@ -66,16 +67,20 @@ impl Control {
             let identity = self.api.enroll(&csr).await?;
             identity.verify(&state.key, bind.ip(), &identity.mesh_ca_pem)?;
             let (snapshot, plan) = feed.read(&self.api).await?;
-            let lifetime = identity
-                .verify(&state.key, bind.ip(), &snapshot.mesh_ca)
-                .context(InvalidSnapshot)?;
-            Ok((identity, snapshot, plan, lifetime / 2))
+            Ok((identity, snapshot, plan))
         }
         .await;
         let (identity, snapshot, plan, delay) = match online {
-            Ok((identity, snapshot, plan, delay)) => {
+            Ok((identity, mut snapshot, mut plan)) => {
                 // Local bind or mapping failures must not lose verified revocations.
                 state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
+                let (identity, delay) =
+                    match identity.verify(&state.key, bind.ip(), &snapshot.mesh_ca) {
+                        Ok(lifetime) => (identity, lifetime / 2),
+                        Err(_) => {
+                            rejoin(&self.api, &state, &mut feed, &mut snapshot, &mut plan).await?
+                        }
+                    };
                 (identity, snapshot, plan, delay)
             }
             Err(error) => {
@@ -97,7 +102,16 @@ impl Control {
             anyhow::bail!("--expose and --dial require tunnels, but control sent kixel: false");
         }
         install(&state, &identity)?;
-        serve(&self.api, &state, node, snapshot, plan, feed, delay).await
+        serve(
+            &self.api,
+            &state,
+            node,
+            snapshot,
+            plan,
+            feed,
+            (identity, delay),
+        )
+        .await
     }
 }
 
@@ -106,19 +120,86 @@ fn install(state: &State, identity: &Identity) -> Result<()> {
     state.write("leaf.pem", identity.cert_pem.as_bytes())
 }
 
-async fn renew(api: &Api, state: &State, mut delay: Duration) -> Result<std::convert::Infallible> {
+// The issuer changed between enrollment and the first snapshot. Follow
+// revocations while rejoining, even if the issuer changes again.
+async fn rejoin(
+    api: &Api,
+    state: &State,
+    feed: &mut Feed,
+    snapshot: &mut Snapshot,
+    plan: &mut snapshot::Plan,
+) -> Result<(Identity, Duration)> {
+    tracing::warn!("mesh CA changed during enrollment, requesting a new certificate");
+    let (roots, mut current) = watch::channel(snapshot.mesh_ca.clone());
+    let mut joining = std::pin::pin!(replacement(
+        api,
+        state,
+        &mut current,
+        Some(api::backoff(None))
+    ));
     loop {
-        tokio::time::sleep(delay).await;
-        match api.enroll(&state.csr()?).await {
-            Ok(identity) => {
-                delay = identity.verify(&state.key, state.addr.ip(), &identity.mesh_ca_pem)? / 2;
-                install(state, &identity)?;
-            }
-            Err(error) => {
-                api::reconnect(error).await?;
-                delay = Duration::ZERO;
+        tokio::select! {
+            result = &mut joining => return result,
+            event = feed.next(api) => {
+                (*snapshot, *plan) = event?;
+                state.write("snapshot.json", &serde_json::to_vec(snapshot)?)?;
+                roots.send_replace(snapshot.mesh_ca.clone());
             }
         }
+    }
+}
+
+async fn replacement(
+    api: &Api,
+    state: &State,
+    roots: &mut watch::Receiver<String>,
+    mut retry: Option<Duration>,
+) -> Result<(Identity, Duration)> {
+    let csr = state.csr()?;
+    loop {
+        if let Some(delay) = retry {
+            tokio::time::sleep(delay).await;
+        }
+        let result = api.enroll(&csr).await.and_then(|identity| {
+            identity.verify(&state.key, state.addr.ip(), &identity.mesh_ca_pem)?;
+            // The CA can change while the CSR is in flight.
+            let lifetime =
+                identity.verify(&state.key, state.addr.ip(), &roots.borrow_and_update())?;
+            Ok((identity, lifetime / 2))
+        });
+        match result {
+            Ok(verified) => return Ok(verified),
+            Err(error) if api::refused(&error) => return Err(error),
+            Err(_) => {
+                let delay = api::backoff(retry);
+                tracing::error!(?delay, "mesh certificate renewal failed, retrying");
+                retry = Some(delay);
+            }
+        }
+    }
+}
+
+async fn renew(
+    api: &Api,
+    state: &State,
+    mut roots: watch::Receiver<String>,
+    (mut identity, mut delay): (Identity, Duration),
+) -> Result<std::convert::Infallible> {
+    loop {
+        let mut timer = std::pin::pin!(tokio::time::sleep(delay));
+        loop {
+            tokio::select! {
+                () = &mut timer => break,
+                changed = roots.changed() => {
+                    changed?;
+                    if identity.verify(&state.key, state.addr.ip(), &roots.borrow_and_update()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        (identity, delay) = replacement(api, state, &mut roots, None).await?;
+        install(state, &identity)?;
     }
 }
 
@@ -129,12 +210,13 @@ async fn serve(
     mut snapshot: Snapshot,
     mut plan: snapshot::Plan,
     mut feed: Feed,
-    delay: Duration,
+    installed: (Identity, Duration),
 ) -> Result<()> {
     // Own signals across generations so SIGTERM during a rebuild cannot
     // be mistaken for completion of the old relay's drain.
     let mut signals = moq_relay::shutdown::Signals::new()?;
-    let mut renewal = std::pin::pin!(renew(api, state, delay));
+    let (roots, current) = watch::channel(snapshot.mesh_ca.clone());
+    let mut renewal = std::pin::pin!(renew(api, state, current, installed));
     // A generation owns its relay, admissions and dial handles. Rebuild only
     // when the relay's construction-time tunnel switch changes.
     loop {
@@ -182,6 +264,11 @@ async fn serve(
                     });
                 }
                 let (incoming, next_plan) = feed.next(api).await?;
+                // A valid CA withdrawal takes effect even if it invalidates
+                // our own certificate. Wake renewal on the new trust bundle.
+                if *roots.borrow() != incoming.mesh_ca {
+                    roots.send_replace(incoming.mesh_ca.clone());
+                }
                 if rebuild.is_some() || incoming.kixel != enabled {
                     state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
                     node.policy.replace(next_plan.draining_rules());

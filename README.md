@@ -33,6 +33,11 @@ New revocations take effect when a valid snapshot arrives. A restart in
 these conditions requires a verified cached policy and a valid cached mesh
 identity. An explicit authentication failure still stops the node.
 
+The node retries failed renewals without replacing its verified identity.
+When a new mesh CA bundle removes the node's issuer, the node applies the
+revocations immediately and requests a new certificate. Keep old and new CAs
+in the bundle during routine rotation to preserve connectivity.
+
 Use short-lived client JWTs. Removing a project verification key blocks new
 admissions and refreshes signed by that key. Existing client grants last until
 expiry or disconnect. Peer certificate revocation closes live mesh sessions.

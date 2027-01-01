@@ -224,8 +224,8 @@ impl Stream {
     }
 }
 
-// Mark only snapshot errors. Credential refusals, invalid CSR responses and
-// local failures applying an already validated plan must still be fatal.
+// A bad snapshot permits cached startup. A rejected credential, invalid
+// initial CSR response or local failure applying a plan does not.
 #[derive(Debug)]
 pub(super) struct InvalidSnapshot;
 
@@ -258,12 +258,7 @@ impl Feed {
     }
 
     pub fn recover(&mut self, error: anyhow::Error) -> Result<()> {
-        // Use the same initial delay, growth and cap as the node's MoQ dials.
-        let backoff = moq_net::reconnect::Backoff::default();
-        let delay = self.retry.map_or(backoff.initial, |(_, last)| {
-            last.saturating_mul(backoff.multiplier)
-                .min(backoff.max.unwrap_or(Duration::MAX))
-        });
+        let delay = backoff(self.retry.map(|(_, last)| last));
         if unavailable(&error) {
             tracing::warn!(%error, ?delay, "control unavailable, retrying");
         } else if error.is::<InvalidSnapshot>() {
@@ -287,11 +282,20 @@ impl Feed {
     }
 }
 
-pub(super) async fn reconnect(error: anyhow::Error) -> Result<()> {
-    if !unavailable(&error) {
-        return Err(error);
-    }
-    tracing::warn!(%error, "control unavailable, retaining last verified policy");
-    tokio::time::sleep(HEARTBEAT).await;
-    Ok(())
+// Use the same initial delay, growth and cap as the node's MoQ dials.
+pub(super) fn backoff(previous: Option<Duration>) -> Duration {
+    let policy = moq_net::reconnect::Backoff::default();
+    previous.map_or(policy.initial, |last| {
+        last.saturating_mul(policy.multiplier)
+            .min(policy.max.unwrap_or(Duration::MAX))
+    })
+}
+
+pub(super) fn refused(error: &anyhow::Error) -> bool {
+    matches!(
+        error
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status),
+        Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
+    )
 }
