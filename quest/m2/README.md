@@ -1,9 +1,16 @@
-# m2: extensions pulled by real workloads
+# m2: post-v0.1 live-networking capabilities and upstream graduation
 
 ## Goal
 
 Deliver the remaining [VISION.md](/VISION.md) capabilities (`N:1` anycast
-`PUBLISH`/`LISTEN` already shipped in PR #12) once `m1` is shipped and
-validated with real traffic — starting with moving `kixel-net` out of
-`moq-dev/moq` into `kixel-ai/kixel` once `kixel-00` stabilizes, plus any future
-extensions pulled by real workloads.
+`PUBLISH`/`LISTEN` already shipped in PR #12) once `m1` ships and is validated
+with real traffic:
+
+- client JWT `dial`/`accept` authorization for direct `1:1` `kixel-net`
+  tunnels and flows;
+- headless mesh/proxy-only operation without mandatory public listener TLS;
+- auto-detected private LAN IP enrollment and DHCP re-enrollment for LAN and
+  robot-fleet deployments; and
+- splitting `kixel-00` wire extensions out of `moq-dev/moq` into
+  `kixel-ai/kixel` and graduating off `moq-dev/moq` git-main `_kixel` pins onto
+  stable crates.io releases once `kixel-00` stabilizes.
