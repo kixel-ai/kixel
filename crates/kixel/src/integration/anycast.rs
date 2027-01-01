@@ -82,6 +82,16 @@ async fn anycast_link(
     Ok((link, port, switch))
 }
 
+/// Wait until the node knows of a listener at `path`. It refuses a push that
+/// arrives before the listener's claim does.
+async fn wait_for_listener(node: &AnycastNode, path: &str) {
+    let path = moq_net::Path::new(&format!("tenant-a/{path}")).expect("listener path");
+    let push = node.running.push.as_ref().expect("kixel enabled");
+    kio::clock::timeout(Duration::from_secs(10), push.listening(&path, false))
+        .await
+        .expect("listener claim timeout");
+}
+
 fn anycast_source(payload: &'static [u8]) -> (moq_net::track::Producer, moq_net::track::Finished) {
     let source = moq_net::broadcast::Info::new()
         .produce()
@@ -113,6 +123,7 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
             moq_net::Path::new("ingest").expect("listener path"),
         ))
         .expect("listener claim");
+    wait_for_listener(&node, "ingest").await;
 
     let mut producers = Vec::new();
     for index in 0..3 {
@@ -292,6 +303,7 @@ async fn anycast_push_buffer_bounds_pending_groups() {
             moq_net::Path::new("buffered").expect("listener path"),
         ))
         .expect("listener claim");
+    wait_for_listener(&node, "buffered").await;
     let (_producer_link, producer_port, _producer_switch) =
         anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, false))
             .await
@@ -401,6 +413,7 @@ async fn anycast_push_and_listen_grants_are_directional() {
             moq_net::Path::new("refused").expect("listener path"),
         ))
         .expect("listener claim");
+    wait_for_listener(&node, "refused").await;
     let (_publisher_link, publisher_port, _publisher_switch) =
         anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
             .await

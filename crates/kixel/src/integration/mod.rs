@@ -229,6 +229,7 @@ struct RunningNode {
     peers: moq_relay::cluster::Peers,
     tunnels: Option<moq_relay::kixel::Tunnels>,
     flows: Option<moq_relay::kixel::Flows>,
+    push: Option<moq_relay::kixel::Push>,
 }
 
 async fn start_node(config: crate::NodeConfig) -> RunningNode {
@@ -246,6 +247,7 @@ async fn start_node(config: crate::NodeConfig) -> RunningNode {
         .kixel()
         .map(moq_relay::kixel::Kixel::tunnels);
     let flows = relay.cluster().kixel().map(moq_relay::kixel::Kixel::flows);
+    let push = relay.cluster().kixel().map(moq_relay::kixel::Kixel::push);
     let proxies = crate::spawn_proxies(&config.proxy, &relay)
         .await
         .expect("start proxies");
@@ -262,6 +264,7 @@ async fn start_node(config: crate::NodeConfig) -> RunningNode {
         peers,
         tunnels,
         flows,
+        push,
     }
 }
 
