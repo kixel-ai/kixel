@@ -107,7 +107,7 @@ impl Link {
 }
 
 pub(super) struct Plan {
-    pub rules: Rules,
+    rules: Rules,
     authorities: Arc<BTreeSet<String>>,
     dials: Vec<(Peer, Option<String>)>,
 }

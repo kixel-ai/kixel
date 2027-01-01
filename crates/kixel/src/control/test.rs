@@ -114,6 +114,7 @@ impl Mesh {
 pub(super) struct Observed {
     pub(super) cluster: moq_relay::cluster::Cluster,
     pub(super) trigger: moq_relay::shutdown::Trigger,
+    pub(super) shutdown: moq_relay::shutdown::Observer,
     pub(super) public: SocketAddr,
     pub(super) bound: Vec<SocketAddr>,
 }
@@ -978,6 +979,113 @@ async fn upstreams() {
     node.stop().await;
     a.stop().await;
     b.stop().await;
+}
+
+#[tokio::test]
+async fn a_local_startup_error_cannot_undo_panel_revocations() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mesh = Mesh::new();
+            let mut client = Panel::new(mesh.clone(), "client", false).await;
+            let mut server = Panel::new(mesh, "server", false).await;
+            let dialing = client.start(&[]).await;
+            let cert = client.certificate().await;
+            server.snapshot["peers"] = json!([client.peer(&cert)]);
+            let serving = server.start(&[]).await;
+            client
+                .connect(server.addr)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+            serving.stop().await;
+
+            let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mapping = format!("{}=echo", occupied.local_addr().unwrap());
+            server.snapshot["revoked_certs"] = json!([cert["hash"]]);
+            server.events.send_replace(server.snapshot.clone());
+            let error = timeout(WAIT, server.launch(&["--dial", &mapping]).0)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(error.to_string().contains("bind dial listener"), "{error}");
+            server.server.abort();
+            let _ = (&mut server.server).await;
+            let offline = server.start(&[]).await;
+            assert!(client.connect(server.addr).await.is_err());
+            offline.stop().await;
+            dialing.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn simultaneous_toggle_and_revocation_close_links_before_drain() {
+    tokio::task::LocalSet::new()
+        .run_until(toggle_revoke())
+        .await;
+}
+
+async fn toggle_revoke() {
+    let mesh = Mesh::new();
+    let mut client = Panel::new(mesh.clone(), "client", false).await;
+    let mut server = Panel::new(mesh, "server", false).await;
+    let path = client.dir.path().join("node.toml");
+    fs::write(
+        &path,
+        format!(
+            "drain_timeout = '1m'\n{}",
+            fs::read_to_string(&path).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut dialing = client.start(&[]).await;
+    let client_cert = client.certificate().await;
+    server.snapshot["peers"] = json!([client.peer(&client_cert)]);
+    let serving = server.start(&[]).await;
+    let cert = server.certificate().await;
+    client.snapshot["peers"] = json!([server.peer(&cert)]);
+    client.apply(&mut dialing).await;
+    dialing.links(1).await;
+    let inbound = server.connect(client.addr).await.unwrap();
+    // An outstanding client keeps the old relay in GOAWAY long enough
+    // to inspect the mesh, independent of how fast the peers cooperate.
+    let mut shutdown = dialing.live.shutdown.clone();
+    assert_eq!(shutdown.drain_timeout, Duration::from_mins(1));
+    let guard = shutdown.serve();
+    client.snapshot["kixel"] = json!(false);
+    client.snapshot["revoked_certs"] = json!([cert["hash"]]);
+    client.events.send_replace(client.snapshot.clone());
+    timeout(WAIT, shutdown.started()).await.unwrap();
+    assert!(dialing.live.cluster.peers().snapshot().peers.is_empty());
+    let _ = timeout(WAIT, inbound.closed())
+        .await
+        .expect("inbound link survived the toggle");
+    assert!(server.connect(client.addr).await.is_err());
+    // A second event during the drain must reach disk before the new
+    // generation starts, without restoring the old generation's grants.
+    client.snapshot["revoked_certs"] = json!([cert["hash"], "aa".repeat(32)]);
+    client.events.send_replace(client.snapshot.clone());
+    timeout(WAIT, async {
+        loop {
+            let cached: Value =
+                serde_json::from_slice(&fs::read(client.path("snapshot.json")).unwrap()).unwrap();
+            if cached["revoked_certs"] == client.snapshot["revoked_certs"] {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("control stalled during drain");
+    drop(guard);
+    dialing.live = observe(&mut dialing.task, &mut dialing.rx).await;
+    assert!(dialing.live.cluster.kixel().is_none());
+    assert!(dialing.live.cluster.peers().snapshot().peers.is_empty());
+    dialing.stop().await;
+    serving.stop().await;
 }
 
 #[tokio::test]

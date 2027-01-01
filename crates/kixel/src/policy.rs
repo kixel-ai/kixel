@@ -22,7 +22,7 @@ fn wire_expiry(expires: Wall) -> Wall {
 #[derive(Clone)]
 pub(crate) struct Policy(Arc<Mutex<State>>);
 
-#[derive(Clone)]
+#[derive(Default)]
 pub(crate) struct Rules {
     pub keys: moq_auth::VerifyingSet,
     pub peers: Vec<PeerAdmission>,

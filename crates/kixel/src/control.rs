@@ -87,9 +87,9 @@ impl Control {
         };
         let lifetime = identity.verify(&state.key, bind.ip(), &snapshot.mesh_ca)?;
         let plan = snapshot.plan(&self.api.id)?;
+        // Local bind or mapping failures must not lose verified revocations.
+        state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
         if !snapshot.kixel && (!node.proxy.expose.is_empty() || !node.proxy.dial.is_empty()) {
-            // Preserve revocations even when local mappings forbid startup.
-            state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
             anyhow::bail!("--expose and --dial require tunnels, but control sent kixel: false");
         }
         install(&state, &identity)?;
@@ -153,14 +153,24 @@ async fn serve(
     mut stream: Option<Stream>,
     delay: Duration,
 ) -> Result<()> {
+    // Own signals across generations so SIGTERM during a rebuild cannot
+    // be mistaken for completion of the old relay's drain.
+    let mut signals = moq_relay::shutdown::Signals::new()?;
     let mut renewal = std::pin::pin!(renew(api, state, delay));
     // A generation owns its relay, admissions and dial handles. Rebuild only
     // when the relay's construction-time tunnel switch changes.
     loop {
+        if signals.pending() {
+            return Ok(());
+        }
         let enabled = snapshot.kixel;
         node.relay.kixel.enabled = Some(enabled);
         state.write("ca.pem", snapshot.mesh_ca.as_bytes())?;
-        let relay = moq_relay::Relay::load(node.relay.clone()).await?;
+        let relay = moq_relay::Relay::load(node.relay.clone())
+            .await?
+            .with_signals(false);
+        #[cfg(test)]
+        let shutdown = relay.shutdown().clone();
         let cluster = relay.cluster().clone();
         let trigger = relay.shutdown_trigger().clone();
         let proxies = if enabled {
@@ -176,29 +186,45 @@ async fn serve(
         let public = relay.quic_addr().unwrap();
         #[cfg(test)]
         let bound = proxies.bound.clone();
-        // Cluster::connect validates relay-specific restrictions. Never
-        // replace the offline policy with a target it refused.
         node.policy.replace(dials.apply(&cluster, plan)?);
-        state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
         let mut running = std::pin::pin!(crate::run_node(relay, node.policy.clone(), proxies));
+        let mut rebuild = None;
         let updates = async {
             loop {
                 #[cfg(test)]
-                if let Some(tx) = &api.observed {
+                if rebuild.is_none()
+                    && let Some(tx) = &api.observed
+                {
                     let _ = tx.send(test::Observed {
                         cluster: cluster.clone(),
                         trigger: trigger.clone(),
+                        shutdown: shutdown.clone(),
                         public,
                         bound: bound.clone(),
                     });
                 }
                 let incoming = next(api, &mut stream).await?;
                 let next_plan = incoming.plan(&api.id)?;
-                if incoming.kixel != enabled {
-                    // Enforce withdrawals before the normal GOAWAY window.
-                    node.policy.replace(next_plan.rules.clone());
+                if rebuild.is_some() || incoming.kixel != enabled {
                     state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
-                    break Ok::<_, anyhow::Error>((incoming, next_plan));
+                    if rebuild.is_none() {
+                        // The relay freezes its dial set at GOAWAY. First
+                        // revoke all inbound leases, refuse new admissions
+                        // and wait for mesh to process the dial withdrawals.
+                        node.policy.replace(Default::default());
+                        dials = Dials::default();
+                        let mut peers = cluster.peers();
+                        while let Some(current) = peers.changed().await {
+                            if current.peers.is_empty() {
+                                break;
+                            }
+                        }
+                        trigger.start();
+                    }
+                    // Continue consuming complete snapshots during drain.
+                    // Only the next generation can admit or dial again.
+                    rebuild = Some((incoming, next_plan));
+                    continue;
                 }
                 let rules = dials.apply(&cluster, next_plan)?;
                 node.policy.replace(rules);
@@ -209,16 +235,26 @@ async fn serve(
                 snapshot = incoming;
             }
         };
-        let change = tokio::select! {
-            result = &mut running => return result,
-            result = &mut renewal => result.map(|never| match never {}),
-            result = updates => result,
+        let stop: Option<Result<()>> = tokio::select! {
+            biased;
+            () = signals.recv() => Some(Ok(())),
+            result = &mut running => { result?; None },
+            result = &mut renewal => Some(result.map(|never| match never {})),
+            result = updates => Some(result),
         };
-        // Even a fatal control error must join the relay and its listeners
-        // before the supervisor can restart the node on the same address.
-        drop(dials);
-        trigger.start();
-        running.await?;
-        (snapshot, plan) = change?;
+        if let Some(result) = stop {
+            // Join listeners before the supervisor can restart on the same
+            // address. As in Relay::run, a second signal cuts the drain short.
+            trigger.start();
+            tokio::select! {
+                stopped = &mut running => stopped?,
+                () = signals.recv() => (),
+            }
+            return result;
+        }
+        let Some(change) = rebuild else {
+            return Ok(());
+        };
+        (snapshot, plan) = change;
     }
 }
