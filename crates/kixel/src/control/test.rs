@@ -17,8 +17,8 @@ use std::{
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
 };
 use time::OffsetDateTime;
@@ -53,25 +53,39 @@ fn address() -> SocketAddr {
     unused(ip)
 }
 
-// An address for a port that is at times bound by nobody, such as before the
-// node starts. A port the kernel picked could go to any other socket then, so
-// these come from below the ranges kernels pick from (32768 up on Linux, 49152
-// up on macOS). Each process starts at its own offset, so test runs side by
-// side do not probe the same ports in step.
+// An address whose port the node can bind later, or a test again after the node
+// has released it. A port the kernel picked could go to any other socket in
+// between, so these come from below the ranges kernels pick from (32768 up on
+// Linux, 49152 up on macOS). Test runs side by side take them from different
+// blocks: each process holds its block's first port until it exits.
 fn unused(ip: IpAddr) -> SocketAddr {
-    const PORTS: std::ops::Range<u32> = 10_000..30_000;
-    const STRIDE: u32 = 100;
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let start = std::process::id() % (PORTS.len() as u32 / STRIDE) * STRIDE;
+    const BLOCK: u16 = 200;
+    static PORTS: LazyLock<(UdpSocket, AtomicU16)> = LazyLock::new(|| {
+        let guard = (10_000..30_000)
+            .step_by(BLOCK.into())
+            .find_map(|port| probe(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)))
+            .expect("every block of test ports is taken");
+        let first = guard.local_addr().unwrap().port();
+        (guard, AtomicU16::new(first + 1))
+    });
+    let (guard, next) = &*PORTS;
+    let end = guard.local_addr().unwrap().port() + BLOCK;
     loop {
-        let offset = (start + NEXT.fetch_add(1, Ordering::Relaxed)) % PORTS.len() as u32;
-        let addr = SocketAddr::new(ip, (PORTS.start + offset) as u16);
-        let probe = UdpSocket::bind(addr).and_then(|_| std::net::TcpListener::bind(addr));
-        match probe {
-            Ok(_) => return addr,
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
-            Err(error) => panic!("probe {addr}: {error}"),
+        let addr = SocketAddr::new(ip, next.fetch_add(1, Ordering::Relaxed));
+        assert!(addr.port() < end, "the block of test ports is used up");
+        if probe(addr).is_some() {
+            return addr;
         }
+    }
+}
+
+// Binds the address, unless something else holds its port.
+fn probe(addr: SocketAddr) -> Option<UdpSocket> {
+    let bound = std::net::TcpListener::bind(addr).and_then(|_| UdpSocket::bind(addr));
+    match bound {
+        Ok(socket) => Some(socket),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+        Err(error) => panic!("probe {addr}: {error}"),
     }
 }
 
