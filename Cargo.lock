@@ -1286,6 +1286,7 @@ dependencies = [
  "futures-util",
  "kio",
  "kixel-net",
+ "libc",
  "moq-auth",
  "moq-net",
  "moq-relay",
@@ -1300,6 +1301,7 @@ dependencies = [
  "tracing",
  "url",
  "usage-rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

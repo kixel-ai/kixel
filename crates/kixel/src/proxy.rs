@@ -1,9 +1,12 @@
 //! TCP proxying over kixel-net tunnels.
 
 use anyhow::{Context, Result, ensure};
+use kixel_net::stream::RefuseCode;
 use moq_net::transport::poll::{RecvStream as _, SendStream as _};
-use std::{sync::Arc, time::Duration};
+use moq_relay::shutdown;
+use std::{io, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{net::TcpStream, task::JoinSet};
 
 #[derive(Clone, Debug)]
 pub(crate) struct ExposeMapping {
@@ -47,6 +50,7 @@ pub(crate) async fn proxy_tcp_to_tunnel(
                 .write(&buffer[offset..size])
                 .await
                 .map_err(|error| anyhow::anyhow!(error))?;
+            ensure!(written != 0, "TCP tunnel write made no progress");
             offset += written;
         }
     }
@@ -71,19 +75,47 @@ pub(crate) async fn proxy_tunnel_to_tcp(
     Ok(())
 }
 
+// Cancellation can drop a worker before its first poll or during either
+// copy. Only EOF in both directions makes an ordinary close unambiguous.
+pub(crate) struct ProxyTcp {
+    stream: TcpStream,
+    complete: bool,
+}
+
+impl ProxyTcp {
+    pub(crate) fn new(stream: TcpStream) -> io::Result<Self> {
+        let tcp = Self {
+            stream,
+            complete: false,
+        };
+        tcp.stream.set_nodelay(true)?;
+        Ok(tcp)
+    }
+}
+
+impl Drop for ProxyTcp {
+    fn drop(&mut self) {
+        if !self.complete
+            && let Err(error) = self.stream.set_zero_linger()
+        {
+            tracing::warn!(%error, "failed to reset TCP proxy connection");
+        }
+    }
+}
+
 pub(crate) async fn bridge_tcp_tunnel(
-    mut tcp: tokio::net::TcpStream,
+    mut tcp: ProxyTcp,
     send: kixel_net::stream::SendStream,
     recv: kixel_net::stream::RecvStream,
 ) {
-    let (read, write) = tcp.split();
+    let (read, write) = tcp.stream.split();
     let result = tokio::try_join!(
         proxy_tcp_to_tunnel(read, send),
         proxy_tunnel_to_tcp(recv, write),
     );
-    if let Err(error) = result {
-        tracing::debug!(%error, "TCP proxy stopped");
-        let _ = tcp.set_zero_linger();
+    match result {
+        Ok(_) => tcp.complete = true,
+        Err(error) => tracing::debug!(%error, "TCP proxy stopped"),
     }
 }
 
@@ -109,42 +141,51 @@ pub(crate) fn prepare_expose(
     })
 }
 
-pub(crate) async fn run_expose(runtime: ExposeRuntime) {
+// Leave half of the dialer's answer budget for the refusal to travel back.
+pub(crate) const TARGET_TIMEOUT: Duration = Duration::from_secs(PROXY_DIAL_TIMEOUT.as_secs() / 2);
+
+async fn connect_tcp(target: &str) -> io::Result<ProxyTcp> {
+    ProxyTcp::new(TcpStream::connect(target).await?)
+}
+
+async fn expose_tcp(
+    incoming: kixel_net::stream::Incoming,
+    connect: impl Future<Output = io::Result<ProxyTcp>>,
+) {
+    let tcp = match tokio::time::timeout(TARGET_TIMEOUT, connect).await {
+        Ok(Ok(tcp)) => tcp,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, path = %incoming.path(), "TCP target setup failed");
+            incoming.refuse(RefuseCode::REFUSED);
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(path = %incoming.path(), "TCP target setup timed out");
+            incoming.refuse(RefuseCode::REFUSED);
+            return;
+        }
+    };
+    let (send, recv) = incoming.accept();
+    bridge_tcp_tunnel(tcp, send, recv).await;
+}
+
+pub(crate) async fn run_expose(runtime: ExposeRuntime, workers: &mut Workers) -> Result<()> {
     let ExposeRuntime {
         acceptor,
         target,
         permits,
     } = runtime;
     loop {
+        tokio::task::consume_budget().await;
         let incoming = acceptor.accept().await;
-        let permit = match permits.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                incoming.refuse(kixel_net::stream::RefuseCode::NO_CAPACITY);
-                continue;
-            }
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            incoming.refuse(RefuseCode::NO_CAPACITY);
+            continue;
         };
         let target = target.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let _permit = permit;
-            let (send, recv) = incoming.accept();
-            let tcp = match tokio::time::timeout(
-                PROXY_DIAL_TIMEOUT,
-                tokio::net::TcpStream::connect(&target),
-            )
-            .await
-            {
-                Ok(Ok(tcp)) => tcp,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, %target, "exposed TCP target refused");
-                    return;
-                }
-                Err(_) => {
-                    tracing::warn!(%target, "exposed TCP target dial timed out");
-                    return;
-                }
-            };
-            bridge_tcp_tunnel(tcp, send, recv).await;
+            expose_tcp(incoming, connect_tcp(&target)).await;
         });
     }
 }
@@ -171,9 +212,41 @@ pub(crate) async fn prepare_dial(mapping: DialMapping) -> Result<DialRuntime> {
     })
 }
 
-pub(crate) async fn run_dial(
+fn resource_exhausted(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    return matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    );
+    #[cfg(windows)]
+    return matches!(
+        error.raw_os_error(),
+        Some(windows_sys::Win32::Networking::WinSock::WSAEMFILE)
+    );
+    #[cfg(not(any(unix, windows)))]
+    return error.kind() == io::ErrorKind::OutOfMemory;
+}
+
+async fn open_tunnel(
+    tunnels: moq_relay::kixel::Tunnels,
+    path: moq_net::Path,
+) -> Result<(kixel_net::stream::SendStream, kixel_net::stream::RecvStream)> {
+    let mut dialed = tokio::time::timeout(
+        PROXY_DIAL_TIMEOUT,
+        tunnels.dial(kixel_net::stream::Dial::new(path), None),
+    )
+    .await
+    .context("TCP tunnel dial timed out")??;
+    let recv = tokio::time::timeout(PROXY_DIAL_TIMEOUT, dialed.answer.accepted())
+        .await
+        .context("TCP tunnel answer timed out")??;
+    Ok((dialed.send, recv))
+}
+
+async fn run_dial(
     runtime: DialRuntime,
     tunnels: moq_relay::kixel::Tunnels,
+    workers: &mut Workers,
 ) -> Result<()> {
     let DialRuntime {
         listener,
@@ -186,95 +259,125 @@ pub(crate) async fn run_dial(
             Err(error)
                 if matches!(
                     error.kind(),
-                    std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::Interrupted
+                    io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::WouldBlock
                 ) =>
             {
                 tracing::warn!(%error, "transient local dial accept error");
                 continue;
             }
-            Err(error) if matches!(error.raw_os_error(), Some(23 | 24)) => {
-                tracing::warn!(%error, "local dial accept hit file descriptor limit");
+            Err(error) if resource_exhausted(&error) => {
+                tracing::warn!(%error, "local dial accept exhausted resources");
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 continue;
             }
             Err(error) => return Err(error).context("accept local dial"),
         };
-        let permit = match permits.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                tracing::warn!("local dial connection limit reached");
-                drop(tcp);
+        let tcp = match ProxyTcp::new(tcp) {
+            Ok(tcp) => tcp,
+            Err(error) => {
+                tracing::warn!(%error, "failed to configure local TCP connection");
                 continue;
             }
         };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            tracing::warn!("local dial connection limit reached");
+            continue;
+        };
         let tunnels = tunnels.clone();
         let path = path.clone();
-        tokio::spawn(async move {
+        workers.spawn(async move {
             let _permit = permit;
-            let dial = kixel_net::stream::Dial::new(path);
-            let dialed =
-                match tokio::time::timeout(PROXY_DIAL_TIMEOUT, tunnels.dial(dial, None)).await {
-                    Ok(Ok(dialed)) => dialed,
-                    Ok(Err(error)) => {
-                        tracing::warn!(%error, "TCP tunnel was refused");
-                        return;
-                    }
-                    Err(_) => {
-                        tracing::warn!("TCP tunnel dial timed out");
-                        return;
-                    }
-                };
-            let mut answer = dialed.answer;
-            let recv = match tokio::time::timeout(PROXY_DIAL_TIMEOUT, answer.accepted()).await {
-                Ok(Ok(recv)) => recv,
-                Ok(Err(error)) => {
-                    tracing::warn!(%error, "TCP tunnel answer was refused");
-                    return;
+            match open_tunnel(tunnels, path).await {
+                Ok((send, recv)) => bridge_tcp_tunnel(tcp, send, recv).await,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to open TCP tunnel");
                 }
-                Err(_) => {
-                    tracing::warn!("TCP tunnel answer timed out");
-                    return;
-                }
-            };
-            bridge_tcp_tunnel(tcp, dialed.send, recv).await;
+            }
         });
     }
 }
 
-pub(crate) async fn spawn_proxies(proxy: &ProxyConfig, relay: &moq_relay::Relay) -> Result<()> {
-    if proxy.expose.is_empty() && proxy.dial.is_empty() {
-        return Ok(());
+// A listener owns all its workers. Reap completions as new work arrives so
+// neither task handles nor shared UDP sockets outlive their mapping.
+#[derive(Default)]
+pub(crate) struct Workers(JoinSet<()>);
+
+impl Workers {
+    pub(crate) fn spawn(&mut self, work: impl Future<Output = ()> + Send + 'static) {
+        while let Some(result) = self.0.try_join_next() {
+            if let Err(error) = result {
+                tracing::error!(%error, "proxy worker failed");
+            }
+        }
+        self.0.spawn(work);
     }
-    let tunnels = relay
+}
+
+pub(crate) async fn serve(
+    mut shutdown: shutdown::Observer,
+    listen: impl AsyncFnOnce(&mut Workers) -> Result<()>,
+) -> Result<()> {
+    let mut workers = Workers::default();
+    let result = tokio::select! {
+        biased;
+        () = shutdown.started() => Ok(()),
+        result = listen(&mut workers) => result,
+    };
+    // Dropping a pending kixel-net Incoming refuses it. Join cancellation
+    // before returning so all the cloned UDP listener handles are gone.
+    workers.0.shutdown().await;
+    result
+}
+
+#[derive(Default)]
+pub(crate) struct Proxies {
+    pub(crate) tasks: JoinSet<Result<()>>,
+    #[cfg(test)]
+    pub(crate) bound: Vec<std::net::SocketAddr>,
+}
+
+pub(crate) async fn spawn_proxies(
+    proxy: &ProxyConfig,
+    relay: &moq_relay::Relay,
+) -> Result<Proxies> {
+    let mut proxies = Proxies::default();
+    if proxy.expose.is_empty() && proxy.dial.is_empty() {
+        return Ok(proxies);
+    }
+    let kixel = relay
         .cluster()
         .kixel()
-        .context("kixel tunnels are not enabled")?
-        .tunnels();
-    let flows = relay
-        .cluster()
-        .kixel()
-        .context("kixel flows are not enabled")?
-        .flows();
+        .context("kixel proxies are not enabled")?;
     for mapping in proxy.expose.clone() {
+        let shutdown = relay.shutdown().clone();
         if crate::udp::is_udp(None, &mapping.target)? {
-            crate::udp::spawn_expose(mapping, flows.clone())?;
+            crate::udp::spawn_expose(mapping, kixel.flows(), shutdown, &mut proxies)?;
         } else {
-            let runtime = prepare_expose(mapping, tunnels.clone())?;
-            tokio::spawn(async move { run_expose(runtime).await });
+            let runtime = prepare_expose(mapping, kixel.tunnels())?;
+            proxies.tasks.spawn(serve(shutdown, async move |workers| {
+                run_expose(runtime, workers).await
+            }));
         }
     }
     for mapping in proxy.dial.clone() {
+        let shutdown = relay.shutdown().clone();
         if crate::udp::is_udp(None, &mapping.bind)? {
-            crate::udp::spawn_dial(mapping, flows.clone()).await?;
+            crate::udp::spawn_dial(mapping, kixel.flows(), shutdown, &mut proxies).await?;
         } else {
             let runtime = prepare_dial(mapping).await?;
-            let tunnels = tunnels.clone();
-            tokio::spawn(async move {
-                if let Err(error) = run_dial(runtime, tunnels).await {
-                    tracing::error!(%error, "TCP dial listener stopped");
-                }
-            });
+            #[cfg(test)]
+            proxies.bound.push(runtime.listener.local_addr()?);
+            let tunnels = kixel.tunnels();
+            proxies.tasks.spawn(serve(shutdown, async move |workers| {
+                run_dial(runtime, tunnels, workers).await
+            }));
         }
     }
-    Ok(())
+    Ok(proxies)
 }
+
+#[cfg(test)]
+mod test;
