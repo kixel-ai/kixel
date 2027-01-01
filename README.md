@@ -59,7 +59,7 @@ refuses to start when it finds any other `KIXEL_*` variable, except the
 installer's `KIXEL_INSTALL_DIR`.
 
 Kubernetes injects variables such as `KIXEL_SERVICE_HOST` and `KIXEL_PORT` into
-pods that share a namespace with a Service named `kixel`. Set
+pods that share a namespace with a Service named `kixel` or `kixel-*`. Set
 `enableServiceLinks: false` in the pod spec to keep them out.
 
 ## License

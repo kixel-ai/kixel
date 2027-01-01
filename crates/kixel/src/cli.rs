@@ -160,7 +160,7 @@ impl Cli {
 impl UsageCli {
     fn into_cli(self, env_token: Option<OsString>) -> Result<Cli, String> {
         // An empty variable means unset, but the parser fills an absent flag from
-        // it. An explicitly empty flag is kept, and fails when it is read.
+        // it. Without an empty variable, an empty flag is kept and fails when read.
         let empty_env = env_token.as_ref().is_some_and(|path| path.is_empty());
         let token_file = self
             .token_file
