@@ -1,6 +1,6 @@
 { self }:
 
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, utils, ... }:
 
 let
   inherit (lib) mkEnableOption mkIf mkOption types;
@@ -10,7 +10,23 @@ let
     lib.optional (value != null) name
     ++ lib.optional (value != null) value;
 
-  command = lib.escapeShellArgs (
+  # Settings the control plane delivers. The node refuses them next to --control.
+  staticOnly = lib.filter (name: cfg.${name} != null && cfg.${name} != [ ]) [
+    "authKey"
+    "meshCA"
+    "peerCert"
+    "peerKey"
+    "tokenFile"
+    "kixel"
+    "upstreams"
+    "peers"
+    "revokedCerts"
+  ];
+
+  # Match anywhere, so that an alias such as //nix/store is caught too.
+  inStore = path: path != null && lib.hasInfix "${builtins.storeDir}/" path;
+
+  baseCommand = lib.escapeShellArgs (
     [ "${cfg.package}/bin/kixel" ]
     ++ optionalFlag "--config" cfg.configFile
     ++ optionalFlag "--listen" cfg.listen
@@ -26,6 +42,14 @@ let
     ++ lib.concatMap (peer: [ "--peer" peer ]) cfg.peers
     ++ lib.concatMap (hash: [ "--revoked-cert" hash ]) cfg.revokedCerts
     ++ lib.optional (cfg.kixel != null) "--kixel=${lib.boolToString cfg.kixel}"
+  );
+
+  # Control URLs may contain percent escapes, which systemd would expand as
+  # specifiers. %d is one: the directory holding this unit's credentials.
+  command = lib.concatStringsSep " " (
+    [ baseCommand ]
+    ++ lib.optional (cfg.control != null) (utils.escapeSystemdExecArgs [ "--control" cfg.control ])
+    ++ lib.optional (cfg.controlTokenFile != null) "--control-token-file %d/control-token"
   );
 in
 {
@@ -54,6 +78,29 @@ in
       description = "Optional systemd EnvironmentFile containing kixel secrets.";
     };
 
+    control = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "https://control.example.com/v1/projects/project/sites/site/nodes/node";
+      description = ''
+        Full kixel.ai node control URL. Requires a cluster listener on a private
+        IP address, and replaces every static peer, upstream and credential option.
+      '';
+    };
+
+    controlTokenFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "/run/secrets/kixel-control-token";
+      description = ''
+        Absolute path, outside the Nix store, of the control token. systemd reads
+        it as root and passes it to the service as a credential, so the kixel user
+        needs no access. Restart the service after replacing the token. To use
+        {option}`services.kixel.environmentFile` instead, set KIXEL_CONTROL_TOKEN
+        there; this file takes precedence.
+      '';
+    };
+
     listen = mkOption { type = types.nullOr types.str; default = null; description = "Public QUIC listener address."; };
     listenCert = mkOption { type = types.nullOr types.str; default = null; description = "Public listener certificate path."; };
     listenKey = mkOption { type = types.nullOr types.str; default = null; description = "Public listener private key path."; };
@@ -73,6 +120,11 @@ in
     assertions = [
       { assertion = cfg.configFile == null || lib.hasPrefix "/" cfg.configFile; message = "services.kixel.configFile must be an absolute path"; }
       { assertion = cfg.environmentFile == null || lib.hasPrefix "/" cfg.environmentFile; message = "services.kixel.environmentFile must be an absolute path"; }
+      { assertion = cfg.controlTokenFile == null || lib.hasPrefix "/" cfg.controlTokenFile; message = "services.kixel.controlTokenFile must be an absolute path"; }
+      { assertion = !inStore cfg.controlTokenFile; message = "services.kixel.controlTokenFile must not be in the world-readable Nix store"; }
+      { assertion = cfg.controlTokenFile == null || cfg.control != null; message = "services.kixel.controlTokenFile requires services.kixel.control"; }
+      { assertion = cfg.control == null || !inStore cfg.environmentFile; message = "services.kixel.environmentFile must not be in the world-readable Nix store with services.kixel.control"; }
+      { assertion = cfg.control == null || staticOnly == [ ]; message = "services.kixel.control conflicts with: ${lib.concatStringsSep ", " staticOnly}"; }
     ];
 
     users.groups.kixel = {};
@@ -87,13 +139,19 @@ in
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
       after = [ "network-online.target" ];
+      # The node keeps control state in $XDG_STATE_HOME/kixel, the StateDirectory.
+      environment.XDG_STATE_HOME = "/var/lib";
       serviceConfig = {
         Type = "simple";
         ExecStart = command;
         User = "kixel";
         Group = "kixel";
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
+        LoadCredential = lib.mkIf (cfg.controlTokenFile != null) [
+          "control-token:${lib.replaceStrings [ "%" ] [ "%%" ] cfg.controlTokenFile}"
+        ];
         StateDirectory = "kixel";
+        StateDirectoryMode = "0700";
         WorkingDirectory = "/var/lib/kixel";
         NoNewPrivileges = true;
         ProtectSystem = "strict";

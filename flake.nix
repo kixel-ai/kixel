@@ -12,6 +12,11 @@
         "aarch64-darwin"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
+      # Only what cargo reads, so other edits do not rebuild the Rust packages.
+      rustSource = nixpkgs.lib.fileset.toSource {
+        root = ./.;
+        fileset = nixpkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+      };
       outputHashes = {
         "kio-0.8.0" = "sha256-AOJ0wde0yiNgdEj/FWt63R8ZHCdSpGDn81iKGLJJciU=";
       };
@@ -25,7 +30,7 @@
         rustPlatform.buildRustPackage {
           pname = "kixel";
           version = (builtins.fromTOML (builtins.readFile ./crates/kixel/Cargo.toml)).package.version;
-          src = ./.;
+          src = rustSource;
           cargoLock = {
             lockFile = ./Cargo.lock;
             inherit outputHashes;
@@ -70,13 +75,16 @@
         let
           pkgs = import nixpkgs { inherit system; };
         in
-        if nixpkgs.lib.hasSuffix "-linux" system then {
-          nixos = import ./nix/test.nix {
-            inherit pkgs outputHashes;
+        if nixpkgs.lib.hasSuffix "-linux" system then import ./nix/test.nix {
+          inherit pkgs outputHashes;
+          module = self.nixosModules.default;
+          package = self.packages.${system}.kixel;
+          src = rustSource;
+          lockFile = ./Cargo.lock;
+        } // {
+          nixos-guards = import ./nix/guards.nix {
+            inherit nixpkgs pkgs;
             module = self.nixosModules.default;
-            package = self.packages.${system}.kixel;
-            src = self;
-            lockFile = ./Cargo.lock;
           };
         } else {});
     };

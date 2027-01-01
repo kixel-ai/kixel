@@ -1336,10 +1336,14 @@ name = "kixel-test-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "futures-util",
  "moq-auth",
  "moq-net",
  "moq-tokio",
+ "rcgen",
  "serde_json",
+ "time",
  "tokio",
  "url",
 ]
