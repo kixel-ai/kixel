@@ -181,14 +181,17 @@ in
           assert machine.succeed(f"sha256sum {state[0]}/key.pem") == key
 
       with subtest("a refused token stops startup despite the cache"):
+          # A node that reached the new mock would cache its new CA, and then
+          # have no usable cache to start from.
+          machine.succeed("systemctl stop kixel.service")
           machine.succeed("systemctl start mock-control.service")
           machine.wait_for_open_port(8080)
           machine.succeed("umask 377 && openssl rand -hex 32 > /run/secrets/next && mv -f /run/secrets/next /run/secrets/control-token")
           machine.succeed("cat /run/secrets/control-token >> /root/tokens && test \"$(sort -u /root/tokens | wc -l)\" = 2")
-          machine.succeed("systemctl restart kixel.service")
-          machine.wait_until_succeeds("journalctl -u kixel.service | grep -q 'refused with HTTP 401'")
-          # Before the stop below, which would end a node that kept running.
-          machine.wait_until_succeeds("journalctl -u kixel.service | grep -q 'kixel.service: Failed with result .exit-code'")
+          machine.succeed("systemctl start kixel.service")
+          # Printed as the node exits. Both waits come before the stop below,
+          # which would end a node that kept running.
+          machine.wait_until_succeeds("journalctl -u kixel.service | grep -q 'Error: control sync refused with HTTP 401'")
           machine.wait_until_succeeds("sockets=$(ss -H -lun 'sport = :4443') && test -z \"$sockets\"")
           machine.succeed("systemctl stop kixel.service")
           check_secrets()
