@@ -48,6 +48,43 @@ Decided 2026-12-31 with the maintainer (`/quest-plan`, read-only bug hunt):
   (rejected: leaving static `--peer` outbound unpinned until `--control`
   replaces it).
 
+Decided 2027-01-01 (maintainer, `/quest-run`):
+
+- **Start now against the published control API, without waiting for a live
+  staging endpoint or WAN tunnels.** ✅
+  [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) landed
+  `Peer::with_fingerprints`, the `kixel.ai` control schema is final, and the
+  contract tests use an in-process mock server, so nothing here needs the live
+  service; the live check gates
+  [release-v0-1-0.md](/quest/m1/release-v0-1-0.md) instead (rejected: waiting
+  for staging; also waiting for `[kixel]` on `kixel.ai` relays).
+- `kixel.ai` sends `kixel: false` until it enables WAN tunnels. Still implement
+  and test the live `kixel` toggle against the mock server.
+
+The pinned `moq-dev/moq` revision predates `Peer::with_fingerprints`: start by
+updating `Cargo.lock` to a `main` at or past
+[moq-dev/moq#15089](https://github.com/moq-dev/moq/pull/15089).
+
+Published API contract (bearer control token). `--control` takes the node's full
+`controlUrl` as `kixel.ai` shows it, ending in
+`/v1/projects/{pid}/sites/{sid}/nodes/{nid}`, so no flag carries an ID:
+
+- `POST /csr` takes camelCase `{ csrPem, listenPort, advertisedIp }` and returns
+  `{ certPem, meshCaPem, fingerprint, expiresAt }` (`expiresAt` is RFC 3339).
+- `GET /stream` is Server-Sent Events: each `snapshot` event's data is one
+  complete snake_case snapshot, sent on connect and on every change, with a
+  comment every 25s as a keepalive.
+- Upstream and peer entries omit `push` and `listen` for now: treat a missing
+  one as empty (none). `cert_hashes[].expires` is in Unix seconds.
+- While `kixel` is `false`, upstream `dial` and `accept` are empty, but a peer's
+  may not be. Apply none of them and log a warning instead of refusing the
+  snapshot, which would also lose its revocations. Refuse to start when local
+  `--expose` or `--dial` mappings meet `kixel: false`, naming the cause; on a
+  live change to `false`, close those proxies and warn.
+- Upstream JWTs last 15 minutes, arrive refreshed in later snapshots, and always
+  grant `publish` on `.kixel/node/<id>`.
+- `kixel.ai` refuses a CSR for an IP another live node in the site advertises.
+
 Implementation guidance:
 
 1. **Bootstrap, CSR enrollment, and cert renewal:**
@@ -78,10 +115,9 @@ Implementation guidance:
          scoped `moq-auth` `token` (`Peer::with_token`). When `kixel == true`,
          explicitly pass `Peer::with_dial`, `Peer::with_accept`,
          `Peer::with_push`, and `Peer::with_listen` (defaulting to empty =
-         none); when `kixel == false`, omit all four. A node rejects
-         contradictory non-empty `dial`, `accept`, `push`, or `listen` scopes
-         instead of silently changing transport mode or dropping scopes, so
-         `Cluster::connect` stays on standard `moq-lite`.
+         none); when `kixel == false`, omit all four so
+         `Cluster::connect` stays on standard `moq-lite`, and warn about any
+         non-empty scope it ignores (see the published contract above).
      - `peers`: local/private peer entries (no STUN), each with
        `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept, push, listen }`:
        - Authenticated mutually via `[cluster.listen]` / `[connect.tls]` mTLS
@@ -122,8 +158,6 @@ Implementation guidance:
        `peers[*].cert_hashes`. When revoking an intermediate CA hash,
        `kixel.ai` also drops affected leaves from `peers[*].cert_hashes` so
        outbound leaf pinning immediately excludes them too.
-     - `revoked_jtis` (optional): explicitly blocks revoked local client JWT
-       IDs immediately before expiry.
 3. **Live reconciliation, immediate cert revocation, and disk cache:**
    - Diff incoming upstream and peer lists cleanly: dial added peers, close
      removed outbound links immediately, and apply refreshed upstream JWTs in
@@ -177,8 +211,3 @@ Implementation guidance:
 
 Tests: Rust integration tests against an in-process mock control server
 covering all cases above, plus `just check`.
-
-## Waiting
-
-- kixel.ai: publish and deploy the node control endpoint (CSR signing under a per-site/LAN mesh CA accepting **only private IP SANs**, never DNS names, and rejecting any IP already advertised by another currently connected node in the same site/LAN; live snapshot carrying the node's own `id`, `mesh_ca`, `auth_keys`, node-wide `kixel`, per-upstream `{ url, token, root, dial, accept, push, listen }` where each uplink `token` grants `publish` for `.kixel/node/<id>` in addition to any configured publish scopes, per-peer `{ id, url, cert_hashes: [{ hash, expires }], root, dial, accept, push, listen }`, and `revoked_certs` — dropping affected leaves from `cert_hashes` on intermediate revocation), and enable `[kixel]` on `kixel.ai` relays at a coordinated wire revision for WAN tunnels. Check: endpoint schema is finalized and reachable on staging `kixel.ai`.
-- moq-dev/moq: [moq-dev/moq#14640](https://github.com/moq-dev/moq/issues/14640) lands `Peer::with_fingerprints` on `moq_relay::cluster::Peer` (supporting 1+ allowed SHA-256 leaf hashes, updating the allowed set in place on a live dial without redialing, and closing the live link immediately if and only if the server's presented leaf is no longer in the set). Check: `Peer::with_fingerprints` with in-place pin updates and immediate close on presented-leaf removal exists on `moq-dev/moq` `main`.
