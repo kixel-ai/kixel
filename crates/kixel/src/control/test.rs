@@ -874,6 +874,8 @@ async fn offline() {
     assert_eq!(fs::read(server.path("ca.pem")).unwrap(), previous_ca);
     live.close().await.unwrap();
     node.stop().await;
+    // The stopped node kept retrying, and its attempts must not count as the next one's.
+    while server.streams.try_recv().is_ok() {}
     // Restart against a well-formed snapshot addressed to a different node.
     let mut foreign = server.snapshot.clone();
     foreign["id"] = json!("another");
