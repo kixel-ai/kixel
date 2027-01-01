@@ -28,65 +28,77 @@ let
   secret = "/run/secrets/kixel";
   stored = "${builtins.storeDir}/00000000000000000000000000000000-secret";
 
-  static = {
-    authKey = secret;
-    meshCA = [ secret ];
-    peerCert = secret;
-    peerKey = secret;
-    tokenFile = secret;
-    kixel = false;
-    upstreams = [ "https://relay.example.com" ];
-    peers = [ "https://10.0.0.9:4443" ];
-    revokedCerts = [ "00" ];
+  files = [ "configFile" "controlTokenFile" "environmentFile" ];
+  each = names: case: lib.listToAttrs (map case names);
+
+  # Every place the configuration names a secret, or `tokens`, holds one.
+  secrets = {
+    "peer_key" = value: { peer_key = value; };
+    "token_file" = value: { token_file = value; };
+    "listen.tls.key" = value: { listen.tls.key = [ secret value ]; };
+    "listen.lb.forward.key" = value: { listen.lb.forward.key = value; };
+    "listen.reset.secret" = value: { listen.reset.secret = value; };
+    "cluster.listen.key" = value: { cluster.listen.key = value; };
+    "cluster.token" = value: { cluster.token = value; };
+    "connect.tls.key" = value: { connect.tls.key = value; };
+    "upstream.token_file" = value: { upstream = [ { url = "https://a"; } { token_file = value; } ]; };
+    "peer.token_file" = value: { peer = [ { token_file = value; } ]; };
+  };
+  exposures = {
+    stored = stored;
+    alias = "/${stored}";
+    path = /. + secret;
+    derivation = pkgs.hello;
+    inline = "-----BEGIN PRIVATE KEY-----";
   };
 
   cases = {
-    valid-control = {
+    valid-settings = {
       settings = {
         inherit control;
         controlTokenFile = secret;
         environmentFile = secret;
-        configFile = "/etc/kixel.toml";
-        listen = "0.0.0.0:4433";
-        listenCert = secret;
-        listenKey = secret;
-        clusterListen = "10.0.0.8:4443";
+        # Certificates and public keys may live in the store.
+        settings = lib.foldl' lib.recursiveUpdate { auth_key = stored; listen.tls.cert = stored; }
+          (map (set: set secret) (lib.attrValues secrets));
+        extraArgs = [ "--allow-non-loopback" ];
       };
       expected = [ ];
     };
-    valid-static = {
-      settings = static // { environmentFile = stored; };
+    valid-file = {
+      settings = { configFile = "/etc/kixel.toml"; };
       expected = [ ];
     };
-    token-relative = {
-      settings = { inherit control; controlTokenFile = "secret"; };
-      expected = [ "services.kixel.controlTokenFile must be an absolute path" ];
-    };
-    token-in-store = {
-      settings = { inherit control; controlTokenFile = stored; };
-      expected = [ "services.kixel.controlTokenFile must not be in the world-readable Nix store" ];
-    };
-    token-in-store-alias = {
-      settings = { inherit control; controlTokenFile = "/${stored}"; };
-      expected = [ "services.kixel.controlTokenFile must not be in the world-readable Nix store" ];
+    file-and-settings = {
+      settings = { configFile = "/etc/kixel.toml"; settings.kixel = true; };
+      expected = [ "services.kixel.configFile and services.kixel.settings are mutually exclusive" ];
     };
     token-without-control = {
       settings = { controlTokenFile = secret; };
       expected = [ "services.kixel.controlTokenFile requires services.kixel.control" ];
     };
-    environment-in-store = {
-      settings = { inherit control; environmentFile = stored; };
-      expected = [ "services.kixel.environmentFile must not be in the world-readable Nix store with services.kixel.control" ];
+    inline-tokens = {
+      settings = { settings.connect.tokens = [ "header.payload.signature" ]; };
+      expected = [ "services.kixel.settings must name secrets by absolute path outside the Nix store: connect.tokens" ];
     };
-  } // lib.mapAttrs' (name: value: lib.nameValuePair "static-${name}" {
-    settings = { inherit control; ${name} = value; };
-    expected = [ "services.kixel.control conflicts with: ${name}" ];
-  }) static;
+  } // each files (name: lib.nameValuePair "relative-${name}" {
+    settings = { inherit control; ${name} = "secret"; };
+    expected = [ "services.kixel.${name} must be an absolute path" ];
+  }) // each files (name: lib.nameValuePair "stored-${name}" {
+    settings = { inherit control; ${name} = stored; };
+    expected = [ "services.kixel.${name} must not be in the world-readable Nix store" ];
+  }) // each files (name: lib.nameValuePair "alias-${name}" {
+    settings = { inherit control; ${name} = "/${stored}"; };
+    expected = [ "services.kixel.${name} must not be in the world-readable Nix store" ];
+  }) // lib.concatMapAttrs (name: set: lib.mapAttrs' (kind: value: lib.nameValuePair "${kind}-${name}" {
+    settings = { settings = set value; };
+    expected = [ "services.kixel.settings must name secrets by absolute path outside the Nix store: ${name}" ];
+  }) exposures) secrets;
 
   mismatches = lib.filterAttrs (_: case: case.actual != case.expected)
     (lib.mapAttrs (_: case: { inherit (case) expected; actual = failures case.settings; }) cases);
 
-  valid = (evaluate cases.valid-control.settings).systemd.services.kixel.serviceConfig;
+  valid = (evaluate cases.valid-settings.settings).systemd.services.kixel.serviceConfig;
   builds = settings: (builtins.tryEval (nixpkgs.lib.nixosSystem {
     modules = [
       module
@@ -94,7 +106,7 @@ let
         nixpkgs.hostPlatform = pkgs.stdenv.hostPlatform.system;
         boot.isContainer = true;
         system.stateVersion = lib.trivial.release;
-        services.kixel = { enable = true; package = pkgs.hello; inherit control; } // settings;
+        services.kixel = { enable = true; inherit control; } // settings;
       }
     ];
   }).config.system.build.toplevel.drvPath).success;
@@ -103,8 +115,8 @@ in
 assert lib.assertMsg (mismatches == { })
   "services.kixel guards: ${builtins.toJSON mismatches}";
 # A Nix path would copy the token into the store before any assertion runs.
-assert lib.assertMsg (!(builtins.tryEval (failures { inherit control; controlTokenFile = ./guards.nix; })).success)
-  "services.kixel.controlTokenFile accepted a Nix path";
+assert lib.assertMsg (lib.all (name: !(builtins.tryEval (failures { inherit control; ${name} = /. + secret; })).success) files)
+  "services.kixel file options must refuse Nix path values";
 assert lib.assertMsg (valid.LoadCredential == [ "control-token:${secret}" ] && !builtins.hasContext (toString valid.LoadCredential))
   "services.kixel.controlTokenFile must reach systemd as a bare path";
 assert lib.assertMsg (builds { controlTokenFile = secret; } && !builds { controlTokenFile = stored; })

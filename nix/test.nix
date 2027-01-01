@@ -28,12 +28,13 @@ in
           enable = true;
           inherit package;
           configFile = "/etc/kixel-test.toml";
-          authKey = "/etc/kixel-public.jwk";
         };
 
         systemd.services.kixel.wantedBy = lib.mkForce [ ];
 
         environment.etc."kixel-test.toml".text = ''
+          auth_key = "/etc/kixel-public.jwk"
+
           [listen]
           bind = "127.0.0.1:4443"
 
@@ -75,12 +76,17 @@ in
         services.kixel = {
           enable = true;
           inherit package;
-          configFile = "/etc/kixel-test.toml";
-          listen = "127.0.0.1:4443";
-          listenCert = "/etc/kixel-cert.pem";
-          listenKey = "/etc/kixel-key.pem";
-          # Enrollment needs a private address, here the test VLAN's.
-          clusterListen = "192.168.1.1:4445";
+          settings = {
+            # Enrollment needs a private address, here the test VLAN's.
+            cluster_listen = "192.168.1.1:4445";
+            listen = {
+              bind = "127.0.0.1:4443";
+              tls.cert = "/etc/kixel-cert.pem";
+              tls.key = "/etc/kixel-key.pem";
+              tcp.bind = "127.0.0.1:4444";
+              tcp.tls = false;
+            };
+          };
           # The escape must survive systemd's specifier expansion.
           control = "http://127.0.0.1:8080/v1/projects/a%20project/sites/site/nodes/node";
           controlTokenFile = "/run/secrets/control-token";
@@ -90,12 +96,6 @@ in
 
         systemd.services.mock-control.serviceConfig.ExecStart =
           "${testClient}/bin/kixel-test-client control 127.0.0.1:8080 /run/secrets/control-token /etc/kixel-public.jwk";
-
-        environment.etc."kixel-test.toml".text = ''
-          [listen.tcp]
-          bind = "127.0.0.1:4444"
-          tls = false
-        '';
 
         environment.systemPackages = [ pkgs.iproute2 pkgs.openssl testClient ];
         virtualisation.graphics = false;

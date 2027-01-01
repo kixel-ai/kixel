@@ -5,52 +5,45 @@
 let
   inherit (lib) mkEnableOption mkIf mkOption types;
   cfg = config.services.kixel;
-
-  optionalFlag = name: value:
-    lib.optional (value != null) name
-    ++ lib.optional (value != null) value;
-
-  # Settings the control plane delivers. The node refuses them next to --control.
-  staticOnly = lib.filter (name: cfg.${name} != null && cfg.${name} != [ ]) [
-    "authKey"
-    "meshCA"
-    "peerCert"
-    "peerKey"
-    "tokenFile"
-    "kixel"
-    "upstreams"
-    "peers"
-    "revokedCerts"
-  ];
+  toml = pkgs.formats.toml { };
 
   # Match anywhere, so that an alias such as //nix/store is caught too.
-  inStore = path: path != null && lib.hasInfix "${builtins.storeDir}/" path;
+  outsideStore = path: !lib.hasInfix "${builtins.storeDir}/" path;
 
-  baseCommand = lib.escapeShellArgs (
+  # `settings` is rendered into the world-readable store, so its secrets must
+  # stay in files that are not. `tokens` holds credentials inline: no value fits.
+  secretNames = [ "key" "peer_key" "secret" "token" "token_file" "tokens" ];
+  exposedSecrets = path: value:
+    if lib.isList value then lib.concatMap (exposedSecrets path) value
+    else if lib.isAttrs value && !lib.isDerivation value then
+      lib.concatLists (lib.mapAttrsToList (name: exposedSecrets (path ++ [ name ])) value)
+    else
+      lib.optional
+        (lib.elem (lib.last path) secretNames
+          && !(lib.isString value && lib.hasPrefix "/" value && outsideStore value))
+        (lib.concatStringsSep "." path);
+  exposed = lib.unique (exposedSecrets [ ] cfg.settings);
+
+  configFile =
+    if cfg.settings != { } then toml.generate "kixel.toml" cfg.settings else cfg.configFile;
+
+  command = utils.escapeSystemdExecArgs (
     [ "${cfg.package}/bin/kixel" ]
-    ++ optionalFlag "--config" cfg.configFile
-    ++ optionalFlag "--listen" cfg.listen
-    ++ optionalFlag "--listen-cert" cfg.listenCert
-    ++ optionalFlag "--listen-key" cfg.listenKey
-    ++ optionalFlag "--cluster-listen" cfg.clusterListen
-    ++ optionalFlag "--auth-key" cfg.authKey
-    ++ lib.concatMap (path: [ "--mesh-ca" path ]) cfg.meshCA
-    ++ optionalFlag "--peer-cert" cfg.peerCert
-    ++ optionalFlag "--peer-key" cfg.peerKey
-    ++ optionalFlag "--token-file" cfg.tokenFile
-    ++ lib.concatMap (url: [ "--upstream" url ]) cfg.upstreams
-    ++ lib.concatMap (peer: [ "--peer" peer ]) cfg.peers
-    ++ lib.concatMap (hash: [ "--revoked-cert" hash ]) cfg.revokedCerts
-    ++ lib.optional (cfg.kixel != null) "--kixel=${lib.boolToString cfg.kixel}"
+    ++ lib.optionals (configFile != null) [ "--config" configFile ]
+    ++ lib.optionals (cfg.control != null) [ "--control" cfg.control ]
+    ++ lib.optionals (cfg.controlTokenFile != null) [
+      "--control-token-file"
+      "/run/credentials/kixel.service/control-token"
+    ]
+    ++ cfg.extraArgs
   );
 
-  # Control URLs may contain percent escapes, which systemd would expand as
-  # specifiers. %d is one: the directory holding this unit's credentials.
-  command = lib.concatStringsSep " " (
-    [ baseCommand ]
-    ++ lib.optional (cfg.control != null) (utils.escapeSystemdExecArgs [ "--control" cfg.control ])
-    ++ lib.optional (cfg.controlTokenFile != null) "--control-token-file %d/control-token"
-  );
+  # These are strings on purpose. Nix path values are copied into the store.
+  file = description: mkOption {
+    type = types.nullOr types.str;
+    default = null;
+    description = "${description} Must be an absolute path outside the Nix store.";
+  };
 in
 {
   options.services.kixel = {
@@ -58,73 +51,68 @@ in
 
     package = mkOption {
       type = types.package;
-      default = self.packages.${pkgs.system}.kixel;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.kixel;
       defaultText = lib.literalExpression "self.packages.\${system}.kixel";
       description = "The kixel package to run.";
     };
 
-    # These are strings on purpose. Nix path values are copied into the Nix
-    # store, which is unsuitable for configuration that refers to private keys
-    # or token files managed outside of Nix.
-    configFile = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-      description = "Optional absolute path to the kixel TOML configuration file.";
+    settings = mkOption {
+      inherit (toml) type;
+      default = { };
+      example = lib.literalExpression ''
+        {
+          cluster_listen = "10.0.0.8:4443";
+          listen.bind = "0.0.0.0:4433";
+          listen.tls.cert = "/run/secrets/kixel-public.pem";
+          listen.tls.key = "/run/secrets/kixel-public.key";
+        }
+      '';
+      description = ''
+        kixel TOML configuration. It is rendered into the world-readable Nix
+        store, so name secrets by absolute path and keep the files outside it.
+      '';
     };
 
-    environmentFile = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-      description = "Optional systemd EnvironmentFile containing kixel secrets.";
-    };
+    configFile = file ''
+      TOML configuration managed outside Nix, instead of
+      {option}`services.kixel.settings`.
+    '';
 
     control = mkOption {
       type = types.nullOr types.str;
       default = null;
       example = "https://control.example.com/v1/projects/project/sites/site/nodes/node";
       description = ''
-        Full kixel.ai node control URL. Requires a cluster listener on a private
-        IP address, and replaces every static peer, upstream and credential option.
+        Full kixel.ai node control URL. Requires `cluster_listen` on a private IP
+        address. The node refuses static peers, upstreams and credentials with it.
       '';
     };
 
-    controlTokenFile = mkOption {
-      type = types.nullOr types.str;
-      default = null;
-      example = "/run/secrets/kixel-control-token";
-      description = ''
-        Absolute path, outside the Nix store, of the control token. systemd reads
-        it as root and passes it to the service as a credential, so the kixel user
-        needs no access. Restart the service after replacing the token. To use
-        {option}`services.kixel.environmentFile` instead, set KIXEL_CONTROL_TOKEN
-        there; this file takes precedence.
-      '';
-    };
+    controlTokenFile = file ''
+      File holding the control token. systemd reads it as root and passes it to
+      the service as a credential, so the kixel user needs no access. Restart the
+      service after replacing it. Takes precedence over KIXEL_CONTROL_TOKEN in
+      {option}`services.kixel.environmentFile`.
+    '';
 
-    listen = mkOption { type = types.nullOr types.str; default = null; description = "Public QUIC listener address."; };
-    listenCert = mkOption { type = types.nullOr types.str; default = null; description = "Public listener certificate path."; };
-    listenKey = mkOption { type = types.nullOr types.str; default = null; description = "Public listener private key path."; };
-    clusterListen = mkOption { type = types.nullOr types.str; default = null; description = "Dedicated cluster QUIC listener address."; };
-    authKey = mkOption { type = types.nullOr types.str; default = null; description = "JWT verification key path."; };
-    meshCA = mkOption { type = types.listOf types.str; default = []; description = "Mesh CA certificate paths."; };
-    peerCert = mkOption { type = types.nullOr types.str; default = null; description = "Mesh peer certificate path."; };
-    peerKey = mkOption { type = types.nullOr types.str; default = null; description = "Mesh peer private key path."; };
-    tokenFile = mkOption { type = types.nullOr types.str; default = null; description = "JWT token file path for upstream links."; };
-    kixel = mkOption { type = types.nullOr types.bool; default = null; description = "Enable kixel-00-wip links."; };
-    upstreams = mkOption { type = types.listOf types.str; default = []; description = "Static upstream URLs."; };
-    peers = mkOption { type = types.listOf types.str; default = []; description = "Static mTLS peer URLs, optionally with cert=HASH."; };
-    revokedCerts = mkOption { type = types.listOf types.str; default = []; description = "Revoked mesh certificate SHA-256 hashes."; };
+    environmentFile = file "systemd EnvironmentFile containing kixel secrets.";
+
+    extraArgs = mkOption {
+      type = types.listOf types.str;
+      default = [ ];
+      example = [ "--expose" "robots/ssh=127.0.0.1:22" ];
+      description = "Further command-line arguments. Every local user can read them.";
+    };
   };
 
   config = mkIf cfg.enable {
-    assertions = [
-      { assertion = cfg.configFile == null || lib.hasPrefix "/" cfg.configFile; message = "services.kixel.configFile must be an absolute path"; }
-      { assertion = cfg.environmentFile == null || lib.hasPrefix "/" cfg.environmentFile; message = "services.kixel.environmentFile must be an absolute path"; }
-      { assertion = cfg.controlTokenFile == null || lib.hasPrefix "/" cfg.controlTokenFile; message = "services.kixel.controlTokenFile must be an absolute path"; }
-      { assertion = !inStore cfg.controlTokenFile; message = "services.kixel.controlTokenFile must not be in the world-readable Nix store"; }
+    assertions = lib.concatMap (name: [
+      { assertion = cfg.${name} == null || lib.hasPrefix "/" cfg.${name}; message = "services.kixel.${name} must be an absolute path"; }
+      { assertion = cfg.${name} == null || outsideStore cfg.${name}; message = "services.kixel.${name} must not be in the world-readable Nix store"; }
+    ]) [ "configFile" "controlTokenFile" "environmentFile" ] ++ [
+      { assertion = cfg.configFile == null || cfg.settings == { }; message = "services.kixel.configFile and services.kixel.settings are mutually exclusive"; }
       { assertion = cfg.controlTokenFile == null || cfg.control != null; message = "services.kixel.controlTokenFile requires services.kixel.control"; }
-      { assertion = cfg.control == null || !inStore cfg.environmentFile; message = "services.kixel.environmentFile must not be in the world-readable Nix store with services.kixel.control"; }
-      { assertion = cfg.control == null || staticOnly == [ ]; message = "services.kixel.control conflicts with: ${lib.concatStringsSep ", " staticOnly}"; }
+      { assertion = exposed == [ ]; message = "services.kixel.settings must name secrets by absolute path outside the Nix store: ${lib.concatStringsSep ", " exposed}"; }
     ];
 
     users.groups.kixel = {};
@@ -147,6 +135,7 @@ in
         User = "kixel";
         Group = "kixel";
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) cfg.environmentFile;
+        # systemd expands specifiers in this path.
         LoadCredential = lib.mkIf (cfg.controlTokenFile != null) [
           "control-token:${lib.replaceStrings [ "%" ] [ "%%" ] cfg.controlTokenFile}"
         ];

@@ -60,18 +60,24 @@ services.kixel = {
   enable = true;
   control = "https://<control-host>/v1/projects/<project>/sites/<site>/nodes/<node>";
   controlTokenFile = "/run/secrets/kixel-control-token";
-  clusterListen = "10.0.0.8:4443";
-  listen = "0.0.0.0:4433";
-  listenCert = "/run/secrets/kixel-public.pem";
-  listenKey = "/run/secrets/kixel-public.key";
+  settings = {
+    cluster_listen = "10.0.0.8:4443";
+    listen.bind = "0.0.0.0:4433";
+    listen.tls.cert = "/run/secrets/kixel-public.pem";
+    listen.tls.key = "/run/secrets/kixel-public.key";
+  };
 };
 ```
 
-Keep the token outside the Nix store. systemd reads it as root, so the `kixel`
-user needs no access to the file. Restart the service after replacing it. An
-`environmentFile` that sets `KIXEL_CONTROL_TOKEN` also works. The `kixel` user
-must be able to read the public certificate and key. Node state stays in
-`/var/lib/kixel`, which only that user can read.
+`settings` holds any TOML option and is rendered into the world-readable Nix
+store. Name secrets there by absolute path outside the store. To manage the
+TOML yourself, set `configFile` instead. `extraArgs` adds command-line flags.
+
+systemd reads `controlTokenFile` as root, so the `kixel` user needs no access
+to it. Restart the service after replacing it. An `environmentFile` that sets
+`KIXEL_CONTROL_TOKEN` also works. The `kixel` user must be able to read every
+file named in `settings`. Node state stays in `/var/lib/kixel`, which only that
+user can read.
 
 ## License
 
