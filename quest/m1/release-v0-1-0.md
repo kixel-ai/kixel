@@ -30,11 +30,9 @@ Decided 2027-01-01 (maintainer, `/quest-run`):
   `kixel.ai/install` downloads from GitHub Releases, so both earlier waits are
   cleared.
 
-The signing secret cannot be read back, and today only an install after
-publishing would show that it does not match the installer's key. First land a
-`release.yml` step that verifies `SHA256SUMS.sig` with the public key in
-`https://kixel.ai/install` before anything is pushed or released, failing the job
-on a mismatch or a missing key.
+The signing secret cannot be read back, so `release.yml` verifies
+`SHA256SUMS.sig` with the public keys in `https://kixel.ai/install` before
+anything is pushed or released. A mismatch or a missing key fails the job.
 
 Release procedure:
 
