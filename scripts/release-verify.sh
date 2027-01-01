@@ -1,5 +1,9 @@
 #!/bin/sh
 # Verify a signed release against the release public keys committed in this repo.
+#
+# scripts/release-signing.pub must mirror the keys https://kixel.ai/install
+# trusts, which nothing here checks. To rotate, add the new key to the installer
+# first, then to that file, then replace the RELEASE_SIGNING_KEY secret.
 set -eu
 
 die() {
