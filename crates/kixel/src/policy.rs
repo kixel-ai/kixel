@@ -104,24 +104,19 @@ impl Policy {
         peer_id: Option<&str>,
         chain_hash: Option<&str>,
         expires: Wall,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<()> {
         let hash = chain_hash.map(normalize_hash).transpose()?;
         let mut state = self.0.lock().expect("policy poisoned");
-        let mut updated = 0;
         state.active.retain_mut(|lease| {
-            let matches = lease.matches(peer_id, hash.as_deref());
-            if matches {
+            if lease.matches(peer_id, hash.as_deref()) {
                 lease.grant.expires = Some(wire_expiry(expires));
+                // Closed leases ignore updates. A wake can also synchronously
+                // close this or another session, so prune after each update.
                 lease.producer.update(lease.grant.clone());
             }
-            // Producer::update ignores closed leases. Sample liveness *after*
-            // the update: closure is irreversible, so every surviving match
-            // has the new grant even if a consumer disconnected mid-scan.
-            let live = lease.is_live();
-            updated += usize::from(matches && live);
-            live
+            lease.is_live()
         });
-        Ok(updated)
+        Ok(())
     }
 
     /// Remove the peer or deny the chain hash before releasing any matching

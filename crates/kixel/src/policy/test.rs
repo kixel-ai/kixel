@@ -55,12 +55,9 @@ fn overlapping_leases_renew_and_revoke_only_live_matches() {
             .is_err()
     );
     assert_eq!(first.grant().expires, None);
-    assert_eq!(
-        controller
-            .renew_matching(Some("edge-a"), None, expires)
-            .unwrap(),
-        2
-    );
+    controller
+        .renew_matching(Some("edge-a"), None, expires)
+        .unwrap();
     assert_eq!(first.grant().expires, Some(expires));
     assert_eq!(second.grant().expires, Some(expires));
     assert_eq!(unrelated.grant().expires, None);
@@ -79,29 +76,27 @@ fn overlapping_leases_renew_and_revoke_only_live_matches() {
     assert!(unrelated.poll_closed(&kio::Waiter::noop()).is_pending());
     assert!(policy.admit(&request).is_err());
     assert_eq!(controller.revoke_matching(None, Some(&issuer)).unwrap(), 0);
-    assert_eq!(
-        controller
-            .renew_matching(None, Some(&issuer), expires)
-            .unwrap(),
-        0
-    );
+    controller
+        .renew_matching(None, Some(&issuer), expires)
+        .unwrap();
+    assert_eq!(unrelated.grant().expires, None);
     assert_eq!(controller.revoke_matching(Some("edge-b"), None).unwrap(), 1);
     assert!(policy.admit(&tls_request(&other, &[])).is_err());
 }
 
-#[test]
-fn renewing_one_session_can_race_the_next_sessions_disconnect() {
-    // Run the disconnect synchronously when the first update wakes its
-    // consumer. This places it after the initial scan but before update two.
-    struct Disconnect(Consumer);
-    impl std::task::Wake for Disconnect {
-        fn wake(self: Arc<Self>) {
-            self.0
-                .clone()
-                .close(Reason::Dropped, moq_auth::Bytes::default());
-        }
-    }
+// Close a session synchronously from the wake triggered by an update.
+struct Disconnect(Consumer);
 
+impl std::task::Wake for Disconnect {
+    fn wake(self: Arc<Self>) {
+        self.0
+            .clone()
+            .close(Reason::Dropped, moq_auth::Bytes::default());
+    }
+}
+
+#[test]
+fn renewal_prunes_a_session_closed_before_its_update() {
     let leaf = "ab".repeat(32);
     let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
     let request = tls_request(&leaf, &[]);
@@ -110,13 +105,27 @@ fn renewing_one_session_can_race_the_next_sessions_disconnect() {
     let waiter = kio::Waiter::new(Arc::new(Disconnect(second.clone())).into());
     assert!(first.poll_changed(&waiter).is_pending());
     let expires = Wall::from_unix_secs(2_000_000_000);
-    let updated = policy
+    policy
         .renew_matching(Some("edge-a"), None, expires)
         .unwrap();
     assert_eq!(first.grant().expires, Some(expires));
     assert!(second.poll_closed(&kio::Waiter::noop()).is_ready());
     assert_eq!(second.grant().expires, None);
-    assert_eq!(updated, 1);
+    assert_eq!(policy.0.lock().unwrap().active.len(), 1);
+}
+
+#[test]
+fn renewal_prunes_a_session_that_closes_on_its_own_update() {
+    let leaf = "ab".repeat(32);
+    let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
+    let mut consumer = policy.admit(&tls_request(&leaf, &[])).unwrap();
+    let waiter = kio::Waiter::new(Arc::new(Disconnect(consumer.clone())).into());
+    assert!(consumer.poll_changed(&waiter).is_pending());
+    let expires = Wall::from_unix_secs(2_000_000_000);
+    policy.renew_matching(None, Some(&leaf), expires).unwrap();
+    assert_eq!(consumer.grant().expires, Some(expires));
+    assert!(consumer.poll_closed(&kio::Waiter::noop()).is_ready());
+    assert!(policy.0.lock().unwrap().active.is_empty());
 }
 
 proptest! {
