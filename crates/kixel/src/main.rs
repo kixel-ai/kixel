@@ -40,13 +40,35 @@ async fn main() -> Result<()> {
         proxy,
     } = cli.resolve()?;
     relay.log.init()?;
-    let mut relay = moq_relay::Relay::load(relay).await?;
-    spawn_proxies(&proxy, &relay).await?;
+    let relay = moq_relay::Relay::load(relay).await?;
+    let proxies = spawn_proxies(&proxy, &relay).await?;
+    run_node(relay, policy, proxies).await
+}
+
+async fn run_node(
+    mut relay: moq_relay::Relay,
+    policy: policy::Policy,
+    proxies: proxy::Proxies,
+) -> Result<()> {
+    let mut tasks = proxies.tasks;
+    let trigger = relay.shutdown_trigger().clone();
     let admissions = relay
         .admissions()
         .context("kixel relay did not expose embedded admissions")?;
-    tokio::spawn(admit_loop(admissions, policy));
-    relay.run().await
+    tasks.spawn(async move {
+        admit_loop(admissions, policy).await;
+        Ok(())
+    });
+    tasks.spawn(relay.run());
+    let mut result = Ok(());
+    // Every task is node-scoped. Any exit (including a panic) starts the
+    // same idempotent drain, and we keep joining through the first failure.
+    while let Some(joined) = tasks.join_next().await {
+        trigger.start();
+        let next = joined.context("node task failed").and_then(|result| result);
+        result = result.and(next);
+    }
+    result
 }
 
 #[cfg(test)]

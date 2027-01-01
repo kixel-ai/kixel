@@ -1,14 +1,6 @@
 //! Explicit UDP proxying over kixel-net datagram flows.
 
-use std::{
-    collections::HashMap,
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use tokio::{
@@ -17,132 +9,232 @@ use tokio::{
     time::{self, Instant},
 };
 
-use crate::proxy::{DialMapping, ExposeMapping, PROXY_DIAL_TIMEOUT};
+use crate::proxy::{
+    DialMapping, ExposeMapping, PROXY_DIAL_TIMEOUT, Proxies, TARGET_TIMEOUT, Workers, serve,
+};
+use kixel_net::stream::RefuseCode;
+use moq_relay::shutdown;
 
-const UDP_MAX_SESSIONS: usize = 128;
+pub(crate) const UDP_MAX_SESSIONS: usize = 128;
 const UDP_SESSION_QUEUE: usize = 64;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // IPv4/IPv6 UDP's maximum payload. QUIC datagram paths are commonly smaller,
 // and kixel-net applies the current path limit when it drains each flow.
 const UDP_MAX_PACKET: usize = 65_507;
 
-struct Session {
-    send: mpsc::Sender<Vec<u8>>,
-    closed: Arc<AtomicBool>,
+#[derive(Default)]
+struct Sessions {
+    entries: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
 }
 
-struct Sessions {
-    entries: HashMap<SocketAddr, Session>,
+impl Sessions {
+    fn retain_open(&mut self) {
+        self.entries.retain(|_, send| !send.is_closed());
+    }
+
+    /// Returns a new session only when this packet must start a flow.
+    fn dispatch(
+        &mut self,
+        client: SocketAddr,
+        mut packet: Vec<u8>,
+    ) -> Option<(Vec<u8>, mpsc::Receiver<Vec<u8>>)> {
+        use mpsc::error::TrySendError;
+        if let Some(send) = self.entries.get(&client) {
+            match send.try_send(packet) {
+                Ok(()) => return None,
+                Err(TrySendError::Full(_)) => {
+                    tracing::warn!(%client, "dropping UDP packet for a full proxy session queue");
+                    return None;
+                }
+                Err(TrySendError::Closed(unsent)) => {
+                    self.entries.remove(&client);
+                    packet = unsent;
+                }
+            }
+        }
+        if self.entries.len() >= UDP_MAX_SESSIONS {
+            self.retain_open();
+            if self.entries.len() >= UDP_MAX_SESSIONS {
+                tracing::warn!(%client, limit = UDP_MAX_SESSIONS, "dropping UDP packet at session limit");
+                return None;
+            }
+        }
+        let (send, receive) = mpsc::channel(UDP_SESSION_QUEUE);
+        self.entries.insert(client, send);
+        Some((packet, receive))
+    }
+}
+
+fn transient_packet(error: &io::Error) -> bool {
+    // EMSGSIZE has no portable stable ErrorKind.
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EMSGSIZE) {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) {
+        return true;
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+    )
 }
 
 struct TargetSocket {
     socket: UdpSocket,
-    addresses: Vec<SocketAddr>,
-    current: usize,
+    remaining: std::vec::IntoIter<SocketAddr>,
     replied: bool,
 }
 
+enum PacketAction {
+    Retry,
+    Drop,
+    End,
+}
+
 impl TargetSocket {
-    async fn reconnect_next(&mut self) -> Result<bool> {
-        if self.replied || self.addresses.len() < 2 {
-            return Ok(false);
-        }
-        for offset in 1..self.addresses.len() {
-            let next = (self.current + offset) % self.addresses.len();
-            let address = self.addresses[next];
+    async fn connect(addresses: impl Iterator<Item = SocketAddr>) -> Result<Self> {
+        let mut seen = std::collections::HashSet::new();
+        let mut remaining = addresses
+            .filter(|addr| seen.insert(*addr))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let socket = Self::next_socket(&mut remaining).await?;
+        Ok(Self {
+            socket,
+            remaining,
+            replied: false,
+        })
+    }
+
+    async fn next_socket(remaining: &mut std::vec::IntoIter<SocketAddr>) -> Result<UdpSocket> {
+        let mut last_error = None;
+        for address in remaining {
             let bind = if address.is_ipv6() {
                 "[::]:0"
             } else {
                 "0.0.0.0:0"
             };
-            let socket = match UdpSocket::bind(bind).await {
-                Ok(socket) => socket,
-                Err(error) => {
-                    tracing::warn!(%error, %address, "bind UDP expose fallback socket failed");
-                    continue;
-                }
+            let connect = async {
+                let socket = UdpSocket::bind(bind).await?;
+                socket.connect(address).await?;
+                io::Result::Ok(socket)
             };
-            match socket.connect(address).await {
-                Ok(()) => {
-                    self.socket = socket;
-                    self.current = next;
-                    return Ok(true);
-                }
-                Err(error) => {
-                    tracing::warn!(%error, %address, "connect UDP expose fallback target failed");
-                }
+            match connect.await {
+                Ok(socket) => return Ok(socket),
+                Err(error) => last_error = Some(error),
             }
         }
-        Ok(false)
+        Err(last_error
+            .unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "no UDP target addresses")
+            })
+            .into())
+    }
+
+    async fn on_error(&mut self, error: io::Error) -> Result<PacketAction> {
+        if !self.replied
+            && matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+            )
+        {
+            if self.remaining.len() == 0 {
+                return Ok(PacketAction::End);
+            }
+            self.socket = Self::next_socket(&mut self.remaining).await?;
+            return Ok(PacketAction::Retry);
+        }
+        if transient_packet(&error) {
+            tracing::debug!(%error, "dropping UDP target packet");
+            return Ok(PacketAction::Drop);
+        }
+        Err(error.into())
+    }
+
+    // Both initial sends and ICMP-triggered replays use the same error path.
+    async fn send(&mut self, packet: &[u8]) -> Result<bool> {
+        while let Err(error) = self.socket.send(packet).await {
+            match self.on_error(error).await? {
+                PacketAction::Retry => continue,
+                PacketAction::End => return Ok(false),
+                PacketAction::Drop => break,
+            }
+        }
+        Ok(true)
     }
 }
 
-impl Sessions {
-    fn new() -> Self {
-        Self {
-            entries: HashMap::new(),
-        }
-    }
-
-    fn retain_open(&mut self) {
-        self.entries
-            .retain(|_, session| !session.closed.load(Ordering::Acquire));
-    }
-
-    fn get(&self, client: &SocketAddr) -> Option<&Session> {
-        self.entries.get(client)
-    }
-
-    fn insert(&mut self, client: SocketAddr, session: Session) -> bool {
-        if self.entries.len() >= UDP_MAX_SESSIONS {
-            return false;
-        }
-        self.entries.insert(client, session);
-        true
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
+async fn connect_target(target: &str) -> Result<TargetSocket> {
+    let addresses = tokio::net::lookup_host(target)
+        .await
+        .context("resolve UDP expose target")?;
+    TargetSocket::connect(addresses).await
 }
 
-/// Start an exposed UDP target. Every accepted flow gets its own connected
-/// local socket, so packets cannot cross between independent flows.
-pub(crate) fn spawn_expose(mapping: ExposeMapping, flows: moq_relay::kixel::Flows) -> Result<()> {
+pub(crate) fn spawn_expose(
+    mapping: ExposeMapping,
+    flows: moq_relay::kixel::Flows,
+    shutdown: shutdown::Observer,
+    proxies: &mut Proxies,
+) -> Result<()> {
     let path = mapping.path;
     let target = mapping.target;
     let acceptor = flows
         .accept(kixel_net::stream::Claim::new(path))
         .context("claim exposed UDP path")?;
-    tokio::spawn(async move {
+    let permits = Arc::new(tokio::sync::Semaphore::new(UDP_MAX_SESSIONS));
+    proxies.tasks.spawn(serve(shutdown, async move |workers| {
         loop {
+            tokio::task::consume_budget().await;
             let incoming = acceptor.accept().await;
             if incoming.protocol() != "udp" {
-                tracing::warn!(protocol = %incoming.protocol(), "refusing non-UDP flow on UDP expose");
-                incoming.refuse(kixel_net::stream::RefuseCode::UNSUPPORTED_PROTOCOL);
+                incoming.refuse(RefuseCode::UNSUPPORTED_PROTOCOL);
                 continue;
             }
-            let flow = incoming.accept();
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                incoming.refuse(RefuseCode::NO_CAPACITY);
+                continue;
+            };
             let target = target.clone();
-            tokio::spawn(async move {
-                if let Err(error) = run_expose_flow(flow, &target).await {
+            workers.spawn(async move {
+                let _permit = permit;
+                if let Err(error) = expose_udp(incoming, connect_target(&target)).await {
                     tracing::warn!(%error, %target, "UDP expose flow stopped");
                 }
             });
         }
-    });
+    }));
     Ok(())
 }
 
-async fn run_expose_flow(flow: kixel_net::datagram::Flow, target: &str) -> Result<()> {
-    let mut target = tokio::time::timeout(PROXY_DIAL_TIMEOUT, connect_target(target))
+async fn expose_udp(
+    incoming: kixel_net::datagram::Incoming,
+    connect: impl Future<Output = Result<TargetSocket>>,
+) -> Result<()> {
+    match time::timeout(TARGET_TIMEOUT, connect)
         .await
-        .context("UDP expose target connect timed out")??;
+        .context("UDP target setup timed out")
+        .and_then(|result| result)
+    {
+        Ok(target) => run_expose_flow(incoming.accept(), target).await,
+        Err(error) => {
+            incoming.refuse(RefuseCode::REFUSED);
+            Err(error)
+        }
+    }
+}
+
+async fn run_expose_flow(flow: kixel_net::datagram::Flow, mut target: TargetSocket) -> Result<()> {
     let mut packet = vec![0; UDP_MAX_PACKET];
     let mut idle = std::pin::pin!(time::sleep(UDP_IDLE_TIMEOUT));
     let mut pending = None;
-    let mut fallback_attempts = 0;
     loop {
         tokio::select! {
             received = kio::wait(|waiter| flow.poll_recv(waiter)) => {
@@ -151,50 +243,27 @@ async fn run_expose_flow(flow: kixel_net::datagram::Flow, target: &str) -> Resul
                     tracing::warn!(size = received.len(), max = UDP_MAX_PACKET, "dropping oversized UDP datagram from kixel");
                     continue;
                 }
-                pending = Some(received.to_vec());
-                fallback_attempts = 0;
-                loop {
-                    match target.socket.send(&received).await {
-                        Ok(_) => break,
-                        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                            let can_fallback =
-                                fallback_attempts < target.addresses.len().saturating_sub(1);
-                            if can_fallback {
-                                fallback_attempts += 1;
-                            }
-                            if can_fallback && target.reconnect_next().await? {
-                                continue;
-                            }
-                            tracing::warn!(%error, "UDP expose target refused a packet");
-                            break;
-                        }
-                        Err(error) => return Err(error).context("send UDP packet to exposed target"),
-                    }
-                }
+                if !target.send(&received).await? { return Ok(()); }
+                if !target.replied { pending = Some(received); }
                 idle.as_mut().reset(Instant::now() + UDP_IDLE_TIMEOUT);
             }
-            received = target.socket.recv_from(&mut packet) => {
+            received = target.socket.recv(&mut packet) => {
                 let size = match received {
-                    Ok((size, _)) => size,
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        let can_fallback =
-                            fallback_attempts < target.addresses.len().saturating_sub(1);
-                        if can_fallback {
-                            fallback_attempts += 1;
-                        }
-                        if can_fallback && target.reconnect_next().await? {
-                            if let Some(packet) = pending.as_deref() {
-                                let _ = target.socket.send(packet).await;
+                    Ok(size) => size,
+                    Err(error) => {
+                        match target.on_error(error).await? {
+                            PacketAction::Retry => {
+                                if let Some(packet) = &pending && !target.send(packet).await? {
+                                    return Ok(());
+                                }
                             }
-                            continue;
+                            PacketAction::Drop => (),
+                            PacketAction::End => return Ok(()),
                         }
-                        tracing::warn!(%error, "UDP expose target refused a packet");
                         continue;
                     }
-                    Err(error) => return Err(error).context("receive UDP target packet"),
                 };
                 target.replied = true;
-                fallback_attempts = 0;
                 let max = flow.max_datagram_size();
                 if size > max {
                     tracing::warn!(size, max, "UDP packet exceeds opening datagram limit; kixel-net will apply the current path limit");
@@ -210,49 +279,14 @@ async fn run_expose_flow(flow: kixel_net::datagram::Flow, target: &str) -> Resul
     }
 }
 
-async fn connect_target(target: &str) -> Result<TargetSocket> {
-    let addresses: Vec<_> = tokio::net::lookup_host(target)
-        .await
-        .with_context(|| format!("resolve UDP expose target {target}"))?
-        .collect();
-    let mut last_error = None;
-    for (index, address) in addresses.iter().enumerate() {
-        let bind = if address.is_ipv6() {
-            "[::]:0"
-        } else {
-            "0.0.0.0:0"
-        };
-        let socket = match UdpSocket::bind(bind).await {
-            Ok(socket) => socket,
-            Err(error) => {
-                last_error = Some(anyhow::anyhow!(error).context("bind UDP expose socket"));
-                continue;
-            }
-        };
-        match socket.connect(address).await {
-            Ok(()) => {
-                return Ok(TargetSocket {
-                    socket,
-                    addresses,
-                    current: index,
-                    replied: false,
-                });
-            }
-            Err(error) => {
-                last_error = Some(
-                    anyhow::anyhow!(error)
-                        .context(format!("connect UDP expose target {target} at {address}")),
-                );
-            }
-        }
-    }
-    Err(last_error
-        .unwrap_or_else(|| anyhow::anyhow!("UDP expose target {target} has no addresses")))
-}
-
 /// Start a local UDP bind. A single flow is retained for each local client
 /// address, with bounded channel capacity and idle eviction in the session task.
-pub(crate) async fn spawn_dial(mapping: DialMapping, flows: moq_relay::kixel::Flows) -> Result<()> {
+pub(crate) async fn spawn_dial(
+    mapping: DialMapping,
+    flows: moq_relay::kixel::Flows,
+    shutdown: shutdown::Observer,
+    proxies: &mut Proxies,
+) -> Result<()> {
     let bind = mapping.bind;
     let socket = Arc::new(
         UdpSocket::bind(bind)
@@ -260,11 +294,11 @@ pub(crate) async fn spawn_dial(mapping: DialMapping, flows: moq_relay::kixel::Fl
             .with_context(|| format!("bind UDP dial listener {bind}"))?,
     );
     let path = mapping.path;
-    tokio::spawn(async move {
-        if let Err(error) = run_dial(socket, path, flows).await {
-            tracing::error!(%error, "UDP dial listener stopped");
-        }
-    });
+    #[cfg(test)]
+    proxies.bound.push(socket.local_addr()?);
+    proxies.tasks.spawn(serve(shutdown, async move |workers| {
+        run_dial(socket, path, flows, workers).await
+    }));
     Ok(())
 }
 
@@ -272,32 +306,24 @@ async fn run_dial(
     socket: Arc<UdpSocket>,
     path: moq_net::Path,
     flows: moq_relay::kixel::Flows,
+    workers: &mut Workers,
 ) -> Result<()> {
-    let mut sessions = Sessions::new();
+    let mut sessions = Sessions::default();
     let mut cleanup = time::interval(UDP_IDLE_TIMEOUT / 2);
     let mut packet = vec![0; UDP_MAX_PACKET];
     loop {
         tokio::select! {
             received = socket.recv_from(&mut packet) => {
-                let (size, client) = received.context("receive local UDP packet")?;
-                sessions.retain_open();
-                if let Some(session) = sessions.get(&client) {
-                    if session.send.try_send(packet[..size].to_vec()).is_err() {
-                        tracing::warn!(%client, "dropping UDP packet for a full proxy session queue");
-                    }
-                    continue;
-                }
-                let (send, receive) = mpsc::channel(UDP_SESSION_QUEUE);
-                let closed = Arc::new(AtomicBool::new(false));
-                if !sessions.insert(client, Session { send, closed: closed.clone() }) {
-                    tracing::warn!(%client, limit = UDP_MAX_SESSIONS, "dropping UDP packet at session limit");
-                    continue;
-                }
-                let first = packet[..size].to_vec();
+                let (size, client) = match received {
+                    Ok(packet) => packet,
+                    Err(error) if transient_packet(&error) => continue,
+                    Err(error) => return Err(error).context("receive local UDP packet"),
+                };
+                let Some((first, receive)) = sessions.dispatch(client, packet[..size].to_vec()) else { continue; };
                 let socket = socket.clone();
                 let path = path.clone();
                 let flows = flows.clone();
-                tokio::spawn(async move {
+                workers.spawn(async move {
                     if let Err(error) = run_dial_session(
                         flows, path, socket, client, first, receive,
                     )
@@ -305,7 +331,6 @@ async fn run_dial(
                     {
                         tracing::warn!(%error, %client, "UDP dial session stopped");
                     }
-                    closed.store(true, Ordering::Release);
                 });
             }
             _ = cleanup.tick() => {
@@ -365,7 +390,9 @@ async fn bridge_flow_socket(
                     tracing::warn!(size = received.len(), max = UDP_MAX_PACKET, "dropping oversized UDP datagram from kixel");
                     continue;
                 }
-                socket.send_to(&received, client).await.context("send UDP packet to local client")?;
+                if let Err(error) = socket.send_to(&received, client).await && !transient_packet(&error) {
+                    return Err(error).context("send UDP packet to local client");
+                }
                 idle.as_mut().reset(Instant::now() + idle_timeout);
             }
             received = local.recv() => {
@@ -379,113 +406,4 @@ async fn bridge_flow_socket(
 }
 
 #[cfg(test)]
-mod test {
-    use super::*;
-
-    #[tokio::test]
-    async fn oversized_packets_are_dropped_before_flow_send() {
-        kio::clock::host_time();
-        let (switch, timers) = kixel_net::datagram::Switch::new(None, kio::clock::now());
-        tokio::spawn(timers.run());
-        let path = moq_net::Path::new("oversized").expect("path");
-        let acceptor = switch
-            .accept(kixel_net::stream::Claim::new(path.clone()))
-            .expect("claim");
-        let mut dialing = kio::wait(|waiter| {
-            switch.poll_dial(
-                &kixel_net::stream::Dial::new(path.clone()).with_protocol("udp"),
-                waiter,
-            )
-        })
-        .await
-        .expect("dial");
-        let incoming = acceptor.accept().await;
-        let accepted = incoming.accept();
-        let dialed = kio::wait(|waiter| dialing.poll_accepted(waiter))
-            .await
-            .expect("accepted");
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
-        let client = socket.local_addr().expect("client address");
-        let (_send, receive) = mpsc::channel(1);
-        let bridge = tokio::spawn(bridge_flow_socket(
-            dialed,
-            socket.clone(),
-            client,
-            receive,
-            Duration::from_secs(1),
-        ));
-        accepted
-            .send(vec![0_u8; UDP_MAX_PACKET + 1])
-            .expect("queue oversized packet");
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), socket.recv_from(&mut [0; 128]))
-                .await
-                .is_err(),
-            "oversized packet reached the local client"
-        );
-        bridge.abort();
-    }
-
-    #[tokio::test]
-    async fn idle_flow_is_evicted_without_local_traffic() {
-        kio::clock::host_time();
-        let (switch, timers) = kixel_net::datagram::Switch::new(None, kio::clock::now());
-        tokio::spawn(timers.run());
-        let path = moq_net::Path::new("idle").expect("path");
-        let acceptor = switch
-            .accept(kixel_net::stream::Claim::new(path.clone()))
-            .expect("claim");
-        let mut dialing = kio::wait(|waiter| {
-            switch.poll_dial(
-                &kixel_net::stream::Dial::new(path.clone()).with_protocol("udp"),
-                waiter,
-            )
-        })
-        .await
-        .expect("dial");
-        let incoming = acceptor.accept().await;
-        let accepted = incoming.accept();
-        let dialed = kio::wait(|waiter| dialing.poll_accepted(waiter))
-            .await
-            .expect("accepted");
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
-        let (_send, receive) = mpsc::channel(1);
-        bridge_flow_socket(
-            dialed,
-            socket,
-            "127.0.0.1:1".parse().expect("client address"),
-            receive,
-            Duration::from_millis(1),
-        )
-        .await
-        .expect("idle flow closes cleanly");
-        drop(accepted);
-    }
-
-    #[test]
-    fn session_table_caps_clients_and_reclaims_closed_flows() {
-        let mut sessions = Sessions::new();
-        let mut closed = Vec::new();
-        for port in 0..UDP_MAX_SESSIONS {
-            let (send, _receive) = mpsc::channel(UDP_SESSION_QUEUE);
-            let done = Arc::new(AtomicBool::new(false));
-            closed.push(done.clone());
-            assert!(sessions.insert(
-                SocketAddr::from(([127, 0, 0, 1], port as u16)),
-                Session { send, closed: done },
-            ));
-        }
-        assert_eq!(sessions.len(), UDP_MAX_SESSIONS);
-        let (send, _receive) = mpsc::channel(UDP_SESSION_QUEUE);
-        assert!(!sessions.insert(
-            SocketAddr::from(([127, 0, 0, 1], 65_535)),
-            Session {
-                send,
-                closed: Arc::new(AtomicBool::new(false)),
-            },
-        ));
-        closed[0].store(true, Ordering::Release);
-        sessions.retain_open();
-        assert_eq!(sessions.len(), UDP_MAX_SESSIONS - 1);
-    }
-}
+mod test;

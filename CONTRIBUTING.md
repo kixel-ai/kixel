@@ -13,7 +13,8 @@ CI; `v*` tag pushes trigger `release.yml`). When changing `Cargo.lock`,
 (and `nix flake check` on Linux) locally before pushing.
 
 Enable the pre-push hook once per clone so every push runs `just ci` (it enters
-`nix develop` automatically when `cargo` or `just` is not on `PATH`):
+`nix develop` automatically unless `just` and a `cargo` with rustfmt and Clippy
+are on `PATH`):
 
 ```sh
 git config core.hooksPath .githooks

@@ -40,7 +40,6 @@ Release procedure:
 
 ## Required
 
-- [Harden TCP and UDP proxy bounds, lifecycle, and target handling](/quest/m1/proxy-hardening.md) - fixes remote UDP expose DoS, accept-before-connect, shutdown leaks, and UDP session/fallback bugs before v0.1.0
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - supplies `--control` and `--control-token-file` needed by kixel.ai Mesh
 - [Report node relay totals upstream for kixel.ai Mesh](/quest/m1/node-stats-upstream.md) - publishes `.kixel/node/<id>` totals read by the Mesh dashboard
 

@@ -230,19 +230,19 @@ fn inbound_tunnel_endpoint(id: &str, hash: &str, path: &str) -> super::Endpoint 
 }
 
 struct RunningNode {
+    bound: Vec<std::net::SocketAddr>,
     origin: moq_net::origin::Producer,
     public: std::net::SocketAddr,
     cluster: std::net::SocketAddr,
     trigger: moq_relay::shutdown::Trigger,
     relay: tokio::task::JoinHandle<anyhow::Result<()>>,
-    admissions: tokio::task::JoinHandle<()>,
     peers: moq_relay::cluster::Peers,
     tunnels: Option<moq_relay::kixel::Tunnels>,
     flows: Option<moq_relay::kixel::Flows>,
 }
 
 async fn start_node(config: super::NodeConfig) -> RunningNode {
-    let mut relay = moq_relay::Relay::load(config.relay)
+    let relay = moq_relay::Relay::load(config.relay)
         .await
         .expect("load kixel relay");
     let ready = relay.ready();
@@ -251,25 +251,24 @@ async fn start_node(config: super::NodeConfig) -> RunningNode {
     let cluster = relay.cluster_addr().expect("cluster listener");
     let trigger = relay.shutdown_trigger().clone();
     let peers = relay.cluster().peers();
-    let admissions = relay.admissions().expect("embedded admissions");
     let tunnels = relay
         .cluster()
         .kixel()
         .map(moq_relay::kixel::Kixel::tunnels);
     let flows = relay.cluster().kixel().map(moq_relay::kixel::Kixel::flows);
-    super::spawn_proxies(&config.proxy, &relay)
+    let proxies = super::spawn_proxies(&config.proxy, &relay)
         .await
-        .expect("start TCP proxies");
-    let relay_task = tokio::spawn(relay.run());
+        .expect("start proxies");
+    let bound = proxies.bound.clone();
+    let relay_task = tokio::spawn(super::run_node(relay, config.policy, proxies));
     ready.wait().await.expect("relay ready");
-    let admissions_task = tokio::spawn(super::admit_loop(admissions, config.policy));
     RunningNode {
         origin,
         public,
         cluster,
         trigger,
         relay: relay_task,
-        admissions: admissions_task,
+        bound,
         peers,
         tunnels,
         flows,
@@ -396,13 +395,28 @@ async fn wait_for_refused_flow(node: &RunningNode, path: &str) {
     assert!(saw_refusal, "UDP scope refusal did not return a refusal");
 }
 
+async fn expect_reset(bind: std::net::SocketAddr) {
+    // The RST can arrive before the client observes connect completion.
+    let result = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::net::TcpStream::connect(bind)
+            .await?
+            .read(&mut [0])
+            .await
+    })
+    .await
+    .expect("reset timeout");
+    assert_eq!(
+        result.unwrap_err().kind(),
+        std::io::ErrorKind::ConnectionReset
+    );
+}
+
 async fn stop_node(node: RunningNode) {
     node.trigger.start();
     node.relay
         .await
         .expect("relay task")
         .expect("relay shutdown");
-    node.admissions.await.expect("admission task");
 }
 
 async fn wait_for_peer(node: &RunningNode) {
@@ -611,7 +625,6 @@ struct AnycastNode {
     public: std::net::SocketAddr,
     trigger: moq_relay::shutdown::Trigger,
     relay: tokio::task::JoinHandle<anyhow::Result<()>>,
-    admissions: tokio::task::JoinHandle<()>,
 }
 
 async fn start_anycast_node() -> AnycastNode {
@@ -647,7 +660,6 @@ async fn start_anycast_node_with_limits(
         public: node.public,
         trigger: node.trigger,
         relay: node.relay,
-        admissions: node.admissions,
     }
 }
 
@@ -657,7 +669,6 @@ async fn stop_anycast_node(node: AnycastNode) {
         .await
         .expect("relay task")
         .expect("relay shutdown");
-    node.admissions.await.expect("admission task");
 }
 
 fn anycast_jwt(signing: &SigningKey, push: bool, listen: bool) -> String {
@@ -1769,12 +1780,12 @@ async fn tcp_proxy_bridge_preserves_large_payloads_and_half_close() {
     let (target_user, _) = target_listener.accept().await.expect("accept test target");
 
     let left = tokio::spawn(super::bridge_tcp_tunnel(
-        proxy_client,
+        super::proxy::ProxyTcp::new(proxy_client).unwrap(),
         dialed.send,
         dial_recv,
     ));
     let right = tokio::spawn(super::bridge_tcp_tunnel(
-        target_connector,
+        super::proxy::ProxyTcp::new(target_connector).unwrap(),
         far_send,
         far_recv,
     ));
@@ -1821,30 +1832,28 @@ async fn tcp_proxy_reports_reset_and_refused_expose_target() {
     let acceptor = switch
         .accept(stream::Claim::new(path.clone()))
         .expect("claim test path");
-    let target = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind target probe");
-    let target_addr = target.local_addr().expect("target address");
-    drop(target);
-    let task = tokio::spawn(super::run_expose(super::ExposeRuntime {
+    // Reserve the port without listening, so no other test can take it.
+    let target = tokio::net::TcpSocket::new_v4().unwrap();
+    target.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let target_addr = target.local_addr().unwrap();
+    let runtime = super::ExposeRuntime {
         acceptor,
         target: target_addr.to_string(),
         permits: Arc::new(tokio::sync::Semaphore::new(1)),
-    }));
+    };
+    let task = tokio::spawn(super::proxy::serve(
+        moq_relay::shutdown::Observer::disabled(),
+        async move |workers| super::run_expose(runtime, workers).await,
+    ));
 
     let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
         .await
         .expect("dial refused target");
     let mut answer = dialed.answer;
-    let mut recv = answer
-        .accepted()
-        .await
-        .expect("accept refused target tunnel");
-    let error = tokio::time::timeout(Duration::from_secs(1), recv.read_chunk(16))
-        .await
-        .expect("refused target reset timeout")
-        .expect_err("refused target must reset the tunnel");
-    assert!(matches!(error, kixel_net::stream::Error::Reset(_)));
+    assert_eq!(
+        answer.accepted().await.unwrap_err(),
+        stream::Error::Refused(stream::RefuseCode::REFUSED)
+    );
     task.abort();
 
     let (switch, timers) = stream::Switch::new(None, kio::clock::now());
@@ -1890,11 +1899,15 @@ async fn tcp_proxy_refuses_connections_over_the_mapping_limit() {
         #[allow(unreachable_code)]
         targets
     });
-    let task = tokio::spawn(super::run_expose(super::ExposeRuntime {
+    let runtime = super::ExposeRuntime {
         acceptor,
         target: target_addr.to_string(),
         permits: Arc::new(tokio::sync::Semaphore::new(super::PROXY_MAX_CONNECTIONS)),
-    }));
+    };
+    let task = tokio::spawn(super::proxy::serve(
+        moq_relay::shutdown::Observer::disabled(),
+        async move |workers| super::run_expose(runtime, workers).await,
+    ));
 
     let mut held = Vec::with_capacity(super::PROXY_MAX_CONNECTIONS);
     for _ in 0..super::PROXY_MAX_CONNECTIONS {
@@ -1981,11 +1994,6 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
         .push(inbound_tunnel_endpoint("edge", &edge_identity.hash, path));
     let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("probe dial address");
-    let bind_addr = probe.local_addr().expect("probe address");
-    drop(probe);
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.peers.push(super::Endpoint {
         url: Some(format!("moql://localhost:{}/", local.cluster.port())),
@@ -1997,9 +2005,10 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
     edge_cli.dial.push(super::config::DialMappingFile {
         protocol: None,
         path: path.into(),
-        bind: bind_addr.to_string(),
+        bind: "127.0.0.1:0".into(),
     });
     let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
+    let bind_addr = edge.bound[0];
     wait_for_peer(&edge).await;
     wait_for_tunnel(&edge, path).await;
 
@@ -2024,6 +2033,9 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
     target_task.await.expect("target task");
 
     stop_node(edge).await;
+    tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .expect("dial port released at shutdown");
     stop_node(local).await;
 }
 
@@ -2075,11 +2087,6 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
     ));
     let local = start_node(local_cli.resolve().expect("resolve expose node")).await;
 
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind dial address");
-    let bind_addr = probe.local_addr().expect("dial address");
-    drop(probe);
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.peers.push(super::Endpoint {
         url: Some(format!("moql://localhost:{}/", local.cluster.port())),
@@ -2091,9 +2098,10 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
     edge_cli.dial.push(super::config::DialMappingFile {
         protocol: None,
         path: path.into(),
-        bind: bind_addr.to_string(),
+        bind: "127.0.0.1:0".into(),
     });
     let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
+    let bind_addr = edge.bound[0];
     wait_for_peer(&edge).await;
     wait_for_tunnel(&edge, ready_path).await;
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -2106,17 +2114,7 @@ async fn tcp_proxy_refuses_a_peer_without_inbound_dial_scope() {
     let ready_hits = target_hits.load(Ordering::Relaxed);
     wait_for_refused_tunnel(&edge, path).await;
 
-    let mut client = tokio::net::TcpStream::connect(bind_addr)
-        .await
-        .expect("connect dial listener");
-    let mut bytes = [0_u8; 1];
-    let result = tokio::time::timeout(Duration::from_secs(1), client.read(&mut bytes))
-        .await
-        .expect("scope refusal timeout");
-    assert!(
-        matches!(result, Ok(0) | Err(_)),
-        "scope refusal must close TCP"
-    );
+    expect_reset(bind_addr).await;
     assert_eq!(
         target_hits.load(Ordering::Relaxed),
         ready_hits,
@@ -2152,23 +2150,19 @@ async fn tcp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
         let _ = target_listener.accept().await;
         let _ = target_hit.send(());
     });
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind dial address");
-    let bind_addr = probe.local_addr().expect("dial address");
-    drop(probe);
     let local_identity = mesh.nodes.get("local").expect("local identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.dial.push(super::config::DialMappingFile {
         protocol: None,
         path: path.into(),
-        bind: bind_addr.to_string(),
+        bind: "127.0.0.1:0".into(),
     });
     edge_cli
         .peers
         .push(inbound_tunnel_endpoint("local", &local_identity.hash, path));
     let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
+    let bind_addr = edge.bound[0];
 
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
     local_cli.expose.push(super::config::ExposeMappingFile {
@@ -2185,17 +2179,7 @@ async fn tcp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
     wait_for_peer(&local).await;
     wait_for_refused_tunnel(&edge, path).await;
 
-    let mut client = tokio::net::TcpStream::connect(bind_addr)
-        .await
-        .expect("connect dial listener");
-    let mut bytes = [0_u8; 1];
-    let result = tokio::time::timeout(Duration::from_secs(1), client.read(&mut bytes))
-        .await
-        .expect("scope refusal timeout");
-    assert!(
-        matches!(result, Ok(0) | Err(_)),
-        "scope refusal must close TCP"
-    );
+    expect_reset(bind_addr).await;
     assert!(
         tokio::time::timeout(Duration::from_millis(100), target_seen)
             .await
@@ -2276,11 +2260,6 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
         .push(inbound_tunnel_endpoint("edge", &edge_identity.hash, path));
     let middle = start_node(middle_cli.resolve().expect("resolve relay hop")).await;
 
-    let probe = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind dial address");
-    let bind_addr = probe.local_addr().expect("dial address");
-    drop(probe);
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.peers.push(super::Endpoint {
         url: Some(format!("moql://localhost:{}/", middle.cluster.port())),
@@ -2292,9 +2271,10 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
     edge_cli.dial.push(super::config::DialMappingFile {
         protocol: None,
         path: path.into(),
-        bind: bind_addr.to_string(),
+        bind: "127.0.0.1:0".into(),
     });
     let edge = start_node(edge_cli.resolve().expect("resolve dial node")).await;
+    let bind_addr = edge.bound[0];
     wait_for_peer(&middle).await;
     wait_for_tunnel(&middle, path).await;
     wait_for_peer(&edge).await;
@@ -2359,14 +2339,8 @@ async fn udp_proxy_crosses_two_mtls_kixel_nodes() {
     local_cli
         .peers
         .push(inbound_tunnel_endpoint("edge", &edge_identity.hash, path));
-    let local_config = local_cli.resolve().expect("resolve UDP expose node");
-    let local = start_node(local_config).await;
+    let local = start_node(local_cli.resolve().expect("resolve UDP expose node")).await;
 
-    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("probe UDP bind address");
-    let bind_addr = probe.local_addr().expect("probe address");
-    drop(probe);
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.peers.push(super::Endpoint {
         url: format!("moql://localhost:{}/", local.cluster.port()).into(),
@@ -2378,10 +2352,10 @@ async fn udp_proxy_crosses_two_mtls_kixel_nodes() {
     edge_cli.dial.push(super::config::DialMappingFile {
         protocol: None,
         path: path.into(),
-        bind: format!("udp://{bind_addr}"),
+        bind: "udp://127.0.0.1:0".into(),
     });
-    let edge_config = edge_cli.resolve().expect("resolve UDP dial node");
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve UDP dial node")).await;
+    let bind_addr = edge.bound[0];
     wait_for_peer(&edge).await;
     wait_for_flow(&edge, path).await;
 
@@ -2418,6 +2392,9 @@ async fn udp_proxy_crosses_two_mtls_kixel_nodes() {
 
     target_task.await.expect("target task");
     stop_node(edge).await;
+    tokio::net::UdpSocket::bind(bind_addr)
+        .await
+        .expect("dial port released at shutdown");
     stop_node(local).await;
 }
 
@@ -2466,8 +2443,7 @@ async fn udp_proxy_crosses_an_embedded_kixel_relay_hop() {
         &middle_identity.hash,
         path,
     ));
-    let local_config = local_cli.resolve().expect("resolve UDP expose node");
-    let local = start_node(local_config).await;
+    let local = start_node(local_cli.resolve().expect("resolve UDP expose node")).await;
 
     let mut middle_cli = node_cli(middle_identity, &mesh, &auth_key);
     middle_cli.kixel = Some(true);
@@ -2481,14 +2457,8 @@ async fn udp_proxy_crosses_an_embedded_kixel_relay_hop() {
     middle_cli
         .peers
         .push(inbound_tunnel_endpoint("edge", &edge_identity.hash, path));
-    let middle_config = middle_cli.resolve().expect("resolve relay hop");
-    let middle = start_node(middle_config).await;
+    let middle = start_node(middle_cli.resolve().expect("resolve relay hop")).await;
 
-    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("probe UDP bind address");
-    let bind_addr = probe.local_addr().expect("probe address");
-    drop(probe);
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.peers.push(super::Endpoint {
         url: format!("moql://localhost:{}/", middle.cluster.port()).into(),
@@ -2500,10 +2470,10 @@ async fn udp_proxy_crosses_an_embedded_kixel_relay_hop() {
     edge_cli.dial.push(super::config::DialMappingFile {
         protocol: None,
         path: path.into(),
-        bind: format!("udp://{bind_addr}"),
+        bind: "udp://127.0.0.1:0".into(),
     });
-    let edge_config = edge_cli.resolve().expect("resolve UDP dial node");
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve UDP dial node")).await;
+    let bind_addr = edge.bound[0];
     wait_for_peer(&middle).await;
     wait_for_flow(&middle, path).await;
     wait_for_peer(&edge).await;
@@ -2582,14 +2552,8 @@ async fn udp_proxy_refuses_a_peer_without_inbound_dial_scope() {
         &edge_identity.hash,
         ready_path,
     ));
-    let local_config = local_cli.resolve().expect("resolve UDP expose node");
-    let local = start_node(local_config).await;
+    let local = start_node(local_cli.resolve().expect("resolve UDP expose node")).await;
 
-    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("probe UDP bind address");
-    let bind_addr = probe.local_addr().expect("probe address");
-    drop(probe);
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
     edge_cli.peers.push(super::Endpoint {
         url: format!("moql://localhost:{}/", local.cluster.port()).into(),
@@ -2601,10 +2565,10 @@ async fn udp_proxy_refuses_a_peer_without_inbound_dial_scope() {
     edge_cli.dial.push(super::config::DialMappingFile {
         protocol: None,
         path: path.into(),
-        bind: format!("udp://{bind_addr}"),
+        bind: "udp://127.0.0.1:0".into(),
     });
-    let edge_config = edge_cli.resolve().expect("resolve UDP dial node");
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve UDP dial node")).await;
+    let bind_addr = edge.bound[0];
     wait_for_peer(&edge).await;
     wait_for_flow(&edge, ready_path).await;
     wait_for_refused_flow(&edge, path).await;
@@ -2661,21 +2625,16 @@ async fn udp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
     let local_identity = mesh.nodes.get("local").expect("local identity");
     let edge_identity = mesh.nodes.get("edge").expect("edge identity");
     let mut edge_cli = node_cli(edge_identity, &mesh, &auth_key);
-    let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("probe UDP bind address");
-    let bind_addr = probe.local_addr().expect("probe address");
-    drop(probe);
     edge_cli.dial.push(super::config::DialMappingFile {
         protocol: None,
         path: path.into(),
-        bind: format!("udp://{bind_addr}"),
+        bind: "udp://127.0.0.1:0".into(),
     });
     edge_cli
         .peers
         .push(inbound_tunnel_endpoint("local", &local_identity.hash, path));
-    let edge_config = edge_cli.resolve().expect("resolve UDP dial node");
-    let edge = start_node(edge_config).await;
+    let edge = start_node(edge_cli.resolve().expect("resolve UDP dial node")).await;
+    let bind_addr = edge.bound[0];
 
     let mut local_cli = node_cli(local_identity, &mesh, &auth_key);
     local_cli.expose.push(super::config::ExposeMappingFile {
@@ -2709,4 +2668,157 @@ async fn udp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
     stop_node(local).await;
     stop_node(edge).await;
     target_task.abort();
+}
+
+fn proxy_cli(dir: &Path) -> super::Cli {
+    moq_tokio::crypto::install_default();
+    kio::clock::host_time();
+    let mesh = mesh_files(dir);
+    let auth_key = dir.join("auth.jwk");
+    SigningKey::generate(Algorithm::EdDSA, None)
+        .unwrap()
+        .verifying()
+        .unwrap()
+        .to_file(&auth_key)
+        .unwrap();
+    node_cli(&mesh.nodes["local"], &mesh, &auth_key)
+}
+
+#[tokio::test]
+async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cli = proxy_cli(dir.path());
+    cli.dial.push(super::config::DialMappingFile {
+        protocol: None,
+        path: "held".into(),
+        bind: "127.0.0.1:0".into(),
+    });
+    let node = start_node(cli.resolve().unwrap()).await;
+    let addr = node.bound[0];
+    let acceptor = node
+        .tunnels
+        .as_ref()
+        .unwrap()
+        .accept(stream::Claim::new(KixelPath::new("held").unwrap()))
+        .unwrap();
+    tokio::join!(expect_reset(addr), async {
+        acceptor.accept().await.refuse(stream::RefuseCode::REFUSED);
+    });
+    let mut pending = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let _unanswered = acceptor.accept().await;
+    let mut held = Vec::new();
+    for _ in 1..super::PROXY_MAX_CONNECTIONS {
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        held.push((client, acceptor.accept().await.accept()));
+    }
+    expect_reset(addr).await;
+    let (client, (send, _)) = &mut held[0];
+    assert_eq!(send.write(b"partial").await.unwrap(), 7);
+    let mut data = [0; 7];
+    client.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"partial");
+    stop_node(node).await;
+    for client in held
+        .iter_mut()
+        .map(|(client, _)| client)
+        .chain([&mut pending])
+    {
+        assert_eq!(
+            client.read(&mut [0]).await.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionReset
+        );
+    }
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("shutdown with live tunnels");
+}
+
+async fn dial_flow(
+    node: &RunningNode,
+    path: &str,
+    protocol: &str,
+) -> Result<kixel_net::datagram::Flow, stream::Error> {
+    let dial = stream::Dial::new(KixelPath::new(path).unwrap()).with_protocol(protocol);
+    let mut dialing = node.flows.as_ref().unwrap().dial(dial, None).await?;
+    kio::wait(|waiter| dialing.poll_accepted(waiter)).await
+}
+
+#[tokio::test]
+async fn proxy_udp_refuses_unsupported_protocol_failed_setup_and_excess_flows() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cli = proxy_cli(dir.path());
+    let service = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    cli.expose.push(super::config::ExposeMappingFile {
+        protocol: None,
+        path: "limit".into(),
+        target: format!("udp://{}", service.local_addr().unwrap()),
+    });
+    cli.expose.push(super::config::ExposeMappingFile {
+        protocol: None,
+        path: "invalid".into(),
+        target: "udp://localhost:53".into(),
+    });
+    let mut config = cli.resolve().unwrap();
+    // Inject a deterministic resolver failure after upfront HOST:PORT validation.
+    config.proxy.expose[1].target = "bad-address".into();
+    let node = start_node(config).await;
+    assert_eq!(
+        dial_flow(&node, "limit", "ip").await.unwrap_err(),
+        stream::Error::Refused(stream::RefuseCode::UNSUPPORTED_PROTOCOL)
+    );
+    assert_eq!(
+        dial_flow(&node, "invalid", "udp").await.unwrap_err(),
+        stream::Error::Refused(stream::RefuseCode::REFUSED)
+    );
+    let mut held = Vec::new();
+    for _ in 0..super::udp::UDP_MAX_SESSIONS {
+        held.push(dial_flow(&node, "limit", "udp").await.unwrap());
+    }
+    assert_eq!(
+        dial_flow(&node, "limit", "udp").await.unwrap_err(),
+        stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)
+    );
+    stop_node(node).await;
+    for flow in held {
+        assert!(
+            kio::wait(|waiter| flow.poll_recv(waiter))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
+async fn proxy_fatal_error_or_panic_stops_node_and_releases_listeners() {
+    for panic in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cli = proxy_cli(dir.path());
+        cli.dial.push(super::config::DialMappingFile {
+            protocol: None,
+            path: "fatal".into(),
+            bind: "udp://127.0.0.1:0".into(),
+        });
+        let config = cli.resolve().unwrap();
+        let relay = moq_relay::Relay::load(config.relay).await.unwrap();
+        let mut proxies = super::spawn_proxies(&config.proxy, &relay).await.unwrap();
+        let addr = proxies.bound[0];
+        let ready = relay.ready();
+        proxies.tasks.spawn(async move {
+            ready.wait().await.unwrap();
+            assert!(!panic, "injected panic");
+            anyhow::bail!("injected failure")
+        });
+        let error = super::run_node(relay, config.policy, proxies)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(if panic {
+            "injected panic"
+        } else {
+            "injected failure"
+        }));
+        tokio::net::UdpSocket::bind(addr)
+            .await
+            .expect("fatal shutdown");
+    }
 }
