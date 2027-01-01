@@ -21,5 +21,5 @@ release-sign-smoke:
 # Update all moq-dev/moq crates together. If kio's revision changes, update its
 # `outputHashes` entry in flake.nix, then run `nix build .#kixel --no-link` to verify it.
 moq-bump:
-    cargo update -p kio -p kixel-net -p moq-auth -p moq-json -p moq-net -p moq-relay -p moq-stats -p moq-tokio
+    cargo update -p kio -p kixel-net -p moq-auth -p moq-crypto -p moq-json -p moq-net -p moq-relay -p moq-stats -p moq-tokio
     @echo 'Verify any changed kio revision has a matching flake.nix outputHashes entry with: nix build .#kixel --no-link'
