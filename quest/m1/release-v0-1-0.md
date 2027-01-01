@@ -21,6 +21,21 @@ Decided 2026-12-31 (maintainer, `/quest-plan`):
   `kixel.ai`'s live Mesh dashboard and federation docs immediately once `m1`
   lands (rejected: holding `v0.1.0` for Homebrew/`crabx` channels).
 
+Decided 2027-01-01 (maintainer, `/quest-run`):
+
+- **Tag and publish `v0.1.0` unattended once every prerequisite below has
+  landed, all checks pass, and `--control` works against the live `kixel.ai`
+  endpoint, then verify all three install channels.** ✅ (rejected: holding the
+  tag for the maintainer). `RELEASE_SIGNING_KEY` is configured and
+  `kixel.ai/install` downloads from GitHub Releases, so both earlier waits are
+  cleared.
+
+The signing secret cannot be read back, and today only an install after
+publishing would show that it does not match the installer's key. First land a
+`release.yml` step that verifies `SHA256SUMS.sig` with the public key in
+`https://kixel.ai/install` before anything is pushed or released, failing the job
+on a mismatch or a missing key.
+
 Release procedure:
 
 1. Confirm `crates/kixel/Cargo.toml` version is `0.1.0`, `main` passes
@@ -45,5 +60,4 @@ Release procedure:
 
 ## Waiting
 
-- Maintainer (action): configure the `RELEASE_SIGNING_KEY` GitHub Actions secret on `kixel-ai/kixel` (P-256 private key PEM matching `kixel.ai`'s release verification key). Check: `gh secret list -R kixel-ai/kixel` includes `RELEASE_SIGNING_KEY`. The tag push and release asset check remain in step 2 of the Plan after prerequisites merge.
-- kixel.ai: update `kixel.ai/install` and release download endpoints to fetch signed tarballs from public GitHub Releases. Check: `curl -fsSL https://kixel.ai/install` fetches from `github.com/kixel-ai/kixel/releases` and supports static musl Linux and macOS tarballs.
+- kixel.ai: deploy the node control endpoint that [control-client.md](/quest/m1/control-client.md) connects to. Check: a `kixel --control` node enrolls, receives a snapshot, renews, and drops a revoked peer against the live `kixel.ai` endpoint, which refuses a CSR for an IP another live node advertises.
