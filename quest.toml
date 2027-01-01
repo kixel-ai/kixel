@@ -24,5 +24,5 @@ run = "quest check"
 [tests.release-sign]
 tier = "pr"
 nix = false
-paths = ["scripts/release-sign.sh", "scripts/test-release-sign.sh", ".github/workflows/release.yml", ".github/workflows/check.yml", "justfile", "quest.toml"]
+paths = ["scripts/release-sign.sh", "scripts/release-verify.sh", "scripts/test-release-sign.sh", ".github/workflows/release.yml", ".github/workflows/check.yml", "justfile", "quest.toml"]
 run = "./scripts/test-release-sign.sh"
