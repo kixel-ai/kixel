@@ -18,7 +18,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 use time::OffsetDateTime;
@@ -50,7 +50,24 @@ fn address() -> SocketAddr {
         .into_iter()
         .find(|ip| ip.is_ipv4() && identity::private(*ip))
         .expect("test needs a private LAN interface");
-    UdpSocket::bind((ip, 0)).unwrap().local_addr().unwrap()
+    // The node binds this port only after the probe below releases it. A port
+    // the kernel picked could go to any other socket in between, so these come
+    // from below the ranges kernels pick from (32768 up on Linux, 49152 up on
+    // macOS). Each process starts at its own offset, so test runs side by side
+    // do not probe the same ports in step.
+    const PORTS: std::ops::Range<u32> = 10_000..30_000;
+    const STRIDE: u32 = 100;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let start = std::process::id() % (PORTS.len() as u32 / STRIDE) * STRIDE;
+    loop {
+        let offset = (start + NEXT.fetch_add(1, Ordering::Relaxed)) % PORTS.len() as u32;
+        let addr = SocketAddr::new(ip, (PORTS.start + offset) as u16);
+        match UdpSocket::bind(addr) {
+            Ok(_) => return addr,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(error) => panic!("probe {addr}: {error}"),
+        }
+    }
 }
 
 struct Mesh {
