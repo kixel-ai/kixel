@@ -28,8 +28,9 @@ The node generates its own mesh key. On a wildcard bind, it checks for address
 changes every five seconds and requests a new certificate without restarting
 the public listener or local proxies. During a temporary loss of address or
 ambiguous route it keeps its last verified identity and policy and continues
-checking. Offline startup requires the cached certificate to match the
-currently selected IP.
+checking. If ambiguity persists, the certificate can expire. Pin an explicit
+private IP in that case. Offline startup requires the cached certificate to
+match the currently selected IP.
 
 The public listener keeps its separate TLS identity
 and authenticates local clients with project JWTs. Control mode replaces
@@ -55,6 +56,11 @@ New revocations take effect when a valid snapshot arrives. A restart in
 these conditions requires a verified cached policy and a valid cached mesh
 identity. At startup, the node treats HTTP 408, 429 and server errors as
 outages. Other HTTP refusals prevent startup even with a cache.
+
+On first use, the node migrates `identity.json` to a file named by the
+digest of `leaf.pem`. Replacing the PEM commits the pair together. To roll
+back to a version that expects `identity.json`, reconnect to the panel for
+enrollment and use an explicit private IP.
 
 While running, the node stops on HTTP 401 or 403 from either control
 endpoint. For other refusals, including redirects, it logs the status and
@@ -90,6 +96,11 @@ services.kixel = {
   };
 };
 ```
+
+For DHCP, set `settings.cluster_listen = "0.0.0.0:4443";` or use
+`"[::]:4443"`. With `services.kixel.control` set, the sandbox permits
+netlink sockets so the node can enumerate interface addresses. The service
+has no permission to change addresses or routes.
 
 `settings` holds any TOML option and is rendered into the world-readable Nix
 store. Name secrets there by absolute path outside the store. To manage the
