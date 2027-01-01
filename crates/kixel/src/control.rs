@@ -8,7 +8,7 @@ mod test;
 
 use crate::NodeConfig;
 use anyhow::{Context, Result};
-use api::{Api, Stream};
+use api::{Api, Feed, InvalidSnapshot};
 use base64::Engine;
 use identity::{Identity, State};
 use snapshot::{Dials, Snapshot};
@@ -61,44 +61,43 @@ impl Control {
         let csr = state.csr()?;
         state.configure(&mut node.relay);
 
+        let mut feed = Feed::default();
         let online = async {
             let identity = self.api.enroll(&csr).await?;
             identity.verify(&state.key, bind.ip(), &identity.mesh_ca_pem)?;
-            let mut stream = self.api.connect().await?;
-            let snapshot = stream.next().await?;
-            Ok((identity, snapshot, Some(stream)))
+            let (snapshot, plan) = feed.read(&self.api).await?;
+            let lifetime = identity
+                .verify(&state.key, bind.ip(), &snapshot.mesh_ca)
+                .context(InvalidSnapshot)?;
+            Ok((identity, snapshot, plan, lifetime / 2))
         }
         .await;
-        let (identity, snapshot, stream) = match online {
-            Ok(online) => online,
-            Err(error) if api::unavailable(&error) => {
-                tracing::warn!(%error, "starting with cached mesh policy");
-                (
-                    state
-                        .read("identity.json")
-                        .context("no cached mesh identity")?,
-                    state
-                        .read("snapshot.json")
-                        .context("no cached mesh policy")?,
-                    None,
-                )
+        let (identity, snapshot, plan, delay) = match online {
+            Ok((identity, snapshot, plan, delay)) => {
+                // Local bind or mapping failures must not lose verified revocations.
+                state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
+                (identity, snapshot, plan, delay)
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                feed.recover(error)?;
+                let snapshot: Snapshot = state
+                    .read("snapshot.json")
+                    .context("no valid control snapshot and no cached mesh policy")?;
+                let plan = snapshot
+                    .plan(&self.api.id)
+                    .context("invalid cached mesh policy")?;
+                let identity: Identity = state
+                    .read("identity.json")
+                    .context("no cached mesh identity")?;
+                identity.verify(&state.key, bind.ip(), &snapshot.mesh_ca)?;
+                (identity, snapshot, plan, Duration::ZERO)
+            }
         };
-        let lifetime = identity.verify(&state.key, bind.ip(), &snapshot.mesh_ca)?;
-        let plan = snapshot.plan(&self.api.id)?;
-        // Local bind or mapping failures must not lose verified revocations.
-        state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
         if !snapshot.kixel && (!node.proxy.expose.is_empty() || !node.proxy.dial.is_empty()) {
             anyhow::bail!("--expose and --dial require tunnels, but control sent kixel: false");
         }
         install(&state, &identity)?;
-        let delay = if stream.is_some() {
-            lifetime / 2
-        } else {
-            Duration::ZERO
-        };
-        serve(&self.api, &state, node, snapshot, plan, stream, delay).await
+        serve(&self.api, &state, node, snapshot, plan, feed, delay).await
     }
 }
 
@@ -123,34 +122,13 @@ async fn renew(api: &Api, state: &State, mut delay: Duration) -> Result<std::con
     }
 }
 
-async fn next(api: &Api, stream: &mut Option<Stream>) -> Result<Snapshot> {
-    loop {
-        if stream.is_none() {
-            match api.connect().await {
-                Ok(new) => *stream = Some(new),
-                Err(error) => {
-                    api::reconnect(error).await?;
-                    continue;
-                }
-            }
-        }
-        match stream.as_mut().unwrap().next().await {
-            Ok(snapshot) => return Ok(snapshot),
-            Err(error) => {
-                *stream = None;
-                api::reconnect(error).await?;
-            }
-        }
-    }
-}
-
 async fn serve(
     api: &Api,
     state: &State,
     mut node: NodeConfig,
     mut snapshot: Snapshot,
     mut plan: snapshot::Plan,
-    mut stream: Option<Stream>,
+    mut feed: Feed,
     delay: Duration,
 ) -> Result<()> {
     // Own signals across generations so SIGTERM during a rebuild cannot
@@ -203,8 +181,7 @@ async fn serve(
                         bound: bound.clone(),
                     });
                 }
-                let incoming = next(api, &mut stream).await?;
-                let next_plan = incoming.plan(&api.id)?;
+                let (incoming, next_plan) = feed.next(api).await?;
                 if rebuild.is_some() || incoming.kixel != enabled {
                     state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
                     node.policy.replace(next_plan.draining_rules());

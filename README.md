@@ -26,10 +26,12 @@ When the panel disables tunnels, running proxies close and new starts with
 Keep `$XDG_STATE_HOME/kixel` (by default `~/.local/state/kixel`) on private,
 persistent storage. Each control URL has its own directory with the private
 key, certificate and last validated policy, including upstream credentials and
-revocations. During a control outage a restart can use that policy while the
-certificate remains valid. An explicit authentication failure or malformed
-policy stops the node. A restart with the same malformed response also fails.
-During an outage the node cannot learn about new revocations.
+revocations. If the panel is unreachable or sends an invalid snapshot, the
+node keeps the last verified policy and reconnects with backoff. It logs and
+discards the entire invalid update. Existing grants keep their deadlines.
+New revocations take effect when a valid snapshot arrives. A restart in
+these conditions requires a verified cached policy and a valid cached mesh
+identity. An explicit authentication failure still stops the node.
 
 Use short-lived client JWTs. Removing a project verification key blocks new
 admissions and refreshes signed by that key. Existing client grants last until

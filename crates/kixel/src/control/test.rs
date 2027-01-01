@@ -27,7 +27,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant, timeout},
 };
 
 const TOKEN: &str = "only-for-control";
@@ -127,6 +127,8 @@ struct Panel {
     snapshot: Value,
     events: watch::Sender<Value>,
     issued: mpsc::UnboundedReceiver<Value>,
+    streams: mpsc::UnboundedReceiver<Instant>,
+    stream_status: Arc<AtomicU16>,
     authority: watch::Sender<Arc<Mesh>>,
     status: Arc<AtomicU16>,
 }
@@ -145,6 +147,9 @@ impl Panel {
             "upstreams":[], "peers":[], "revoked_certs":[]});
         let (events, rx) = watch::channel(snapshot.clone());
         let (tx, issued) = mpsc::unbounded_channel();
+        let (requests, streams) = mpsc::unbounded_channel();
+        let stream_status = Arc::new(AtomicU16::new(200));
+        let stream_response = stream_status.clone();
         let first = Arc::new(AtomicBool::new(short));
         let (authority, signer) = watch::channel(mesh);
         let status = Arc::new(AtomicU16::new(200));
@@ -189,19 +194,32 @@ impl Panel {
                 get(move |headers: HeaderMap| async move {
                     bearer(&headers);
                     assert_eq!(headers["accept"], "text/event-stream");
-                    Sse::new(futures_util::stream::unfold(
-                        (true, rx),
+                    let status =
+                        axum::http::StatusCode::from_u16(stream_response.load(Ordering::SeqCst))
+                            .unwrap();
+                    if !status.is_success() {
+                        return Err(status);
+                    }
+                    Ok(Sse::new(futures_util::stream::unfold(
+                        (Some(requests), rx),
                         |(first, mut rx)| async move {
-                            if !first {
+                            if first.is_none() {
                                 rx.changed().await.ok()?;
+                            }
+                            let data = match &*rx.borrow_and_update() {
+                                Value::String(raw) => raw.clone(),
+                                value => value.to_string(),
+                            };
+                            if let Some(requests) = first {
+                                let _ = requests.send(Instant::now());
                             }
                             let event = Event::default()
                                 .comment("keepalive")
                                 .event("snapshot")
-                                .data(rx.borrow_and_update().to_string());
-                            Some((Ok::<_, Infallible>(event), (false, rx)))
+                                .data(data);
+                            Some((Ok::<_, Infallible>(event), (None, rx)))
                         },
-                    ))
+                    )))
                 }),
             );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -220,6 +238,8 @@ impl Panel {
             snapshot,
             events,
             issued,
+            streams,
+            stream_status,
             authority,
             status,
         }
@@ -272,6 +292,13 @@ impl Panel {
         )
         .unwrap();
         json!({"hash":response["fingerprint"],"expires":expiry.unix_timestamp()})
+    }
+
+    async fn stream_started(&mut self) -> Instant {
+        timeout(WAIT, self.streams.recv())
+            .await
+            .expect("no stream request")
+            .unwrap()
     }
 
     async fn apply(&self, node: &mut Node) {
@@ -750,6 +777,7 @@ async fn offline() {
     server.snapshot["peers"] = json!([client.peer(&cert)]);
     server.snapshot["revoked_certs"] = json!(["aa".repeat(32)]);
     let mut node = server.start(&[]).await;
+    server.stream_started().await;
     let connection = client.connect(server.addr).await.unwrap();
     server.snapshot["peers"] = json!([]);
     server.apply(&mut node).await;
@@ -775,27 +803,30 @@ async fn offline() {
         Mesh::new().root
     ));
     server.events.send_replace(invalid);
-    let err = timeout(WAIT, node.task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert!(err.to_string().contains("reserved LAN"), "{err}");
+    server.stream_started().await;
     assert!(node.rx.try_recv().is_err());
+    assert!(live.connected());
     assert_eq!(fs::read(server.path("snapshot.json")).unwrap(), previous);
     assert_eq!(fs::read(server.path("ca.pem")).unwrap(), previous_ca);
-    drop(node.live);
-    let _ = timeout(WAIT, live.closed())
-        .await
-        .expect("invalid policy must stop live links");
-    // A supervisor restart cannot bypass the same invalid online response.
-    let err = timeout(WAIT, server.launch(&[]).0)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert!(err.to_string().contains("reserved LAN"), "{err}");
+    live.close().await.unwrap();
+    node.stop().await;
+    // Restart against a well-formed snapshot addressed to a different node.
+    let mut foreign = server.snapshot.clone();
+    foreign["id"] = json!("another");
+    foreign["peers"] = json!([]);
+    server.events.send_replace(foreign);
+    let (mut task, mut rx) = server.launch(&[]);
+    let live = observe(&mut task, &mut rx).await;
+    let mut cached = Node { task, rx, live };
+    let first = server.stream_started().await;
+    let second = server.stream_started().await;
+    assert!(second - first >= moq_net::reconnect::Backoff::default().initial);
     assert_eq!(fs::read(server.path("snapshot.json")).unwrap(), previous);
+    let connection = client.connect(server.addr).await.unwrap();
+    server.apply(&mut cached).await;
+    assert!(connection.connected());
+    connection.close().await.unwrap();
+    cached.stop().await;
     server.server.abort();
     let _ = (&mut server.server).await;
     for name in [
@@ -832,6 +863,145 @@ async fn offline() {
     assert_eq!(old, fs::read(server.path("leaf.pem")).unwrap());
     node.stop().await;
     client_node.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_snapshots_preserve_the_live_tunnel_until_a_verified_revocation() {
+    tokio::task::LocalSet::new()
+        .run_until(invalid_updates())
+        .await;
+}
+
+async fn invalid_updates() {
+    let mesh = Mesh::direct();
+    let mut server = Panel::new(mesh.clone(), "server", false).await;
+    let mut client = Panel::new(mesh, "client", true).await;
+    let mut serving = server
+        .start(&["--expose", &format!("tcp={}", echo_server().await)])
+        .await;
+    let mut dialing = client.start(&["--dial", "127.0.0.1:0=tcp"]).await;
+    client.stream_started().await;
+    let client_cert = client.certificate().await;
+    let server_cert = server.certificate().await;
+    // Only the client dials, so the proxy must use the link under test.
+    let unused = UdpSocket::bind((client.addr.ip(), 0)).unwrap();
+    let mut peer = client.peer(&client_cert);
+    peer["url"] = json!(format!("https://{}", unused.local_addr().unwrap()));
+    server.snapshot["peers"] = json!([peer]);
+    server.apply(&mut serving).await;
+    client.snapshot["peers"] = json!([server.peer(&server_cert)]);
+    client.apply(&mut dialing).await;
+    let ids = dialing.links(1).await;
+    let mut tcp = traffic(&dialing, dialing.live.bound[0]).await;
+    let cached = fs::read(client.path("snapshot.json")).unwrap();
+    let ca = fs::read(client.path("ca.pem")).unwrap();
+    client.snapshot["revoked_certs"] = json!([server_cert["hash"]]);
+    let mut invalid = client.snapshot.clone();
+    invalid["kixel"] = json!(false);
+    invalid["mesh_ca"] = json!(Mesh::direct().root);
+    invalid["peers"][0]["url"] = json!(format!("https://{}//.cluster/bad", server.addr));
+    let sent = Instant::now();
+    client.events.send_replace(invalid);
+    let retry = moq_net::reconnect::Backoff::default();
+    let first = client.stream_started().await;
+    assert!(first - sent >= retry.initial);
+    client.events.send_replace(json!("{"));
+    let second = client.stream_started().await;
+    assert!(second - first >= retry.initial * retry.multiplier);
+    let third = client.stream_started().await;
+    assert!(third - second >= retry.initial * retry.multiplier.pow(2));
+
+    // CSR renewal is independent of the broken snapshot stream.
+    let renewed = client.certificate().await;
+    assert_ne!(renewed["hash"], client_cert["hash"]);
+    // The panel records issuance before the node receives the CSR response.
+    timeout(WAIT, async {
+        while fingerprint(&fs::read_to_string(client.path("leaf.pem")).unwrap())
+            != renewed["hash"].as_str().unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("renewed identity was not installed");
+    assert_eq!(cached, fs::read(client.path("snapshot.json")).unwrap());
+    assert_eq!(ca, fs::read(client.path("ca.pem")).unwrap());
+    assert!(dialing.rx.try_recv().is_err());
+    assert_eq!(ids, dialing.links(1).await);
+    echo(&mut tcp).await;
+    echo(&mut TcpStream::connect(dialing.live.bound[0]).await.unwrap()).await;
+    client.apply(&mut dialing).await;
+    dialing.links(0).await;
+    assert!(!matches!(timeout(WAIT, tcp.read(&mut [0])).await.unwrap(), Ok(n) if n > 0));
+    let saved: Value =
+        serde_json::from_slice(&fs::read(client.path("snapshot.json")).unwrap()).unwrap();
+    assert_eq!(saved["revoked_certs"], client.snapshot["revoked_certs"]);
+    dialing.stop().await;
+    serving.stop().await;
+}
+
+#[tokio::test]
+async fn invalid_updates_never_extend_the_last_grant() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mesh = Mesh::direct();
+            let mut server = Panel::new(mesh.clone(), "server", false).await;
+            let mut client = Panel::new(mesh, "client", false).await;
+            let dialing = client.start(&[]).await;
+            let cert = client.certificate().await;
+            let mut peer = client.peer(&cert);
+            let deadline = OffsetDateTime::now_utc() + WAIT / 2;
+            peer["cert_hashes"][0]["expires"] = json!(deadline.unix_timestamp());
+            server.snapshot["peers"] = json!([peer]);
+            let serving = server.start(&[]).await;
+            server.stream_started().await;
+            let link = client.connect(server.addr).await.unwrap();
+            let mut invalid = server.snapshot.clone();
+            invalid["peers"][0]["cert_hashes"] = json!([cert]);
+            invalid["id"] = json!("another");
+            server.events.send_replace(invalid);
+            server.stream_started().await;
+            assert!(link.connected());
+            let _ = timeout(WAIT, link.closed())
+                .await
+                .expect("invalid grant extension");
+            assert!(client.connect(server.addr).await.is_err());
+            serving.stop().await;
+            dialing.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn invalid_boot_needs_cache_and_stream_refusals_are_fatal() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let panel = Panel::new(Mesh::direct(), "server", false).await;
+            panel.events.send_replace(json!("{"));
+            let error = timeout(WAIT, panel.launch(&[]).0)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("no cached mesh policy"),
+                "{error}"
+            );
+            assert!(!panel.path("snapshot.json").exists());
+            let node = panel.start(&[]).await;
+            panel.stream_status.store(401, Ordering::SeqCst);
+            panel.events.send_replace(json!("{"));
+            let error = timeout(WAIT, node.task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<reqwest::Error>().unwrap().status(),
+                Some(reqwest::StatusCode::UNAUTHORIZED)
+            );
+        })
+        .await;
 }
 
 fn token(signing: &moq_auth::SigningKey, id: &str) -> String {

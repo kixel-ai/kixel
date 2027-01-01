@@ -3,10 +3,11 @@ use std::{net::IpAddr, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url, header};
+use tokio::time::Instant;
 
 use super::{
     identity::{Csr, Identity},
-    snapshot::Snapshot,
+    snapshot::{Plan, Snapshot},
 };
 
 // Two missed 25s heartbeats distinguish a stalled stream from an idle mesh.
@@ -103,7 +104,7 @@ impl Api {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    pub async fn connect(&self) -> Result<Stream> {
+    async fn connect(&self) -> Result<Stream> {
         let response = checked(
             self.http
                 .get(self.endpoint("stream"))
@@ -112,14 +113,14 @@ impl Api {
                 .send()
                 .await?,
         )?;
-        ensure!(
-            response
-                .headers()
-                .get(header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.split(';').next() == Some("text/event-stream")),
-            "expected control event stream"
-        );
+        if !response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| s.split(';').next() == Some("text/event-stream"))
+        {
+            return Err(anyhow::anyhow!("expected control event stream").context(InvalidSnapshot));
+        }
         Ok(Stream {
             response,
             buffer: Vec::new(),
@@ -137,8 +138,8 @@ fn checked(response: Response) -> Result<Response> {
     Ok(response)
 }
 
-// A rejected token or malformed response must never authorize an offline boot.
-pub(super) fn unavailable(error: &anyhow::Error) -> bool {
+// Only transport failures and temporary HTTP responses count as outages.
+fn unavailable(error: &anyhow::Error) -> bool {
     error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
         e.is_timeout()
             || e.is_connect()
@@ -190,14 +191,14 @@ impl Event {
     }
 }
 
-pub(super) struct Stream {
+struct Stream {
     response: Response,
     buffer: Vec<u8>,
     event: Event,
 }
 
 impl Stream {
-    pub async fn next(&mut self) -> Result<Snapshot> {
+    async fn next(&mut self) -> Result<Snapshot> {
         let mut scanned = 0;
         loop {
             let mut consumed = 0;
@@ -219,6 +220,69 @@ impl Stream {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             };
             self.buffer.extend_from_slice(&chunk);
+        }
+    }
+}
+
+// Mark only snapshot errors. Credential refusals, invalid CSR responses and
+// local failures applying an already validated plan must still be fatal.
+#[derive(Debug)]
+pub(super) struct InvalidSnapshot;
+
+impl std::fmt::Display for InvalidSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid control snapshot")
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Feed {
+    stream: Option<Stream>,
+    retry: Option<(Instant, Duration)>,
+}
+
+impl Feed {
+    pub async fn read(&mut self, api: &Api) -> Result<(Snapshot, Plan)> {
+        if let Some((deadline, _)) = self.retry {
+            tokio::time::sleep_until(deadline).await;
+        }
+        let stream = match &mut self.stream {
+            Some(stream) => stream,
+            None => self.stream.insert(api.connect().await?),
+        };
+        let snapshot = stream.next().await.context(InvalidSnapshot)?;
+        let plan = snapshot.plan(&api.id).context(InvalidSnapshot)?;
+        // A successful GET alone says nothing about the policy it carries.
+        self.retry = None;
+        Ok((snapshot, plan))
+    }
+
+    pub fn recover(&mut self, error: anyhow::Error) -> Result<()> {
+        // Use the same initial delay, growth and cap as the node's MoQ dials.
+        let backoff = moq_net::reconnect::Backoff::default();
+        let delay = self.retry.map_or(backoff.initial, |(_, last)| {
+            last.saturating_mul(backoff.multiplier)
+                .min(backoff.max.unwrap_or(Duration::MAX))
+        });
+        if unavailable(&error) {
+            tracing::warn!(%error, ?delay, "control unavailable, retrying");
+        } else if error.is::<InvalidSnapshot>() {
+            // Parser errors may include raw fields such as credentials.
+            tracing::error!(?delay, "rejected invalid control snapshot, retrying");
+        } else {
+            return Err(error);
+        }
+        self.stream = None;
+        self.retry = Some((Instant::now() + delay, delay));
+        Ok(())
+    }
+
+    pub async fn next(&mut self, api: &Api) -> Result<(Snapshot, Plan)> {
+        loop {
+            match self.read(api).await {
+                Ok(update) => return Ok(update),
+                Err(error) => self.recover(error)?,
+            }
         }
     }
 }
