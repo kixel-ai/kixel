@@ -226,6 +226,20 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
             panic!("failover publish ended before backup listener: {result:?}")
         }
     };
+    // The failover push is open until it is accepted below, so a route for it
+    // would come ahead of this marker.
+    let _marker = (node.running.origin)
+        .route("marker", Default::default())
+        .expect("marker route");
+    let first = kio::clock::timeout(Duration::from_secs(10), routes.next())
+        .await
+        .expect("marker route timeout")
+        .expect("marker route announcement");
+    assert_eq!(
+        first.announce.prefix.as_str(),
+        "marker",
+        "push tracks are absent from broadcast route announcements"
+    );
     let mut subscriber = incoming.accept(push::Tune::default());
     let mut group = subscriber
         .recv_group()
@@ -260,19 +274,6 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         .expect("failover completion timeout")
         .expect("failover completion");
 
-    // Every push is over, so a route for one would come ahead of this marker.
-    let _marker = (node.running.origin)
-        .route("marker", Default::default())
-        .expect("marker route");
-    let first = kio::clock::timeout(Duration::from_secs(10), routes.next())
-        .await
-        .expect("marker route timeout")
-        .expect("marker route announcement");
-    assert_eq!(
-        first.announce.prefix.as_str(),
-        "marker",
-        "push tracks are absent from broadcast route announcements"
-    );
     drop(producers);
     drop(producer_link);
     drop(backup_link);

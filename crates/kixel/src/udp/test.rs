@@ -24,6 +24,7 @@ async fn oversized_packets_are_dropped_before_flow_send() {
         .expect("accepted");
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
     let client = socket.local_addr().expect("client address");
+    let (_guards, mut warnings) = crate::test::UdpWarnings::collect();
     let (_send, receive) = mpsc::channel(1);
     let bridge = tokio::spawn(bridge_flow_socket(
         dialed,
@@ -42,6 +43,11 @@ async fn oversized_packets_are_dropped_before_flow_send() {
         .await
         .expect("bridge task")
         .expect("bridge outlives an oversized packet");
+    // The kernel would refuse the packet too, so check that it never got there.
+    let warning = warnings
+        .try_recv()
+        .expect("oversized packet was not dropped");
+    assert!(warning.contains("dropping oversized UDP datagram"));
     socket.send_to(b"marker", client).await.expect("marker");
     let mut packet = [0; 128];
     let (size, _) = socket.recv_from(&mut packet).await.expect("receive marker");
