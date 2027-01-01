@@ -118,11 +118,6 @@ Tests:
     timed-out target before accept, RST propagation to local TCP clients on
     both connection-limit rejection and refused dial, and clean proxy shutdown
     (bound TCP and UDP dial ports immediately rebindable after `stop_node`).
-- Migrate the four UDP integration tests in `crates/kixel/src/integration.rs`
-  to configure inbound-only peers through `Cli::resolve()`
-  (`inbound_tunnel_endpoint`) on the accepting side and drop the redundant
-  manually-pushed `policy.peers` entries on the dialing side (where the
-  outbound URL peer already registers the admission).
 - Plus `just check`.
 
 ## Related

@@ -356,19 +356,22 @@ fn configured(body: &str, flags: &[&str]) -> Result<NodeConfig> {
 fn peer_identity_and_roots_are_unambiguous() {
     let hash = "ac".repeat(32);
     let first = format!(
-        "[connect.tls]\nsystem_roots=false\n[[peer]]\nid='a'\nurl='moql://one'\nroot=''\ncert_hashes=['{hash}']\n"
+        "[connect.tls]\nsystem_roots=false\n[[peer]]\nid='a'\nurl='moql://one'\nroot=''\nsubscribe='public'\ncert_hashes=['{hash}']\n"
     );
     let node = configured(&first, &[]).unwrap();
     assert_eq!(node.relay.connect.tls.system_roots, Some(false));
     assert_eq!(node.relay.cluster.connect[0].root(), None);
-    assert_eq!(
-        node.policy
-            .admit(&crate::test::tls_request(&hash, &[]))
-            .unwrap()
-            .grant()
-            .root,
-        None
-    );
+    let request = crate::test::tls_request(&hash, &[]);
+    let grant = node.policy.admit(&request).unwrap().grant();
+    let granted = moq_relay::auth::Granted::new(&request.path, &grant).unwrap();
+    assert_eq!(request.path, "/tenant-a");
+    assert!(granted.root.is_empty());
+    assert_eq!(granted.subscribe.path, prefixes(&["public"]));
+
+    let implicit = configured(&first.replace("root=''", ""), &[]).unwrap();
+    let grant = implicit.policy.admit(&request).unwrap().grant();
+    let granted = moq_relay::auth::Granted::new(&request.path, &grant).unwrap();
+    assert_eq!(granted.root.as_str(), "tenant-a");
     for (second, error) in [
         ("id='a'".to_owned(), "duplicate peer id"),
         (

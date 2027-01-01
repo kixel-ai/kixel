@@ -89,6 +89,36 @@ fn overlapping_leases_renew_and_revoke_only_live_matches() {
     assert!(policy.admit(&tls_request(&other, &[])).is_err());
 }
 
+#[test]
+fn renewing_one_session_can_race_the_next_sessions_disconnect() {
+    // Run the disconnect synchronously when the first update wakes its
+    // consumer. This places it after the initial scan but before update two.
+    struct Disconnect(Consumer);
+    impl std::task::Wake for Disconnect {
+        fn wake(self: Arc<Self>) {
+            self.0
+                .clone()
+                .close(Reason::Dropped, moq_auth::Bytes::default());
+        }
+    }
+
+    let leaf = "ab".repeat(32);
+    let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
+    let request = tls_request(&leaf, &[]);
+    let mut first = policy.admit(&request).unwrap();
+    let second = policy.admit(&request).unwrap();
+    let waiter = kio::Waiter::new(Arc::new(Disconnect(second.clone())).into());
+    assert!(first.poll_changed(&waiter).is_pending());
+    let expires = Wall::from_unix_secs(2_000_000_000);
+    let updated = policy
+        .renew_matching(Some("edge-a"), None, expires)
+        .unwrap();
+    assert_eq!(first.grant().expires, Some(expires));
+    assert!(second.poll_closed(&kio::Waiter::noop()).is_ready());
+    assert_eq!(second.grant().expires, None);
+    assert_eq!(updated, 1);
+}
+
 proptest! {
     #[test]
     fn peer_grants_are_bounded_by_identity_scopes_and_expiry(

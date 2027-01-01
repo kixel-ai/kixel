@@ -51,6 +51,10 @@ struct ActiveLease {
 }
 
 impl ActiveLease {
+    fn is_live(&self) -> bool {
+        self.producer.poll_closed(&kio::Waiter::noop()).is_pending()
+    }
+
     fn matches(&self, peer_id: Option<&str>, hash: Option<&str>) -> bool {
         peer_id == Some(&self.id) || hash.is_some_and(|hash| self.chain.contains(hash))
     }
@@ -103,15 +107,20 @@ impl Policy {
     ) -> anyhow::Result<usize> {
         let hash = chain_hash.map(normalize_hash).transpose()?;
         let mut state = self.0.lock().expect("policy poisoned");
-        state.prune();
         let mut updated = 0;
-        for lease in &mut state.active {
-            if lease.matches(peer_id, hash.as_deref()) {
+        state.active.retain_mut(|lease| {
+            let matches = lease.matches(peer_id, hash.as_deref());
+            if matches {
                 lease.grant.expires = Some(wire_expiry(expires));
                 lease.producer.update(lease.grant.clone());
-                updated += 1;
             }
-        }
+            // Producer::update ignores closed leases. Sample liveness *after*
+            // the update: closure is irreversible, so every surviving match
+            // has the new grant even if a consumer disconnected mid-scan.
+            let live = lease.is_live();
+            updated += usize::from(matches && live);
+            live
+        });
         Ok(updated)
     }
 
@@ -134,13 +143,12 @@ impl Policy {
         if let Some(hash) = &hash {
             state.revoked_certs.insert(hash.clone());
         }
-        state.prune();
         let mut revoked = 0;
         for lease in state
             .active
             .extract_if(.., |lease| lease.matches(peer_id, hash.as_deref()))
         {
-            if lease.producer.revoke(Reason::Forbidden) == Reason::Forbidden {
+            if lease.is_live() && lease.producer.revoke(Reason::Forbidden) == Reason::Forbidden {
                 revoked += 1;
             }
         }
@@ -149,15 +157,6 @@ impl Policy {
 }
 
 impl State {
-    fn prune(&mut self) {
-        self.active.retain(|lease| {
-            lease
-                .producer
-                .poll_closed(&kio::Waiter::noop())
-                .is_pending()
-        });
-    }
-
     fn admit(&mut self, request: &moq_auth::Request) -> Result<Consumer, moq_relay::auth::Error> {
         if let Some(tls) = &request.tls {
             if request.event.auth().is_some()
@@ -189,7 +188,7 @@ impl State {
             if chain.iter().any(|hash| self.revoked_certs.contains(hash)) {
                 return Err(refused("peer certificate is revoked"));
             }
-            self.prune();
+            self.active.retain(ActiveLease::is_live);
             let Some(peer) = self
                 .peers
                 .iter()

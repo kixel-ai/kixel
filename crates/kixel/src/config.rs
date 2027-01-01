@@ -406,7 +406,6 @@ impl Cli {
                 .or_else(|| cert_hashes.iter().next().cloned())
                 .context("peer needs id or URL")?;
             ensure!(peer_ids.insert(id.clone()), "duplicate peer id {id:?}");
-            let root = endpoint.root.filter(|root| !root.is_empty());
             let publish = prefixes_or_all(&endpoint.publish)?;
             let subscribe = prefixes_or_all(&endpoint.subscribe)?;
             let push = prefixes_or_empty(&endpoint.push)?;
@@ -416,7 +415,9 @@ impl Cli {
             if let Some(url) = url {
                 let mut peer = moq_relay::cluster::Peer::new(url)
                     .with_cost(endpoint.cost.unwrap_or(LOCAL_COST));
-                if let Some(root) = root.clone() {
+                // Outbound peers default to the global root. Inbound grants
+                // default to the requested path, so preserve an explicit "" there.
+                if let Some(root) = endpoint.root.as_deref().filter(|root| !root.is_empty()) {
                     peer = peer.with_root(root);
                 }
                 if kixel {
@@ -437,7 +438,7 @@ impl Cli {
             }
             admission_peers.push(PeerAdmission {
                 id,
-                root,
+                root: endpoint.root,
                 cert_hashes,
                 publish,
                 subscribe,
