@@ -53,7 +53,6 @@ Release procedure:
 
 ## Required
 
-- [Harden CLI, config validation, policy admission, and test proofs](/quest/m1/cli-config-policy-hardening.md) - freezes final CLI surface, fixes fail-open cert expiry and silent scope drops, and adds property tests before v0.1.0
 - [Connect kixel nodes to the kixel.ai control panel](/quest/m1/control-client.md) - supplies `--control` and `--control-token-file` needed by kixel.ai Mesh
 - [Report node relay totals upstream for kixel.ai Mesh](/quest/m1/node-stats-upstream.md) - publishes `.kixel/node/<id>` totals read by the Mesh dashboard
 

@@ -41,13 +41,16 @@ jobs:
         run: |
           rustup target add "${{ matrix.target }}"
           cargo build --locked --release --package kixel --target "${{ matrix.target }}"
-      - name: Verify Linux binary is static and smoke-test it
+      - name: Verify Linux binary is static
         if: startsWith(matrix.name, 'linux-')
         run: |
           binary="target/${{ matrix.target }}/release/kixel"
           file "$binary" | grep -Eq 'statically linked|static-pie linked'
           ldd_output="$(ldd "$binary" 2>&1 || true)"
           grep -Eq 'not a dynamic executable|statically linked' <<<"$ldd_output"
+      - name: Check binary version against release tag
+        run: |
+          binary="target/${{ matrix.target }}/release/kixel"
           version="${RELEASE_TAG#v}"
           version="${version%%-*}"
           test "$("$binary" --version)" = "kixel ${version}"
