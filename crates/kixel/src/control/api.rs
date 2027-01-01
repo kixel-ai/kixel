@@ -175,6 +175,7 @@ impl Phase {
                 Some(e) if e.is_timeout() => "request timed out",
                 Some(e) if e.is_connect() => "connection failed",
                 Some(_) => "HTTP transport failure",
+                None if error.is::<std::io::Error>() => "control stream closed",
                 None if error.is::<InvalidSnapshot>() => "invalid control snapshot",
                 None if error.is::<serde_json::Error>() => "invalid CSR response",
                 None => "certificate verification failed",
