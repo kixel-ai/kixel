@@ -1,14 +1,22 @@
 mod control;
 
-use std::{env, path::PathBuf, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use moq_auth::{Algorithm, Claims, Prefix, SigningKey};
 use moq_net::{frame::Frame, track::Info};
 
-fn client(token: &str) -> Result<moq_tokio::Client> {
+/// A client that trusts only the CA at `ca`, so connecting proves the node's identity.
+fn client(token: &str, ca: &Path) -> Result<moq_tokio::Client> {
     let mut config = moq_tokio::connect::Config::default();
-    config.version = vec!["moq-lite-07".parse().expect("protocol version")];
+    config.tls.root = vec![ca.to_owned()];
+    config.tls.system_roots = Some(false);
+    // The client's own deadline names what failed at each address.
+    config.timeout = Some("10s".parse().map_err(anyhow::Error::msg)?);
     Ok(config
         .init(Default::default())?
         .with_credentials(vec![token.parse()?])
@@ -28,10 +36,11 @@ async fn prepare(key_path: PathBuf, token_path: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn publish_and_subscribe(token_path: PathBuf) -> Result<()> {
+async fn publish_and_subscribe(token_path: PathBuf, ca: PathBuf) -> Result<()> {
     moq_tokio::crypto::install_default();
     let token = tokio::fs::read_to_string(token_path).await?;
-    let url: url::Url = "tcp://127.0.0.1:4444/demo".parse()?;
+    // QUIC alone carries this scheme, where `https` would fall back to WebSocket.
+    let url: url::Url = "moql://localhost:4443/demo".parse()?;
 
     let publisher = moq_tokio::origin::spawn();
     let route = publisher.route("cam", Default::default())?;
@@ -44,30 +53,24 @@ async fn publish_and_subscribe(token_path: PathBuf) -> Result<()> {
                 .with_max_age(None),
         )
         .context("create video track")?;
-    let publisher_session = tokio::time::timeout(
-        Duration::from_secs(10),
-        client(&token)?
-            .with_publisher(publisher.consume())
-            .connect(url.clone()),
-    )
-    .await
-    .context("publisher connection timed out")??;
+    let publisher_session = client(&token, &ca)?
+        .with_publisher(publisher.consume())
+        .connect(url.clone())
+        .await
+        .context("connect publisher")?;
     let group = track.append_group(Frame::new(
         moq_net::Timestamp::from_millis(1)?,
         b"nixos-service-check",
     ))?;
-    #[allow(deprecated)]
-    group.finish()?;
+    let end = group.start + 1;
+    group.finish_at(end)?;
 
     let subscriber = moq_tokio::origin::spawn();
-    let subscriber_session = tokio::time::timeout(
-        Duration::from_secs(10),
-        client(&token)?
-            .with_subscriber(subscriber.clone())
-            .connect(url),
-    )
-    .await
-    .context("subscriber connection timed out")??;
+    let subscriber_session = client(&token, &ca)?
+        .with_subscriber(subscriber.clone())
+        .connect(url)
+        .await
+        .context("connect subscriber")?;
     let broadcast = subscriber.consume().request("cam", None).await?;
     let mut track = broadcast.track("video")?.subscribe(None).await?;
     let mut group = tokio::time::timeout(Duration::from_secs(10), track.recv_group())
@@ -100,7 +103,11 @@ async fn main() -> Result<()> {
             .await
         }
         Some("run") => {
-            publish_and_subscribe(args.next().context("run needs a token path")?.into()).await
+            publish_and_subscribe(
+                args.next().context("run needs a token path")?.into(),
+                args.next().context("run needs a CA path")?.into(),
+            )
+            .await
         }
         Some("control") => {
             let mut next = || {
@@ -114,7 +121,7 @@ async fn main() -> Result<()> {
             control::serve(addr, next()?.into(), next()?.into()).await
         }
         _ => bail!(
-            "usage: kixel-test-client prepare PUBLIC.JWK TOKEN.JWT | run TOKEN.JWT | control ADDR TOKEN PUBLIC.JWK"
+            "usage: kixel-test-client prepare PUBLIC.JWK TOKEN.JWT | run TOKEN.JWT CA.PEM | control ADDR TOKEN PUBLIC.JWK"
         ),
     }
 }
