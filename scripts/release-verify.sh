@@ -1,5 +1,5 @@
 #!/bin/sh
-# Verify that the published installer would accept a signed release.
+# Verify a signed release against the release public keys committed in this repo.
 set -eu
 
 die() {
@@ -7,26 +7,14 @@ die() {
     exit 1
 }
 
-[ "$#" -eq 2 ] || die "usage: $0 DIST INSTALLER"
+[ "$#" -eq 2 ] || die "usage: $0 DIST PUBLIC_KEYS_PEM"
 
 dist=$1
-installer=$2
+public_keys=$2
 
 [ -s "$dist/SHA256SUMS" ] || die "SHA256SUMS is missing or empty in $dist"
 [ -s "$dist/SHA256SUMS.sig" ] || die "SHA256SUMS.sig is missing or empty in $dist"
-[ -s "$installer" ] || die "installer is missing or empty: $installer"
-
-# The installer is only read as text, never run. Its KEYS="..." holds one base64
-# public key per line.
-keys=$(awk '
-    !inside && /^KEYS="/ { inside = 1; found = 1; sub(/^KEYS="/, "") }
-    inside {
-        closing = index($0, "\"")
-        print closing ? substr($0, 1, closing - 1) : $0
-        if (closing) { closed = 1; exit }
-    }
-    END { if (!found || !closed) exit 1 }
-' "$installer") || die "installer has no KEYS assignment"
+[ -s "$public_keys" ] || die "public key file is missing or empty: $public_keys"
 
 temporary_key=$(mktemp)
 cleanup() {
@@ -34,22 +22,40 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
+# Every listed key must be usable, so a typo in one cannot hide behind a match
+# on another.
 count=0
+inside=
 verified=
-while IFS= read -r key; do
-    [ -n "$key" ] || continue
-    count=$((count + 1))
-    printf -- '-----BEGIN PUBLIC KEY-----\n%s\n-----END PUBLIC KEY-----\n' "$key" > "$temporary_key"
+while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+        '-----BEGIN PUBLIC KEY-----')
+            [ -z "$inside" ] || die "public key $count has no END line"
+            inside=1
+            count=$((count + 1))
+            printf '%s\n' "$line" > "$temporary_key"
+            continue
+            ;;
+    esac
+    if [ -z "$inside" ]; then
+        [ -z "$line" ] || die "unexpected content outside a PUBLIC KEY block after key $count"
+        continue
+    fi
+    printf '%s\n' "$line" >> "$temporary_key"
+    [ "$line" = '-----END PUBLIC KEY-----' ] || continue
+    inside=
+
     openssl pkey -pubin -in "$temporary_key" -noout >/dev/null 2>&1 ||
-        die "installer key $count is not a public key"
+        die "public key $count is malformed"
+    openssl pkey -pubin -in "$temporary_key" -noout -text 2>/dev/null |
+        grep -q 'ASN1 OID: prime256v1' || die "public key $count is not a P-256 key"
     if openssl dgst -sha256 -verify "$temporary_key" \
         -signature "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS" >/dev/null 2>&1; then
-        verified=1
+        verified=$count
     fi
-done <<EOF_KEYS
-$keys
-EOF_KEYS
+done < "$public_keys"
 
-[ "$count" -gt 0 ] || die "installer has no release key"
-[ -n "$verified" ] || die "SHA256SUMS is not signed by any of the installer's $count release key(s)"
-echo "release verification: the installer accepts this signature"
+[ -z "$inside" ] || die "public key $count is truncated"
+[ "$count" -gt 0 ] || die "no public key in $public_keys"
+[ -n "$verified" ] || die "SHA256SUMS is not signed by any of the $count key(s) in $public_keys"
+echo "release verification: SHA256SUMS is signed by key $verified of $count in $public_keys"
