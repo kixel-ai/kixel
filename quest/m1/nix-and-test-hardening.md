@@ -6,7 +6,7 @@ Make the NixOS VM service check exercise real QUIC+TLS MoQ traffic on `:4443`
 instead of plaintext TCP on `:4444`, remove dead build/check inputs from
 `flake.nix` and unused/deprecated cruft from `crates/kixel-test-client`,
 replace deprecated upstream `group.finish()` calls across the workspace, and
-split the 2,821-line `crates/kixel/src/integration.rs` monolith into focused
+split the monolithic `crates/kixel/src/integration.rs` file into focused
 modules with deduplicated proxy harnesses and deterministic waits.
 
 Non-goals: redesigning `nix/nixos.nix` options (owned by
@@ -20,10 +20,10 @@ Decided 2027-01-01 with the maintainer (`/quest-plan`, audit follow-up):
 - **Scope one Nix and test hardening quest covering QUIC+TLS VM coverage, dead
   `flake.nix`/`kixel-test-client` cleanup, and `integration.rs`
   modularization.** ✅ Fixes the gap where the NixOS check never actually tests
-  QUIC or TLS, strips dead Nix/Cargo inputs, and breaks up the 2,821-line test
-  monolith before `control-client` and `node-stats-upstream` add more suites
-  (rejected: skipping `integration.rs`; dropping `kixel-test-client` to a port
-  smoke test; leaving as-is).
+  QUIC or TLS, strips dead Nix/Cargo inputs, and breaks up the monolithic
+  integration test file before `node-stats-upstream` and future quests add
+  more suites (rejected: skipping `integration.rs`; dropping
+  `kixel-test-client` to a port smoke test; leaving as-is).
 
 Implementation guidance:
 
@@ -34,12 +34,14 @@ Implementation guidance:
      `pkg-config`).
 2. **Exercise real QUIC+TLS in `nix/test.nix` and clean up
    `crates/kixel-test-client`:**
-   - Generate the VM test certificate in `nix/test.nix` with
-     `-addext "subjectAltName=DNS:localhost,IP:127.0.0.1"`, remove the
+   - Issue a test CA certificate and a separate server leaf certificate in
+     `nix/test.nix` with `basicConstraints=critical,CA:FALSE` and
+     `subjectAltName=DNS:localhost,IP:127.0.0.1` (avoiding self-signed
+     `CA:TRUE` end-entity rejection by `rustls`/`webpki`), remove the
      plaintext `[listen.tcp] tls = false` listener on `:4444`, and wait on
      QUIC `:4443` directly.
-   - Update `crates/kixel-test-client` to trust `/etc/kixel-cert.pem` (passed
-     as a CLI arg) and publish/subscribe over real QUIC+TLS
+   - Update `crates/kixel-test-client` to trust the test CA cert (passed as a
+     CLI arg) and publish/subscribe over real QUIC+TLS
      (`https://localhost:4443/demo` or `moql://localhost:4443/demo`).
    - Remove the unused `serde_json = "1"` dependency from
      `crates/kixel-test-client/Cargo.toml`, drop the hardcoded `"moq-lite-07"`

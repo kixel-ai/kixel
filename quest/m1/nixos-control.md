@@ -90,6 +90,11 @@ Implementation guidance:
        must be absolute paths (`lib.hasPrefix "/"`) and must not start with
        `/nix/store/`.
      - `controlTokenFile` requires `control != null`.
+     - Recursively guard secret file keys in `settings` (`peer_key`,
+       `token_file`, `listen.tls.key`, `cluster.listen.key`, `connect.tls.key`,
+       and per-endpoint `token_file` in `upstream`/`peer`) against both Nix
+       path values (`builtins.isPath`, which would copy the private key or
+       token into the world-readable `/nix/store/`) and `/nix/store/` strings.
    - Set `systemd.services.kixel.environment.XDG_STATE_HOME = "/var/lib"` and
      `systemd.services.kixel.serviceConfig.StateDirectoryMode = "0700"`,
      preserving `StateDirectory = "kixel"`, `WorkingDirectory = "/var/lib/kixel"`,
@@ -100,8 +105,8 @@ Implementation guidance:
    - Update the existing static-mode VM test to use the simplified module API
      (`configFile` or `settings`, verifying `kixel` starts and passes pub/sub).
    - Add a lightweight mock control subcommand in `crates/kixel-test-client`
-     (reusing crates already in `Cargo.lock` once PR #29 merges) serving the
-     loopback HTTP control endpoint
+     (reusing crates already in `Cargo.lock`) serving the loopback HTTP
+     control endpoint
      (`http://127.0.0.1:<port>/v1/projects/<p>/sites/<s>/nodes/<n>`).
    - Add a control-mode NixOS VM test using:
      - a root-owned `0400` token file (proving `LoadCredential` works without
@@ -126,8 +131,11 @@ Implementation guidance:
    - Add a Nix flake check evaluating invalid `services.kixel` configurations
      and asserting that evaluation fails for each guard (`configFile` +
      `settings` together, `/nix/store/` on `configFile` / `controlTokenFile` /
-     `environmentFile`, relative paths, and `controlTokenFile` without
-     `control`), verifying each test fails if its guard is removed.
+     `environmentFile`, relative paths, `controlTokenFile` without `control`,
+     and Nix path values or `/nix/store/` strings on secret keys inside
+     `settings` such as `peer_key`, `token_file`, `listen.tls.key`,
+     `cluster.listen.key`, `connect.tls.key`, and per-endpoint `token_file`),
+     verifying each test fails if its guard is removed.
 
 Tests: `nix build .#kixel --no-link`, native Linux `nix flake check`, and
 `just ci` (if Rust changes).

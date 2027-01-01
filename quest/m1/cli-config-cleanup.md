@@ -39,15 +39,19 @@ Implementation guidance:
      any `[kixel.client]` / `[kixel.peer]` limit is configured in TOML).
    - Update tests in `crates/kixel/src/config/test.rs` to verify TOML push
      limits continue to work and that the removed flags are rejected as unknown.
-2. **Wire `KIXEL_*` env vars and unknown-env rejection (`crates/kixel/src/cli.rs`):**
-   - Enforce unknown `KIXEL_*` environment variable rejection (via
-     `#[usage(unknown_env(prefix = "KIXEL_"))]` on `UsageCli` if `usage-rs`
-     supports declaring env-only `KIXEL_CONTROL_TOKEN` without exposing a raw
-     `--control-token` CLI flag, or via an explicit `KIXEL_*` allowlist check
-     for `KIXEL_TOKEN_FILE` and `KIXEL_CONTROL_TOKEN` alongside `usage-rs`
-     env binding on `--token-file`). Ensure `kixel --help` documents both
-     `KIXEL_TOKEN_FILE` and `KIXEL_CONTROL_TOKEN` and misspelled `KIXEL_*`
+2. **Wire `KIXEL_*` env vars and unknown-env rejection (`crates/kixel/src/cli.rs`,
+   `README.md`):**
+   - Bind `--token-file` to `KIXEL_TOKEN_FILE` via `#[usage(long, env = "KIXEL_TOKEN_FILE")]`
+     (or matching `usage-rs` env attribute) and add
+     `#[usage(unknown_env(prefix = "KIXEL_", allow("KIXEL_CONTROL_TOKEN", "KIXEL_INSTALL_DIR")))]`
+     on `UsageCli` so `kixel --help` documents `KIXEL_TOKEN_FILE` (alongside
+     `--control-token-file`'s `KIXEL_CONTROL_TOKEN` help text), legitimate
+     `KIXEL_CONTROL_TOKEN` and `KIXEL_INSTALL_DIR` variables pass without
+     exposing a raw `--control-token` CLI flag, and misspelled `KIXEL_*`
      variables fail loud at parse time.
+   - Document `enableServiceLinks: false` in `README.md` for Kubernetes pods
+     running beside a `kixel` Service (which would otherwise inject
+     `KIXEL_SERVICE_HOST` / `KIXEL_PORT*` variables).
    - Preserve empty-env behavior (an empty `KIXEL_TOKEN_FILE` leaves config
      file settings in effect) and secret non-echoing (never leak inline
      `--token=...`, `--control-token=...`, or `KIXEL_CONTROL_TOKEN` values in
@@ -62,11 +66,14 @@ Implementation guidance:
 4. **Delete speculative dead `Policy` helpers (`crates/kixel/src/policy.rs`):**
    - Remove `Policy::renew_matching` and `Policy::revoke_matching` (unused in
      production and demoted to `#[cfg(test)]` when PR #29 replaced them with
-     `Policy::replace`), updating `crates/kixel/src/policy/test.rs` to assert
-     the same renewal, pruning, and revocation invariants through the live
-     `Policy` API.
+     `Policy::replace`), migrating all test callers in
+     `crates/kixel/src/policy/test.rs`, `crates/kixel/src/config/test.rs`, and
+     `crates/kixel/src/integration.rs` (preserving the live overlapping-session
+     revocation coverage in `integration.rs` via `Policy::replace` rather than
+     dropping it).
 
-Tests: unit and `proptest` coverage in `cli::test`, `config::test`, and
-`policy::test` (including refusal tests for removed flags, unknown `KIXEL_*`
-env vars, secret non-echoing, and TOML TLS conflicts, verified to fail if their
-guards are removed), plus `just ci`.
+Tests: unit and `proptest` coverage in `cli::test`, `config::test`,
+`policy::test`, and `integration` (including acceptance of
+`KIXEL_CONTROL_TOKEN` and `KIXEL_INSTALL_DIR`, plus refusal tests for removed
+flags, unknown `KIXEL_*` env vars, secret non-echoing, and TOML TLS conflicts,
+verified to fail if their guards are removed), plus `just ci`.

@@ -40,9 +40,10 @@ channel end to end.
 Release procedure:
 
 1. Confirm `crates/kixel/Cargo.toml` version is `0.1.0`, `main` passes
-   `just check` and `nix flake check`, and `RELEASE_SIGNING_KEY` is configured
-   in `kixel-ai/kixel` GitHub Actions secrets matching `kixel.ai`'s release
-   verification key.
+   `just check` and `nix flake check`, `RELEASE_SIGNING_KEY` is configured
+   in `kixel-ai/kixel` GitHub Actions secrets, and the committed in-repo
+   release public key file matches the active key(s) in
+   `https://kixel.ai/install` before tagging.
 2. Tag and push `v0.1.0` on `main`, wait for `.github/workflows/release.yml` to
    complete, and confirm the GitHub Release contains all three `.tar.gz`
    archives plus `SHA256SUMS` and `SHA256SUMS.sig`.
