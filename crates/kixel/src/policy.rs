@@ -22,7 +22,7 @@ fn wire_expiry(expires: Wall) -> Wall {
 #[derive(Clone)]
 pub(crate) struct Policy(Arc<Mutex<State>>);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Rules {
     pub keys: moq_auth::VerifyingSet,
     pub peers: Vec<PeerAdmission>,
@@ -81,11 +81,6 @@ impl ActiveLease {
             self.grant.expires = Some(expires);
             self.producer.update(self.grant.clone());
         }
-    }
-
-    #[cfg(test)]
-    fn matches(&self, peer_id: Option<&str>, hash: Option<&str>) -> bool {
-        peer_id == Some(&self.id) || hash.is_some_and(|hash| self.chain.contains(hash))
     }
 }
 
@@ -161,6 +156,12 @@ impl Policy {
         state.rules = rules;
     }
 
+    /// The current rules, as the starting point for a test's [`Self::replace`].
+    #[cfg(test)]
+    pub(crate) fn rules(&self) -> Rules {
+        self.0.lock().expect("policy poisoned").rules.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn admit(
         &self,
@@ -178,52 +179,6 @@ impl Policy {
             .lock()
             .expect("policy poisoned")
             .admit(request, attached)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn renew_matching(
-        &self,
-        peer_id: Option<&str>,
-        chain_hash: Option<&str>,
-        expires: Wall,
-    ) -> anyhow::Result<()> {
-        let hash = chain_hash.map(normalize_hash).transpose()?;
-        let mut state = self.0.lock().expect("policy poisoned");
-        state.active.retain_mut(|lease| {
-            if lease.matches(peer_id, hash.as_deref()) {
-                lease.renew(wire_expiry(expires));
-            }
-            lease.is_live()
-        });
-        Ok(())
-    }
-
-    /// Remove the peer or deny the chain hash before releasing any matching
-    /// lease. A racing admission either gets revoked here or sees the new rules.
-    #[cfg(test)]
-    pub(crate) fn revoke_matching(
-        &self,
-        peer_id: Option<&str>,
-        chain_hash: Option<&str>,
-    ) -> anyhow::Result<usize> {
-        let hash = chain_hash.map(normalize_hash).transpose()?;
-        let mut state = self.0.lock().expect("policy poisoned");
-        if let Some(id) = peer_id {
-            state.rules.peers.retain(|peer| peer.id != id);
-        }
-        if let Some(hash) = &hash {
-            state.rules.revoked.insert(hash.clone());
-        }
-        let mut revoked = 0;
-        for lease in state
-            .active
-            .extract_if(.., |lease| lease.matches(peer_id, hash.as_deref()))
-        {
-            if lease.is_live() && lease.producer.revoke(Reason::Forbidden) == Reason::Forbidden {
-                revoked += 1;
-            }
-        }
-        Ok(revoked)
     }
 }
 

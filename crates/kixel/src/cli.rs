@@ -13,7 +13,10 @@ use crate::config::{DialMappingFile, Endpoint, EndpointInput, ExposeMappingFile}
     bin = "kixel",
     version = env!("CARGO_PKG_VERSION"),
     unknown_flags = "error",
-    args_override_self = false
+    args_override_self = false,
+    // `control` reads KIXEL_CONTROL_TOKEN itself so that the secret never enters
+    // the parser. The installer reads KIXEL_INSTALL_DIR.
+    unknown_env(prefix = "KIXEL_", allow("KIXEL_CONTROL_TOKEN", "KIXEL_INSTALL_DIR"))
 )]
 struct UsageCli {
     /// Load settings from a TOML file.
@@ -50,29 +53,11 @@ struct UsageCli {
     #[usage(long)]
     peer_key: Option<PathBuf>,
     /// JWT file for upstream links.
-    #[usage(long)]
+    #[usage(long, env = "KIXEL_TOKEN_FILE")]
     token_file: Option<PathBuf>,
     /// Enable kixel-00-wip tunnels and anycast push/listen routing.
     #[usage(long, default_missing = "true", num_args = 0..=1, require_equals = true)]
     kixel: Option<String>,
-    /// Maximum pushed tracks per client. Enables kixel unless explicitly disabled.
-    #[usage(long)]
-    kixel_client_pushes: Option<usize>,
-    /// Maximum queued pushed groups per client. Enables kixel unless explicitly disabled.
-    #[usage(long)]
-    kixel_client_push_groups: Option<usize>,
-    /// Maximum pushed bytes buffered per client. Enables kixel unless explicitly disabled.
-    #[usage(long)]
-    kixel_client_push_buffer: Option<String>,
-    /// Maximum pushed tracks per peer. Enables kixel unless explicitly disabled.
-    #[usage(long)]
-    kixel_peer_pushes: Option<usize>,
-    /// Maximum queued pushed groups per peer. Enables kixel unless explicitly disabled.
-    #[usage(long)]
-    kixel_peer_push_groups: Option<usize>,
-    /// Maximum pushed bytes buffered per peer. Enables kixel unless explicitly disabled.
-    #[usage(long)]
-    kixel_peer_push_buffer: Option<String>,
     /// Static upstream relay URL, repeatable.
     #[usage(long)]
     upstream: Vec<String>,
@@ -114,12 +99,6 @@ pub(crate) struct Cli {
     pub(crate) peer_key: Option<PathBuf>,
     pub(crate) token_file: Option<PathBuf>,
     pub(crate) kixel: Option<bool>,
-    pub(crate) kixel_client_pushes: Option<usize>,
-    pub(crate) kixel_client_push_groups: Option<usize>,
-    pub(crate) kixel_client_push_buffer: Option<String>,
-    pub(crate) kixel_peer_pushes: Option<usize>,
-    pub(crate) kixel_peer_push_groups: Option<usize>,
-    pub(crate) kixel_peer_push_buffer: Option<String>,
     pub(crate) upstreams: Vec<Endpoint>,
     pub(crate) peers: Vec<Endpoint>,
     pub(crate) revoked_certs: BTreeSet<String>,
@@ -180,9 +159,14 @@ impl Cli {
 
 impl UsageCli {
     fn into_cli(self, env_token: Option<OsString>) -> Result<Cli, String> {
+        // An empty variable means unset, but the parser fills an absent flag from
+        // it. Without an empty variable, an empty flag is kept and fails when read.
+        let empty_env = env_token.as_ref().is_some_and(|path| path.is_empty());
         let token_file = self
             .token_file
-            .or_else(|| env_token.filter(|path| !path.is_empty()).map(PathBuf::from));
+            .filter(|path| !(empty_env && path.as_os_str().is_empty()))
+            // The parser skips a value that is not UTF-8, which is a valid path.
+            .or_else(|| env_token.filter(|_| !empty_env).map(PathBuf::from));
         let allow_non_loopback = self
             .allow_non_loopback
             .map(|value| crate::config::parse_bool(&value))
@@ -239,12 +223,6 @@ impl UsageCli {
                 .kixel
                 .map(|value| crate::config::parse_bool(&value))
                 .transpose()?,
-            kixel_client_pushes: self.kixel_client_pushes,
-            kixel_client_push_groups: self.kixel_client_push_groups,
-            kixel_client_push_buffer: self.kixel_client_push_buffer,
-            kixel_peer_pushes: self.kixel_peer_pushes,
-            kixel_peer_push_groups: self.kixel_peer_push_groups,
-            kixel_peer_push_buffer: self.kixel_peer_push_buffer,
             upstreams: self
                 .upstream
                 .into_iter()

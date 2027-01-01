@@ -59,6 +59,17 @@ In static mode `--peer URL,cert=HASH` and TOML `cert_hashes` restrict both
 inbound and outbound mTLS to the listed, unrevoked SHA-256 leaf hashes. TLS
 still verifies the certificate chain and server name.
 
+## Environment
+
+`KIXEL_TOKEN_FILE` sets `--token-file`, and an empty value counts as unset.
+`KIXEL_CONTROL_TOKEN` holds the control token itself. To catch typos, the node
+refuses to start when it finds any other `KIXEL_*` variable, except the
+installer's `KIXEL_INSTALL_DIR`.
+
+Kubernetes injects variables such as `KIXEL_SERVICE_HOST` and `KIXEL_PORT` into
+pods that share a namespace with a Service named `kixel` or `kixel-*`. Set
+`enableServiceLinks: false` in the pod spec to keep them out.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.

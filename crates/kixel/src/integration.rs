@@ -959,7 +959,9 @@ fn local_mtls_peer_grant_carries_a_broadcast_over_the_local_link() {
     let grant = lease.grant();
     assert_eq!(grant.link, Some(moq_auth::Link::Peer));
     let expires = kio::clock::Wall::from_unix_secs(2_000_000_000);
-    policy.renew_matching(None, Some(&leaf), expires).unwrap();
+    let mut rules = policy.rules();
+    rules.deadlines.insert(leaf, expires);
+    policy.replace(rules);
     assert_eq!(lease.grant().expires, Some(expires));
 
     sim_run(async {
@@ -1611,10 +1613,14 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         .expect("overlapping reconnect is admitted");
     assert!(listed.poll_closed(&kio::Waiter::noop()).is_pending());
     assert!(overlapping.poll_closed(&kio::Waiter::noop()).is_pending());
-    let hash = Some(local_identity.hash.as_str());
     let expires = kio::clock::wall() + Duration::from_secs(3600);
-    policy.renew_matching(None, hash, expires).unwrap();
-    assert_eq!(policy.revoke_matching(None, hash).unwrap(), 2);
+    let mut rules = policy.rules();
+    rules.deadlines.insert(local_identity.hash.clone(), expires);
+    policy.replace(rules.clone());
+    assert!(listed.poll_closed(&kio::Waiter::noop()).is_pending());
+    assert!(overlapping.poll_closed(&kio::Waiter::noop()).is_pending());
+    rules.revoked.insert(local_identity.hash.clone());
+    policy.replace(rules);
     for session in [listed, overlapping] {
         let _ = kio::clock::timeout(
             Duration::from_secs(10),
