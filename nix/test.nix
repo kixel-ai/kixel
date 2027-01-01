@@ -16,50 +16,168 @@ let
   };
 in
 
-pkgs.testers.nixosTest {
-  name = "kixel-service";
+{
+  nixos = pkgs.testers.nixosTest {
+    name = "kixel-service";
 
-  nodes.machine = { lib, pkgs, ... }:
-    {
-      imports = [ module ];
+    nodes.machine = { lib, pkgs, ... }:
+      {
+        imports = [ module ];
 
-      services.kixel = {
-        enable = true;
-        inherit package;
-        configFile = "/etc/kixel-test.toml";
-        authKey = "/etc/kixel-public.jwk";
+        services.kixel = {
+          enable = true;
+          inherit package;
+          configFile = "/etc/kixel-test.toml";
+        };
+
+        systemd.services.kixel.wantedBy = lib.mkForce [ ];
+
+        environment.etc."kixel-test.toml".text = ''
+          auth_key = "/etc/kixel-public.jwk"
+
+          [listen]
+          bind = "127.0.0.1:4443"
+
+          [listen.tls]
+          cert = "/etc/kixel-cert.pem"
+          key = "/etc/kixel-key.pem"
+
+          [listen.tcp]
+          bind = "127.0.0.1:4444"
+          tls = false
+        '';
+
+        environment.systemPackages = [ pkgs.iproute2 pkgs.openssl testClient ];
+        virtualisation.graphics = false;
       };
 
-      systemd.services.kixel.wantedBy = lib.mkForce [ ];
+    testScript = ''
+      start_all()
+      machine.succeed("openssl req -x509 -newkey rsa:2048 -nodes -keyout /etc/kixel-key.pem -out /etc/kixel-cert.pem -subj /CN=localhost -days 1")
+      machine.succeed("chown kixel:kixel /etc/kixel-key.pem /etc/kixel-cert.pem && chmod 0640 /etc/kixel-key.pem /etc/kixel-cert.pem")
+      machine.succeed("kixel-test-client prepare /etc/kixel-public.jwk /etc/kixel-token.jwt")
+      machine.succeed("chown kixel:kixel /etc/kixel-public.jwk /etc/kixel-token.jwt && chmod 0640 /etc/kixel-public.jwk /etc/kixel-token.jwt")
+      machine.systemctl("start kixel.service")
+      machine.wait_for_unit("kixel.service")
+      machine.wait_for_open_port(4444)
+      machine.succeed("ss -H -lun 'sport = :4443' | grep -q .")
+      machine.succeed("kixel-test-client run /etc/kixel-token.jwt")
+      machine.succeed("systemctl is-active --quiet kixel.service")
+    '';
+  };
 
-      environment.etc."kixel-test.toml".text = ''
-        [listen]
-        bind = "127.0.0.1:4443"
+  nixos-control = pkgs.testers.nixosTest {
+    name = "kixel-control";
 
-        [listen.tls]
-        cert = "/etc/kixel-cert.pem"
-        key = "/etc/kixel-key.pem"
+    nodes.machine = { lib, pkgs, ... }:
+      {
+        imports = [ module ];
 
-        [listen.tcp]
-        bind = "127.0.0.1:4444"
-        tls = false
-      '';
+        services.kixel = {
+          enable = true;
+          inherit package;
+          settings = {
+            # Enrollment needs a private address, here the test VLAN's.
+            cluster_listen = "192.168.1.1:4445";
+            listen = {
+              bind = "127.0.0.1:4443";
+              tls.cert = "/etc/kixel-cert.pem";
+              tls.key = "/etc/kixel-key.pem";
+              tcp.bind = "127.0.0.1:4444";
+              tcp.tls = false;
+            };
+          };
+          # The escape must survive systemd's specifier expansion.
+          control = "http://127.0.0.1:8080/v1/projects/a%20project/sites/site/nodes/node";
+          controlTokenFile = "/run/secrets/control-token";
+        };
 
-      environment.systemPackages = [ pkgs.iproute2 pkgs.openssl testClient ];
-      virtualisation.graphics = false;
-    };
+        systemd.services.kixel.wantedBy = lib.mkForce [ ];
 
-  testScript = ''
-    start_all()
-    machine.succeed("openssl req -x509 -newkey rsa:2048 -nodes -keyout /etc/kixel-key.pem -out /etc/kixel-cert.pem -subj /CN=localhost -days 1")
-    machine.succeed("chown kixel:kixel /etc/kixel-key.pem /etc/kixel-cert.pem && chmod 0640 /etc/kixel-key.pem /etc/kixel-cert.pem")
-    machine.succeed("kixel-test-client prepare /etc/kixel-public.jwk /etc/kixel-token.jwt")
-    machine.succeed("chown kixel:kixel /etc/kixel-public.jwk /etc/kixel-token.jwt && chmod 0640 /etc/kixel-public.jwk /etc/kixel-token.jwt")
-    machine.systemctl("start kixel.service")
-    machine.wait_for_unit("kixel.service")
-    machine.wait_for_open_port(4444)
-    machine.succeed("ss -H -lun 'sport = :4443' | grep -q .")
-    machine.succeed("kixel-test-client run /etc/kixel-token.jwt")
-    machine.succeed("systemctl is-active --quiet kixel.service")
-  '';
+        systemd.services.mock-control.serviceConfig.ExecStart =
+          "${testClient}/bin/kixel-test-client control 127.0.0.1:8080 /run/secrets/control-token /etc/kixel-public.jwk";
+
+        environment.systemPackages = [ pkgs.iproute2 pkgs.openssl testClient ];
+        virtualisation.graphics = false;
+      };
+
+    testScript = ''
+      # Compare grep's status exactly: an error must not pass for "no match".
+      def absent(what):
+          machine.succeed(f"status=0; grep -rqFf /root/tokens {what} || status=$?; test $status -eq 1")
+
+      def check_secrets():
+          machine.succeed("journalctl --sync && rm -rf /tmp/seen && mkdir /tmp/seen")
+          machine.succeed("journalctl -b --no-pager -o export > /tmp/seen/journal")
+          machine.succeed("systemctl cat kixel.service > /tmp/seen/unit")
+          machine.succeed("systemctl show kixel.service > /tmp/seen/properties")
+          machine.succeed("grep -q 'Started kixel live-networking node' /tmp/seen/journal")
+          machine.succeed("grep -q '^LoadCredential=control-token:/run/secrets/control-token$' /tmp/seen/unit")
+          absent("/tmp/seen")
+
+      def check_running():
+          machine.wait_for_open_port(4444)
+          machine.succeed("ss -H -lun 'sport = :4443' | grep -q .")
+          machine.succeed("ss -H -lun 'src 192.168.1.1:4445' | grep -q .")
+          machine.succeed("kixel-test-client run /etc/kixel-token.jwt")
+          machine.succeed("systemctl is-active --quiet kixel.service")
+          pid = machine.succeed("systemctl show -P MainPID kixel.service").strip()
+          machine.succeed(f"tr '\\0' ' ' < /proc/{pid}/cmdline | grep -qF -- '--control-token-file /run/credentials/kixel.service/control-token'")
+          absent(f"/proc/{pid}/cmdline /proc/{pid}/environ")
+          check_secrets()
+          return pid
+
+      start_all()
+      machine.succeed("openssl req -x509 -newkey rsa:2048 -nodes -keyout /etc/kixel-key.pem -out /etc/kixel-cert.pem -subj /CN=localhost -days 1")
+      machine.succeed("chown kixel:kixel /etc/kixel-key.pem /etc/kixel-cert.pem && chmod 0640 /etc/kixel-key.pem /etc/kixel-cert.pem")
+      machine.succeed("kixel-test-client prepare /etc/kixel-public.jwk /etc/kixel-token.jwt")
+
+      # Generated here so the token exists in no derivation, and never echoed.
+      machine.succeed("install -d -m 0755 /run/secrets && umask 377 && openssl rand -hex 32 > /run/secrets/control-token")
+      machine.succeed("umask 77 && cp /run/secrets/control-token /root/tokens && grep -qxE '[0-9a-f]{64}' /root/tokens")
+      machine.succeed("test \"$(stat -c '%U %a' /run/secrets/control-token)\" = 'root 400'")
+      machine.fail("runuser -u kixel -- cat /run/secrets/control-token")
+
+      with subtest("enroll with a root-only token"):
+          machine.succeed("systemctl start mock-control.service")
+          machine.wait_for_open_port(8080)
+          machine.succeed("systemctl start kixel.service")
+          first = check_running()
+          # The credential really holds what the leak checks search for.
+          machine.succeed("grep -qxFf /root/tokens /run/credentials/kixel.service/control-token")
+
+      with subtest("the token is in no store path of the service"):
+          machine.succeed("nix-store -qR \"$(readlink -f /etc/systemd/system/kixel.service)\" > /tmp/closure")
+          machine.succeed("grep -q -- '-kixel-' /tmp/closure")
+          absent("$(cat /tmp/closure)")
+
+      with subtest("keep state private"):
+          state = machine.succeed("find /var/lib/kixel -mindepth 1 -maxdepth 1").split()
+          assert len(state) == 1, state
+          for path, mode in [("/var/lib/kixel", "700"), (state[0], "700"), (f"{state[0]}/key.pem", "600"), (f"{state[0]}/snapshot.json", "600")]:
+              actual = machine.succeed(f"stat -c '%U %a' {path}").strip()
+              assert actual == f"kixel {mode}", f"{path}: {actual}"
+          absent("/var/lib/kixel")
+          key = machine.succeed(f"sha256sum {state[0]}/key.pem")
+
+      with subtest("restart from cached state during an outage"):
+          machine.succeed("systemctl stop mock-control.service")
+          machine.wait_for_closed_port(8080)
+          machine.succeed("systemctl restart kixel.service")
+          assert check_running() != first
+          machine.succeed("journalctl -u kixel.service | grep -q 'connection failed'")
+          assert machine.succeed(f"sha256sum {state[0]}/key.pem") == key
+
+      with subtest("a refused token stops startup despite the cache"):
+          machine.succeed("systemctl start mock-control.service")
+          machine.wait_for_open_port(8080)
+          machine.succeed("umask 377 && openssl rand -hex 32 > /run/secrets/next && mv -f /run/secrets/next /run/secrets/control-token")
+          machine.succeed("cat /run/secrets/control-token >> /root/tokens && test \"$(sort -u /root/tokens | wc -l)\" = 2")
+          machine.succeed("systemctl restart kixel.service")
+          machine.wait_until_succeeds("journalctl -u kixel.service | grep -q 'refused with HTTP 401'")
+          machine.succeed("systemctl stop kixel.service")
+          machine.wait_for_closed_port(4444)
+          check_secrets()
+    '';
+  };
 }

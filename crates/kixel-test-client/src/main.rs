@@ -1,3 +1,5 @@
+mod control;
+
 use std::{env, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, bail};
@@ -100,6 +102,19 @@ async fn main() -> Result<()> {
         Some("run") => {
             publish_and_subscribe(args.next().context("run needs a token path")?.into()).await
         }
-        _ => bail!("usage: kixel-test-client prepare PUBLIC.JWK TOKEN.JWT | run TOKEN.JWT"),
+        Some("control") => {
+            let mut next = || {
+                args.next()
+                    .context("control needs a listen address, a bearer token path and a JWK path")
+            };
+            let addr = next()?
+                .to_str()
+                .context("listen address is not UTF-8")?
+                .parse()?;
+            control::serve(addr, next()?.into(), next()?.into()).await
+        }
+        _ => bail!(
+            "usage: kixel-test-client prepare PUBLIC.JWK TOKEN.JWT | run TOKEN.JWT | control ADDR TOKEN PUBLIC.JWK"
+        ),
     }
 }

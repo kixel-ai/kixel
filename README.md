@@ -59,6 +59,34 @@ In static mode `--peer URL,cert=HASH` and TOML `cert_hashes` restrict both
 inbound and outbound mTLS to the listed, unrevoked SHA-256 leaf hashes. TLS
 still verifies the certificate chain and server name.
 
+### NixOS
+
+The flake's `nixosModules.default` runs the node as a sandboxed service:
+
+```nix
+services.kixel = {
+  enable = true;
+  control = "https://<control-host>/v1/projects/<project>/sites/<site>/nodes/<node>";
+  controlTokenFile = "/run/secrets/kixel-control-token";
+  settings = {
+    cluster_listen = "10.0.0.8:4443";
+    listen.bind = "0.0.0.0:4433";
+    listen.tls.cert = "/run/secrets/kixel-public.pem";
+    listen.tls.key = "/run/secrets/kixel-public.key";
+  };
+};
+```
+
+`settings` holds any TOML option and is rendered into the world-readable Nix
+store. Name secrets there by absolute path outside the store. To manage the
+TOML yourself, set `configFile` instead. `extraArgs` adds command-line flags.
+
+systemd reads `controlTokenFile` as root, so the `kixel` user needs no access
+to it. Restart the service after replacing it. An `environmentFile` that sets
+`KIXEL_CONTROL_TOKEN` also works. The `kixel` user must be able to read every
+file named in `settings`. Node state stays in `/var/lib/kixel`, which only that
+user can read.
+
 ## Environment
 
 `KIXEL_TOKEN_FILE` sets `--token-file`, and an empty value counts as unset.

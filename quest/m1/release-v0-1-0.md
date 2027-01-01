@@ -54,10 +54,6 @@ Release procedure:
      `kixel 0.1.0`.
    - `nix run github:kixel-ai/kixel/v0.1.0 -- --version` prints `kixel 0.1.0`.
 
-## Required
-
-- [Simplify services.kixel NixOS module and support control enrollment](/quest/m1/nixos-control.md) - settles the pre-v0.1.0 NixOS module API before tagging
-
 ## Waiting
 
 - kixel.ai: deploy the node control endpoint. Check: a `kixel --control` node enrolls, receives a snapshot, renews, and drops a revoked peer against the live `kixel.ai` endpoint, which refuses a CSR for an IP another live node advertises.

@@ -8,11 +8,15 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
+axum = "0.8"
+futures-util = "0.3"
 moq-auth = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["client"] }
 moq-net = { git = "https://github.com/moq-dev/moq.git", branch = "main", features = ["_kixel"] }
 moq-tokio = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["_kixel"] }
+rcgen = { version = "0.14.12", features = ["x509-parser"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs"] }
+time = { version = "0.3", features = ["formatting"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "fs", "net"] }
 url = "2"
 
 [lints]

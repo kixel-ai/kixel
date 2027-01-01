@@ -9,8 +9,7 @@ replace deprecated upstream `group.finish()` calls across the workspace, and
 split the monolithic `crates/kixel/src/integration.rs` file into focused
 modules with deduplicated proxy harnesses and deterministic waits.
 
-Non-goals: redesigning `nix/nixos.nix` options (owned by
-[nixos-control.md](/quest/m1/nixos-control.md)); changing `kixel` production
+Non-goals: redesigning `nix/nixos.nix` options; changing `kixel` production
 runtime behavior; or adding KVM runners to GitHub Actions.
 
 ## Plan
@@ -43,9 +42,7 @@ Implementation guidance:
    - Update `crates/kixel-test-client` to trust the test CA cert (passed as a
      CLI arg) and publish/subscribe over real QUIC+TLS
      (`https://localhost:4443/demo` or `moql://localhost:4443/demo`).
-   - Remove the unused `serde_json = "1"` dependency from
-     `crates/kixel-test-client/Cargo.toml`, drop the hardcoded `"moq-lite-07"`
-     version pin if `moq-tokio`'s default protocol version list negotiates
+   - In `crates/kixel-test-client`, drop the hardcoded `"moq-lite-07"` version pin if `moq-tokio`'s default protocol version list negotiates
      cleanly, and replace deprecated `#[allow(deprecated)] group.finish()` calls
      with the current upstream `moq-net` group-close API across both
      `crates/kixel-test-client` and `crates/kixel`.
@@ -72,7 +69,3 @@ the cert trust or breaking TLS fails the VM check).
 
 - linux - `nix flake check` runs the KVM NixOS VM test
 - nix - verifies `flake.nix` and `nix/test.nix`
-
-## Related
-
-- [Simplify services.kixel NixOS module and support control enrollment](/quest/m1/nixos-control.md) - shares `nix/test.nix` and `crates/kixel-test-client`
