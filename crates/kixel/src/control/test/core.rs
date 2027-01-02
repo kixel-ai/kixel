@@ -47,6 +47,8 @@ fn capacity_guard_refuses_the_next_byte() {
 
 #[test]
 fn sse_event_transition_preserves_the_bound_across_fields() {
+    assert_eq!(kixel_control::line_kind(b"data"), 2);
+    assert_eq!(kixel_control::line_kind(b"event"), 4);
     let snapshot = kixel_control::event_step(0, 1, 0);
     assert!(kixel_control::event_snapshot(snapshot));
     let data = kixel_control::event_step(snapshot, 2, 3);
@@ -54,10 +56,11 @@ fn sse_event_transition_preserves_the_bound_across_fields() {
     assert!(kixel_control::event_snapshot(data));
     let other = kixel_control::event_step(data, 4, 0);
     assert!(!kixel_control::event_snapshot(other));
-    assert_eq!(
-        kixel_control::event_step(data, 2, 2 * 1024 * 1024),
-        usize::MAX
-    );
+    assert!(!kixel_control::event_valid(kixel_control::event_step(
+        data,
+        2,
+        2 * 1024 * 1024,
+    )));
 }
 
 #[test]

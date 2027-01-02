@@ -139,15 +139,10 @@ impl Reporter {
 /// relay stats track, so a wall-clock correction never moves them backwards.
 fn timestamp(now: kio::clock::Instant) -> Result<Timestamp> {
     let (start, wall) = kio::clock::origin();
-    let origin = wall
+    let since = wall
         .saturating_duration_since(moq_net::clock::EPOCH)
-        .as_millis()
-        .try_into()?;
-    let elapsed = now
-        .saturating_duration_since(start)
-        .as_millis()
-        .try_into()?;
-    let millis = kixel_control::timestamp_millis(origin, elapsed);
+        .saturating_add(now.saturating_duration_since(start));
+    let millis = kixel_control::timestamp_millis(0, since.as_millis().try_into()?);
     Ok(Timestamp::from_millis(millis.try_into()?)?)
 }
 

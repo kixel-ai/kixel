@@ -210,11 +210,11 @@ impl Event {
         match field {
             "event" => {
                 self.state = kixel_control::event_step(self.state, kind, 0);
-                ensure!(self.state != usize::MAX, "oversize snapshot");
+                ensure!(kixel_control::event_valid(self.state), "oversize snapshot");
             }
             "data" => {
                 self.state = kixel_control::event_step(self.state, kind, value.len());
-                ensure!(self.state != usize::MAX, "oversize snapshot");
+                ensure!(kixel_control::event_valid(self.state), "oversize snapshot");
                 self.data.push_str(value);
                 self.data.push('\n');
             }

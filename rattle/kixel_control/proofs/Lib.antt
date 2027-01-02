@@ -2,9 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.kixel_control.specs use Bounded
-from RattleGenerated.Prelude use ℕ
+from RattleGenerated.Prelude use ℕ, ◌+◌, ◌-◌, ◌≤◌
 
-pub line-bound : (n : ℕ) → Bounded n → Bounded n
-line-bound n h = h
+pub append-bound :
+    (current added : ℕ) → Bounded current → added ≤ 2097152 - current → Bounded (current + added)
+append-bound current added current-bound added-bound = grind_qf
 
-pub ruleset default_tactic = (auto, line-bound)
+pub ruleset default_tactic = (auto, append-bound)

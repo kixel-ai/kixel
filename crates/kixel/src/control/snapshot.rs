@@ -249,6 +249,29 @@ struct Pin {
     authorities: Arc<BTreeSet<String>>,
 }
 
+fn active_authorities(
+    authorities: &Arc<BTreeSet<String>>,
+    revoked: &BTreeSet<String>,
+) -> Arc<BTreeSet<String>> {
+    if authorities.is_disjoint(revoked) {
+        return authorities.clone();
+    }
+    Arc::new(authorities.difference(revoked).cloned().collect())
+}
+
+fn union_authorities(
+    previous: &Arc<BTreeSet<String>>,
+    current: &Arc<BTreeSet<String>>,
+) -> Arc<BTreeSet<String>> {
+    if previous.is_subset(current) {
+        return current.clone();
+    }
+    if current.is_subset(previous) {
+        return previous.clone();
+    }
+    Arc::new(previous.union(current).cloned().collect())
+}
+
 struct Registration {
     target: Peer,
     handle: Dial,
@@ -274,16 +297,23 @@ impl Dials {
             let url = url::Url::parse(target.url())?;
             let key = url.as_str().trim_end_matches('/');
             let mut old = self.0.remove(key);
+            let authorities = active_authorities(&plan.authorities, &rules.revoked);
             let mut allowed: BTreeMap<_, _> = target
                 .fingerprints()
                 .unwrap_or_default()
                 .iter()
                 .map(|hash| {
+                    let authorities = old
+                        .as_ref()
+                        .filter(|entry| entry.id == id)
+                        .and_then(|entry| entry.allowed.get(hash))
+                        .map(|previous| union_authorities(&previous.authorities, &authorities))
+                        .unwrap_or_else(|| authorities.clone());
                     (
                         hash.clone(),
                         Pin {
                             expires: rules.deadlines[hash],
-                            authorities: plan.authorities.clone(),
+                            authorities,
                         },
                     )
                 })
@@ -292,9 +322,16 @@ impl Dials {
                 let eligible: BTreeSet<_> = allowed
                     .iter()
                     .filter(|(hash, pin)| {
+                        let history_revoked = old
+                            .as_ref()
+                            .filter(|entry| entry.id == id)
+                            .and_then(|entry| entry.allowed.get(*hash))
+                            .is_some_and(|previous| {
+                                !previous.authorities.is_disjoint(&rules.revoked)
+                            });
                         kixel_control::pin_transition(
                             true,
-                            false,
+                            history_revoked || pin.authorities.is_empty(),
                             pin.expires
                                 .saturating_duration_since(Wall::UNIX_EPOCH)
                                 .as_secs(),
@@ -336,17 +373,13 @@ impl Dials {
                                     .as_secs(),
                                 now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                                 rules.revoked.contains(hash),
-                                false,
+                                !pin.authorities.is_disjoint(&rules.revoked),
                             ) == 0
                             {
                                 return false;
                             }
-                            let authorities = Arc::new(
-                                pin.authorities
-                                    .union(&current.authorities)
-                                    .cloned()
-                                    .collect(),
-                            );
+                            let authorities =
+                                union_authorities(&pin.authorities, &current.authorities);
                             pin.expires = current.expires;
                             pin.authorities = authorities;
                             return true;

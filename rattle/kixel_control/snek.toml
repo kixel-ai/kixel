@@ -21,6 +21,7 @@ exports = [
     "kixel_control::url::valid_control_parts",
     "kixel_control::sse::event_step",
     "kixel_control::sse::event_snapshot",
+    "kixel_control::sse::event_valid",
     "kixel_control::url::valid_token",
     "kixel_control::report::timestamp_millis",
     "kixel_control::report::role_slot",
