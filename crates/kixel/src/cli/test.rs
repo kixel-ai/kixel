@@ -97,4 +97,39 @@ proptest! {
         let args = prefix.into_iter().chain([format!("--token={secret}")]).map(Into::into);
         prop_assert_eq!(Cli::parse(args).unwrap_err(), "error: unrecognized argument: --token");
     }
+
+    #[test]
+    fn any_undeclared_kixel_env_is_refused_without_its_value(
+        suffix in "[A-Z][A-Z0-9_]{0,15}",
+        value in "[a-z]{12}",
+    ) {
+        let kdl = UsageCli::to_kdl();
+        prop_assert!(kdl.contains(r#"unknown_env prefix="KIXEL_""#), "{kdl}");
+        let name = format!("KIXEL_{suffix}");
+        let known = ["KIXEL_CONTROL_TOKEN", "KIXEL_INSTALL_DIR"];
+        let is_known = matches!(
+            name.as_str(),
+            "KIXEL_TOKEN_FILE" | "KIXEL_CONTROL_TOKEN" | "KIXEL_INSTALL_DIR"
+        );
+        let unknown = usage_rs::env::unknown(
+            UsageCli::spec().root,
+            "KIXEL_",
+            &known,
+            [OsStr::new(&name), OsStr::new("KIXELS"), OsStr::new("MY_KIXEL_TOKEN")],
+        );
+        if is_known {
+            prop_assert!(unknown.is_empty(), "known variable flagged: {unknown:?}");
+        } else {
+            prop_assert_eq!(&unknown, &[name.clone()]);
+            let error = usage_rs::render_failure(
+                UsageCli::spec(),
+                &[],
+                &usage_rs::Error::UnknownEnv(Box::new(usage_rs::UnknownEnv {
+                    prefix: "KIXEL_",
+                    names: unknown,
+                })),
+            );
+            prop_assert!(error.contains(&name) && !error.contains(&value), "{error}");
+        }
+    }
 }
