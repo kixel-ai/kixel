@@ -55,3 +55,8 @@ Tests: `just prove`, `just rattle`, and `just ci`.
 ## Closes
 
 - [kixel-ai/kixel#53](https://github.com/kixel-ai/kixel/issues/53) - policy replacement relies on callers to clear tunnel scopes when `kixel` is disabled
+
+## Related
+
+- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - extends `rattle/kixel_policy/src/engine.rt` for in-place peer scope updates while preserving `#53`'s `kixel: false` revocation
+- [Toggle kixel services at runtime without rebuilding Relay](/quest/m2/runtime-kixel-toggle.md) - keeps `kixel_policy` fail-closed while removing full `Relay` rebuilds on `kixel` flips
