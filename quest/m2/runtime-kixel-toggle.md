@@ -13,10 +13,8 @@ and accepted peer sessions without tunnel scopes uninterrupted.
 
 Non-goals: weakening or overriding `kixel_policy`'s proven fail-closed
 revocation of accepted peer leases that still hold active tunnel/push scopes
-when `rules.kixel` flips `true -> false` (owned by
-[policy-kixel-off-revocation.md](/quest/m2/policy-kixel-off-revocation.md);
-those accepted peers reconnect cleanly with empty tunnel scopes rather than
-staying on the pre-flip lease).
+when `rules.kixel` flips `true -> false` (#53). Those peers reconnect
+with empty tunnel scopes.
 
 ## Plan
 
@@ -75,5 +73,4 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 
 ## Related
 
-- [Enforce fail-closed tunnel revocation in kixel_policy when kixel is disabled](/quest/m2/policy-kixel-off-revocation.md) - proves fail-closed `kixel: false` revocation in `rattle/kixel_policy`, preserved by this quest
 - [Align MoQ upstream priority, standby failover defaults, implementation tag, and two-phase drain](/quest/m2/moq-routing-and-relay-lifecycle.md) - adopts `Builder::with_cluster_shutdown` two-phase drain in `control.rs`

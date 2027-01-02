@@ -4,15 +4,13 @@
 
 Close the remaining proof gaps in `rattle/kixel_policy` (and its shared
 `rattle/kixel_hash` fingerprint helper) beyond the `kixel: false` revocation
-fix owned by [policy-kixel-off-revocation.md](/quest/m2/policy-kixel-off-revocation.md),
-so `kixel_policy`'s AnTT theorems mechanically prove its actual admission,
+fix (#53), so `kixel_policy`'s AnTT theorems mechanically prove its actual admission,
 normalization, path-containment, and lease-tracking security invariants rather
 than only metadata flags.
 
-Non-goals: duplicating the `kixel: false` scope-revocation fix in
-[policy-kixel-off-revocation.md](/quest/m2/policy-kixel-off-revocation.md)
-(`#53`); rewriting `crates/kixel/src/policy.rs`'s async/lock wrapper (retired
-in Wave 2); adding new policy features outside the existing admission and lease
+Non-goals: duplicating the `kixel: false` scope-revocation fix (#53),
+rewriting `crates/kixel/src/policy.rs`'s async/lock wrapper (retired
+in Wave 2), or adding new policy features outside the existing admission and lease
 contract.
 
 ## Plan
@@ -65,6 +63,5 @@ Linux `nix flake check`.
 
 ## Related
 
-- [Enforce fail-closed tunnel revocation in kixel_policy when kixel is disabled](/quest/m2/policy-kixel-off-revocation.md) - owns `#53` (`kixel: false` effective-direction normalization and `Sound` theorem extension)
 - [kixel-ai/snek#994](https://github.com/kixel-ai/snek/issues/994) - upstream shared runtime deduplication
 - [kixel-ai/snek#995](https://github.com/kixel-ai/snek/issues/995) - upstream panic/trap default for `rt::must`

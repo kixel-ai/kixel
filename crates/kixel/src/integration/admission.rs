@@ -515,6 +515,27 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
     );
     drop(_svc_a_acc);
 
+    // An enabled lease with no tunnel scopes survives disabling kixel, even
+    // when the incoming static policy still lists all four directions.
+    let mut empty = initial_rules.clone();
+    empty.kixel = true;
+    let peer = &mut empty.peers[0];
+    peer.dial = Default::default();
+    peer.accept = Default::default();
+    peer.push = Default::default();
+    peer.listen = Default::default();
+    server.policy.replace(empty);
+    server.policy.replace(initial_rules.clone());
+    let _still_live = client
+        .origin
+        .route("pub-a/after-off", Default::default())
+        .unwrap();
+    wait_for_route(&server.origin, "pub-a/after-off").await;
+    assert_eq!(
+        connected_link_ids(&client.peers).await,
+        (client_ids.clone(), 0)
+    );
+
     // Step 1: flip kixel false -> true and widen publish/subscribe in place.
     let mut wide_rules = initial_rules.clone();
     wide_rules.kixel = true;
@@ -756,13 +777,14 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
     let mut kixel_off = replaced_rules.clone();
     kixel_off.kixel = false;
     server.policy.replace(kixel_off);
+    // A stale renewal racing delivery of the close cannot revive this lease.
+    server.policy.replace(replaced_rules.clone());
     let closed = kio::clock::timeout(Duration::from_secs(10), conn.closed())
         .await
         .expect("kixel: false revocation did not close peer");
     assert_closed_session_error(closed, moq_net::SessionError::Unauthorized);
 
     // (b) peer.root change revokes immediately with Unauthorized (Forbidden).
-    server.policy.replace(replaced_rules.clone());
     let conn = mtls_client(&fixture.mesh.root, &edge_id.cert, &edge_id.key)
         .connect(cluster_url.clone())
         .await
