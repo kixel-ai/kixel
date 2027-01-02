@@ -399,6 +399,9 @@ async fn local_ipv6_oversize_never_becomes_a_truncated_valid_packet() {
     let tx = UdpSocket::bind("[::1]:0").await.unwrap();
     tx.connect(rx.io.local_addr().unwrap()).await.unwrap();
     tx.send(&vec![0; UDP_MAX_PACKET + 1]).await.unwrap();
+    // A drop alone cannot qualify as a reply and disable ICMP failover.
+    rx.io.readable().await.unwrap();
+    assert!(futures_util::poll!(std::pin::pin!(rx.receive(|_, _| unreachable!()))).is_pending());
     tx.send(b"marker").await.unwrap();
     let mut saw_marker = false;
     time::timeout(PROXY_DIAL_TIMEOUT, async {

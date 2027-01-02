@@ -42,14 +42,16 @@ impl Socket {
         &self,
         mut dispatch: impl FnMut(SocketAddr, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut deliver = |addr, packet: &[u8]| {
-            if !fits_packet(packet.len()) {
-                tracing::warn!(size = packet.len(), "dropping oversized local UDP datagram");
-                return Ok(());
-            }
-            dispatch(addr, packet)
-        };
         loop {
+            let mut delivered = false;
+            let mut deliver = |addr, packet: &[u8]| {
+                if !fits_packet(packet.len()) {
+                    tracing::warn!(size = packet.len(), "dropping oversized local UDP datagram");
+                    return Ok(());
+                }
+                delivered = true;
+                dispatch(addr, packet)
+            };
             // ICMP often reports EPOLLERR alone on a connected UDP socket.
             // Clear only the event we acted on if the syscall would block.
             use tokio::io::Interest;
@@ -85,6 +87,7 @@ impl Socket {
             };
             match result {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Ok(()) if !delivered => continue,
                 result => return result,
             }
         }
