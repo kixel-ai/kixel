@@ -54,6 +54,9 @@ pem = "3"
 [lints]
 workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

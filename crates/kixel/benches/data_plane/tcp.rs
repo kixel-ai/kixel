@@ -70,6 +70,17 @@ struct Tcp {
 }
 
 fn setup(count: usize, size: usize, proxy: bool, workers: usize) -> Tcp {
+    // SwoleSim starts with 1024 descriptors. Four sockets per proxied
+    // stream already exhaust that at 256, before listeners and epoll.
+    #[cfg(target_os = "linux")]
+    if proxy && count > PER_MAPPING {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let mut limit = getrlimit(Resource::Nofile);
+        if limit.current != limit.maximum {
+            limit.current = limit.maximum;
+            setrlimit(Resource::Nofile, limit).unwrap();
+        }
+    }
     let rt = runtime(workers);
     let (pairs, proxy) = rt.block_on(async {
         let listener = TcpListener::bind(LOCAL).await.unwrap();
