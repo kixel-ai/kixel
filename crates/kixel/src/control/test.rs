@@ -1835,12 +1835,7 @@ async fn upstreams() {
             .with_credentials(vec![token(&signing, "viewer").parse().unwrap()])
             .connect(url)
     };
-    connect(a.live.public)
-        .await
-        .unwrap()
-        .close()
-        .await
-        .unwrap();
+    connect(a.live.public).await.unwrap().close().await.unwrap();
     a_panel.snapshot["auth_keys"] = json!([]);
     let mut a = a;
     a_panel.apply(&mut a).await;
