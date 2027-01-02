@@ -38,26 +38,30 @@ Decided with the maintainer: cached `quest.toml` tests and `cargo-nextest`
 3. **Check every `paths` list against what its command reads.** A missing input
    lets a stale pass land a break. In particular, `test` and `clippy` read
    `rattle/*/src/generated/`, and `rattle` reads `.gitattributes`.
-4. **Add a cheap `nix` gate test** for `Cargo.lock`, `flake.nix`, `flake.lock`,
-   `nix/` and Cargo manifests. Build `.#kixel.cargoDeps`, which fails on a stale
-   `outputHashes` entry, and `nixos-guards`, and evaluate the two VM checks
-   without building them. The first two took 20 s and 7 s here. This catches the
-   usual `moq-bump` mistake without a cold Rust build.
+4. **Add cheap Nix gate tests** for `Cargo.lock`, `flake.nix`, `flake.lock`,
+   `nix/` and Cargo manifests. On every platform, build `.#kixel.cargoDeps`,
+   which fails on a stale `outputHashes` entry, the usual `moq-bump` mistake. On
+   Linux alone, where the flake defines them, build `nixos-guards` and evaluate
+   the two VM checks without building them. The two builds took 20 s and 7 s
+   here.
 5. **Add a workflow lint** (`actionlint`, `zizmor`) for `.github/`.
 6. **Publish the dev shell** with `.github/workflows/nix-cache.yml`, calling
    Quest's `nix-cache-publish.yml` for x86-64 and ARM64 Linux and ARM64 macOS
    with `verify: true`, as `moq-dev/robots` does. Every host then downloads
    `snek` instead of compiling it.
-7. **`just ci` runs the gate tier**, and the pre-push hook runs the tests the
-   push affects, so an unchanged tree pushes on cached passes.
-8. **Docs:** update `CONTRIBUTING.md` and `rattle/README.md`. Replace the last
-   `## Required` rule in `AGENTS.md`, which asks for `nix build` and
-   `nix flake check`, with the gate. `flake.yml` keeps building `main` until the
-   nightly replaces it.
+7. **`just ci` runs the gate tier** and passes its arguments on to `quest test`,
+   as the queue adds `--fail-fast`. The pre-push hook runs the tests the push
+   affects, so an unchanged tree pushes on cached passes.
+8. **Docs:** update `CONTRIBUTING.md` and `rattle/README.md`. Narrow the last
+   `## Required` rule in `AGENTS.md` to changes that edit `nix/` or the packaging
+   in `flake.nix`, which still run `nix build .#kixel --no-link` and
+   `nix flake check`. Lockfile and `rattle/` changes rely on the gate.
+   `flake.yml` keeps building `main` until the nightly replaces it.
 
 Tests: show that a broken input reruns and fails each test (one per `paths`
-list), that a wrong `outputHashes` value fails the `nix` test, and that a second
-run reuses every pass. Record cold and warm wall time on Linux ARM64 and x86-64.
+list), that a wrong `outputHashes` value fails its Nix test, and that a second run
+reuses every pass. Run `just ci` on ARM64 macOS too. Record cold and warm wall
+time on Linux ARM64 and x86-64.
 
 ## Related
 

@@ -9,7 +9,7 @@ take under 10 minutes.
 ## Plan
 
 `check.yml` averaged 9.3 minutes on `main`, up to 13.4, and had no failures in
-43 completed runs. It runs after the merge, so it has never stopped one.
+43 completed runs. It runs after the merge, so it cannot stop a bad one.
 
 1. Confirm that the `Quest land` ruleset requires the queue on `main`, and that
    a PR with a failing test is handed back instead of landing.
@@ -24,6 +24,7 @@ take under 10 minutes.
 ## Required
 
 - [Add the merge queue workflows](/quest/m0/merge-queue.md) - the queue must exist before it replaces these
+- [Run expensive checks nightly and block releases on them](/quest/m0/nightly-release-gate.md) - runs the proofs and tests on x86-64, which only `check.yml` does in CI today
 
 ## Waiting
 

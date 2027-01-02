@@ -22,7 +22,7 @@ the test fails each time.
 
 ## Waiting
 
-- moq-dev/moq: `PeerState` reports a failed dial, including the first one (planned as `last_error` in [its relay observability quest](https://github.com/moq-dev/moq/blob/main/quest/0.24/relay-stall-failover-and-nodes-observability.md)). Check: `PeerState` in `rs/moq-relay/src/nodes.rs` has the field, and the revision pinned in `Cargo.lock` includes it.
+- moq-dev/moq: `PeerState` reports a failed dial, including the first one ([moq-dev/moq#15310](https://github.com/moq-dev/moq/issues/15310), planned as `last_error` in [its relay observability quest](https://github.com/moq-dev/moq/blob/main/quest/0.24/relay-stall-failover-and-nodes-observability.md)). Check: `PeerState` in `rs/moq-relay/src/nodes.rs` has the field, and the revision pinned in `Cargo.lock` includes it.
 
 ## Related
 

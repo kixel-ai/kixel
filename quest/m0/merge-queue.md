@@ -21,15 +21,16 @@ Decided with the maintainer: a self-hosted queue on `public-linux-arm64`
 - Run Quest's `queue-run` action, pinned by SHA, with `check-picks: "true"` and
   `nix develop --command just ci --fail-fast`. Set `QUEST_GATE_PRIORITY: 1`.
 - Grant `id-token: write` to the build job alone, so that candidates publish
-  passes. Keep the protected-ref `if:`, because unreviewed code must never reach
-  the runner.
+  passes, as `snek` and `klaw` do. Only the queue can write the candidate ref, and
+  only reviewed PRs enter the queue. Keep the protected-ref `if:`, because
+  unreviewed code must never reach the runner.
 - Set `timeout-minutes` as a backstop for a hung job. It does not enforce the
   10-minute goal.
-- The queue is ARM64 only. x86-64 runs nightly.
+- The queue is ARM64 only. x86-64 runs in the nightly.
 
 After merging, comment on the dotfiles issue that its third step is ready.
 
-Tests: `actionlint` and `zizmor`. The first real candidate is checked in
+Tests: `actionlint`, `zizmor`, and the exact queue command run locally. The first real candidate is checked in
 [retire-push-workflows.md](/quest/m0/retire-push-workflows.md).
 
 ## Required
