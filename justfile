@@ -16,6 +16,12 @@ toolchain:
 
 prove: toolchain
     snek prove --check
+    for dir in rattle/*; do \
+        [ -d "$dir/src" ] && [ -f "$dir/snek.toml" ] || continue; \
+        if grep -rq --include='*.rt' -E '^[[:space:]]*#\[test\]' "$dir/src"; then \
+            snek prove --tests "$(basename "$dir")"; \
+        fi; \
+    done
 
 # Refresh all translated crates, including dependants of changed libraries.
 mir: toolchain
@@ -36,8 +42,8 @@ test:
 release-sign-smoke:
     ./scripts/test-release-sign.sh
 
-# Keep the Rust and Rattle moq-dev/moq sources on one commit.
+# Update all moq-dev/moq crates together. If kio's revision changes, update its
+# `outputHashes` entry in flake.nix, then run `nix build .#kixel --no-link` to verify it.
 moq-bump:
     cargo update -p kio -p kixel-net -p moq-auth -p moq-crypto -p moq-json -p moq-net -p moq-relay -p moq-stats -p moq-tokio
-    @echo 'Set external.kixel_net.rev in snek.toml to the kixel-net revision in Cargo.lock, then run just mir.'
     @echo 'Verify any changed kio revision has a matching flake.nix outputHashes entry with: nix build .#kixel --no-link'

@@ -6,6 +6,7 @@ materialize() {
     local programs crate
     programs=$(snek list)
     while IFS= read -r crate; do
+        [ -n "$crate" ] || continue
         snek rs materialize "$crate"
     done <<< "$programs"
 }
