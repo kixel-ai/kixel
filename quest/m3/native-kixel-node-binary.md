@@ -82,7 +82,6 @@ Linux (`x86_64`, `aarch64`) and macOS (`aarch64`), and `just ci`.
 - [Split and move kixel-00 extensions and draft-lcurley-kixel from moq-dev/moq into kixel-ai/kixel](/quest/m2/extract-kixel-net.md) - moves `kixel-00` crates into `kixel-ai/kixel`
 - [Port kixel-00 1:1 stream tunnels and datagram flows to native Rattle](/quest/m3/rattle-kixel-00-stream-datagram.md) - completes the native Rattle `Service::Stream` (`0x10`) and `Service::Datagram` (`0x11`) crates
 - [Rewrite CLI and config resolution into proven Rattle crate kixel_config](/quest/m3/rattle-cli-config-core.md) - provides CLI and config resolution
-- [Rewrite TCP and UDP proxy state machines into proven Rattle crate kixel_proxy](/quest/m3/rattle-proxy-core.md) - provides TCP/UDP proxy state machines
 - [Build native Rattle control transport, state store, and rind TLS/X.509/CSR seam](/quest/m3/native-control-transport-and-rind-tls.md) - provides HTTPS/SSE control client, state store, and `rind` TLS/X.509/CSR seam
 
 ## Waiting

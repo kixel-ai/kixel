@@ -1,6 +1,6 @@
 //! `1:1` TCP and UDP proxying between nodes.
 
-use std::{io::ErrorKind, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io::ErrorKind, net::SocketAddr, time::Duration};
 
 use kixel_net::{
     Path as KixelPath, stream,
@@ -418,7 +418,6 @@ async fn tcp_proxy_reports_reset_and_refused_expose_target() {
     let runtime = crate::ExposeRuntime {
         acceptor,
         target: target_addr.to_string(),
-        permits: Arc::new(tokio::sync::Semaphore::new(1)),
     };
     let task = tokio::spawn(crate::proxy::serve(
         moq_relay::shutdown::Observer::disabled(),
@@ -458,60 +457,36 @@ async fn tcp_proxy_reports_reset_and_refused_expose_target() {
 
 #[tokio::test]
 async fn tcp_proxy_refuses_connections_over_the_mapping_limit() {
-    kio::clock::host_time();
-    let (switch, timers) = stream::Switch::new(None, kio::clock::now());
-    tokio::spawn(timers.run());
-    let path = KixelPath::new("tcp-capacity").expect("test path");
-    let acceptor = switch
-        .accept(stream::Claim::new(path.clone()))
-        .expect("claim test path");
-    let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind target");
-    let target_addr = target_listener.local_addr().expect("target address");
-    let target_task = tokio::spawn(async move {
-        let mut targets = Vec::with_capacity(crate::PROXY_MAX_CONNECTIONS);
-        for _ in 0..crate::PROXY_MAX_CONNECTIONS {
-            targets.push(target_listener.accept().await.expect("accept target").0);
-        }
-        std::future::pending::<()>().await;
-        #[allow(unreachable_code)]
-        targets
-    });
-    let runtime = crate::ExposeRuntime {
-        acceptor,
-        target: target_addr.to_string(),
-        permits: Arc::new(tokio::sync::Semaphore::new(crate::PROXY_MAX_CONNECTIONS)),
-    };
-    let task = tokio::spawn(crate::proxy::serve(
-        moq_relay::shutdown::Observer::disabled(),
-        async move |workers| crate::run_expose(runtime, workers).await,
-    ));
+    let fixture = Fixture::new();
+    let mut cli = fixture.cli("local");
+    let path = "tcp-capacity";
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cli.expose
+        .push(expose(path, target.local_addr().unwrap().to_string()));
+    let node = start_node(resolve(cli)).await;
 
     let mut held = Vec::with_capacity(crate::PROXY_MAX_CONNECTIONS);
     for _ in 0..crate::PROXY_MAX_CONNECTIONS {
-        let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
+        let mut dialed = dial_tunnel(&node, path).await.unwrap();
+        let recv = dialed
+            .answer
+            .accepted()
             .await
-            .expect("dial capacity tunnel");
-        let mut answer = dialed.answer;
-        let recv = answer.accepted().await.expect("capacity tunnel accepted");
-        held.push((dialed.send, recv));
+            .expect("capacity tunnel accepted");
+        held.push((dialed.send, recv, target.accept().await.unwrap().0));
     }
-    let dialed = kio::wait(|waiter| switch.poll_dial(&stream::Dial::new(path.clone()), waiter))
+    let mut dialed = dial_tunnel(&node, path)
         .await
         .expect("dial over-capacity tunnel");
-    let mut answer = dialed.answer;
-    let error = answer
-        .accepted()
-        .await
-        .expect_err("over-capacity tunnel must be refused");
     assert_eq!(
-        error,
-        kixel_net::stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)
+        dialed
+            .answer
+            .accepted()
+            .await
+            .expect_err("over-capacity tunnel must be refused"),
+        stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)
     );
-    drop(held);
-    task.abort();
-    target_task.abort();
+    stop_node(node).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -853,7 +828,9 @@ async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
         held.push((client, acceptor.accept().await.accept()));
     }
     expect_reset(addr).await;
-    let (client, (send, _)) = &mut held[0];
+    let (client, (send, recv)) = &mut held[0];
+    client.shutdown().await.unwrap();
+    assert!(recv.read_chunk(1).await.unwrap().is_none());
     assert_eq!(send.write(b"partial").await.unwrap(), 7);
     let mut data = [0; 7];
     client.read_exact(&mut data).await.unwrap();
@@ -872,6 +849,66 @@ async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
     tokio::net::TcpListener::bind(addr)
         .await
         .expect("shutdown with live tunnels");
+}
+
+// The first dial stays unanswered, so its worker can't drain its queue.
+// Accepting the next client's dial synchronizes with the listener after
+// the burst, without waiting for a missing datagram.
+#[tokio::test]
+async fn proxy_udp_dial_bounds_each_queue_and_the_session_table() {
+    let fixture = Fixture::new();
+    let mut cli = fixture.cli("local");
+    cli.dial.push(dial("held", "udp://"));
+    let node = start_node(resolve(cli)).await;
+    let acceptor = node
+        .flows
+        .as_ref()
+        .unwrap()
+        .accept(stream::Claim::new(KixelPath::new("held").unwrap()))
+        .unwrap();
+    let bind = node.bound[0];
+    let (_guards, mut warnings) = UdpWarnings::collect();
+    let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    first.send_to(b"first", bind).await.unwrap();
+    let pending = acceptor.accept().await;
+    for n in 0..=64 {
+        first.send_to(&[n], bind).await.unwrap();
+    }
+    let mut held = Vec::new();
+    for _ in 1..crate::udp::UDP_MAX_SESSIONS {
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(b"held", bind).await.unwrap();
+        held.push((client, acceptor.accept().await.accept()));
+    }
+    let warning = warnings.try_recv().expect("packet 65 was not dropped");
+    assert!(
+        warning.contains("full proxy session queue")
+            && warning.contains(&first.local_addr().unwrap().to_string()),
+        "{warning}"
+    );
+    assert!(warnings.try_recv().is_err());
+    let first_flow = pending.accept();
+    for n in 0..=64 {
+        let packet = kio::wait(|w| first_flow.poll_recv(w))
+            .await
+            .unwrap()
+            .unwrap();
+        if n == 0 {
+            assert_eq!(&packet[..], b"first");
+        } else {
+            assert_eq!(&packet[..], &[n - 1]);
+        }
+    }
+    let extra = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    extra.send_to(b"excess", bind).await.unwrap();
+    tokio::select! {
+        _ = acceptor.accept() => panic!("over-capacity UDP session opened"),
+        warning = warnings.recv() => {
+            let warning = warning.unwrap();
+            assert!(warning.contains("session limit") && warning.contains(&extra.local_addr().unwrap().to_string()), "{warning}");
+        }
+    }
+    stop_node(node).await;
 }
 
 #[tokio::test]
