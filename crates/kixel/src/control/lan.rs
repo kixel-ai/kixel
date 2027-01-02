@@ -8,7 +8,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, anyhow};
 
 use super::identity::private;
 
@@ -29,6 +29,24 @@ pub(super) struct Selected {
 pub(super) struct Enrolled<'a> {
     pub ip: IpAddr,
     pub interface: &'a str,
+}
+
+#[derive(Debug)]
+pub(super) enum SelectError {
+    /// Transient OS or interface-enumeration failure (e.g. `EMFILE`, `ENOMEM`):
+    /// retry with backoff rather than waiting indefinitely for a network event.
+    Detect(anyhow::Error),
+    /// Deterministic selection refusal (invalid config, no private IP,
+    /// bridge-only fallback, or ambiguous private interfaces).
+    Refused(anyhow::Error),
+}
+
+impl SelectError {
+    pub(super) fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Detect(err) | Self::Refused(err) => err,
+        }
+    }
 }
 
 pub(super) struct Candidates {
@@ -142,21 +160,26 @@ pub(super) fn interfaces() -> Result<Vec<Candidate>> {
 
 impl Detector for System {
     fn detect(&self, family: IpAddr) -> Result<Candidates> {
+        const IPV4_ROUTE_PROBE: &str = "192.0.2.1:9";
+        // Use a high-end ULA that will not sit on-link in common container
+        // prefixes such as Docker's `fd00::/80` or `fd00::/64`.
+        const IPV6_ROUTE_PROBE: &str = "[fdff:ffff:ffff:ffff::1]:9";
+
         let addresses = interfaces()?;
         // UDP connect asks the kernel for a source address without sending
         // anything. A LAN with no route off-link can still have one candidate.
+        let probe: SocketAddr = if family.is_ipv4() {
+            IPV4_ROUTE_PROBE.parse().expect("valid IPv4 probe")
+        } else {
+            IPV6_ROUTE_PROBE.parse().expect("valid IPv6 probe")
+        };
         let route = UdpSocket::bind((family, 0))
             .and_then(|socket| {
-                if family.is_ipv4() {
-                    socket.connect("192.0.2.1:9")?;
-                } else {
-                    // Toward a global address the kernel prefers a global
-                    // source, which is never eligible. Ask for a ULA.
-                    socket.connect("[fd00::1]:9")?;
-                }
+                socket.connect(probe)?;
                 Ok(socket.local_addr()?.ip())
             })
-            .ok();
+            .ok()
+            .filter(|ip| *ip != probe.ip());
         Ok(Candidates { addresses, route })
     }
 
@@ -185,14 +208,14 @@ fn pick_route_match<'a>(
 }
 
 pub(super) fn advertised(bind: SocketAddr, detector: &dyn Detector) -> Result<Selected> {
-    select(bind, detector, None)
+    select(bind, detector, None).map_err(SelectError::into_error)
 }
 
 pub(super) fn advertised_for_renewal(
     bind: SocketAddr,
     detector: &dyn Detector,
     enrolled: Option<Enrolled<'_>>,
-) -> Result<Selected> {
+) -> std::result::Result<Selected, SelectError> {
     select(bind, detector, enrolled)
 }
 
@@ -200,17 +223,19 @@ fn select(
     bind: SocketAddr,
     detector: &dyn Detector,
     enrolled: Option<Enrolled<'_>>,
-) -> Result<Selected> {
-    ensure!(
-        bind.port() != 0,
-        "--control requires a nonzero --cluster-listen port"
-    );
+) -> std::result::Result<Selected, SelectError> {
+    if bind.port() == 0 {
+        return Err(SelectError::Refused(anyhow!(
+            "--control requires a nonzero --cluster-listen port"
+        )));
+    }
     let family = bind.ip();
     if !family.is_unspecified() {
-        ensure!(
-            private(family),
-            "--control requires a private --cluster-listen IP"
-        );
+        if !private(family) {
+            return Err(SelectError::Refused(anyhow!(
+                "--control requires a private --cluster-listen IP"
+            )));
+        }
         return Ok(Selected {
             ip: family,
             interface: None,
@@ -219,7 +244,7 @@ fn select(
     let Candidates {
         mut addresses,
         route,
-    } = detector.detect(family)?;
+    } = detector.detect(family).map_err(SelectError::Detect)?;
     addresses
         .retain(|candidate| candidate.ip.is_ipv4() == family.is_ipv4() && private(candidate.ip));
 
@@ -247,7 +272,9 @@ fn select(
     }
 
     if addresses.is_empty() {
-        bail!("no private LAN address for --cluster-listen");
+        return Err(SelectError::Refused(anyhow!(
+            "no private LAN address for --cluster-listen"
+        )));
     }
 
     // 3. No-route / public-default-route fallback excludes local bridges.
@@ -263,16 +290,17 @@ fn select(
         }
     }
     if non_bridge.is_empty() {
-        bail!(
+        return Err(SelectError::Refused(anyhow!(
             "only local bridge private LAN address(es) found ({}); pass an explicit private IP on --cluster-listen",
             bridges.join(", ")
-        );
+        )));
     }
     let first = &non_bridge[0];
-    ensure!(
-        non_bridge.iter().all(|candidate| candidate.ip == first.ip),
-        "multiple private LAN addresses, pass an explicit private IP on --cluster-listen"
-    );
+    if !non_bridge.iter().all(|candidate| candidate.ip == first.ip) {
+        return Err(SelectError::Refused(anyhow!(
+            "multiple private LAN addresses, pass an explicit private IP on --cluster-listen"
+        )));
+    }
     Ok(Selected {
         ip: first.ip,
         interface: Some(first.interface.clone()),

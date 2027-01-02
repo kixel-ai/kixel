@@ -3,7 +3,7 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::pin::Pin;
 use std::task::{Context, Poll};
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(target_os = "linux"))]
 use std::time::Duration;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -623,13 +623,21 @@ pub(crate) async fn sleep_until_wall(deadline: Wall) {
     }
 }
 
+/// Sleep until wall-clock `deadline` without polling `getifaddrs`.
+///
+/// On non-Linux targets (such as macOS where monotonic `tokio::time::sleep`
+/// pauses during system sleep), cap each monotonic step to `WALL_RECHECK` so
+/// overdue wall-clock deadlines after suspend or NTP steps are noticed promptly
+/// with zero interface or network queries.
 #[cfg(not(target_os = "linux"))]
 pub(crate) async fn sleep_until_wall(deadline: Wall) {
+    const WALL_RECHECK: Duration = Duration::from_secs(30);
+
     while Wall::now() < deadline {
         let remaining = deadline.saturating_duration_since(Wall::now());
         if remaining.is_zero() {
             return;
         }
-        tokio::time::sleep(remaining).await;
+        tokio::time::sleep(remaining.min(WALL_RECHECK)).await;
     }
 }

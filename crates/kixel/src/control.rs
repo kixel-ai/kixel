@@ -227,17 +227,34 @@ async fn replacement(
         if let Some(delay) = retry {
             tokio::time::sleep(delay).await;
         }
+        let mut detect_retry = None;
         let selected = loop {
             match state.advertised_for_renewal(enrolled) {
                 Ok(selected) => break selected,
-                Err(error) if matches!(phase, Phase::Running) => {
+                Err(lan::SelectError::Refused(error)) if matches!(phase, Phase::Running) => {
+                    detect_retry = None;
                     tracing::warn!(%error, "keeping current mesh identity during LAN change");
                     match watcher.as_deref_mut() {
                         Some(watcher) => watcher.changed().await,
                         None => return Err(error),
                     }
                 }
-                Err(error) => return Err(error),
+                Err(lan::SelectError::Detect(error)) if matches!(phase, Phase::Running) => {
+                    let delay = api::backoff(detect_retry);
+                    detect_retry = Some(delay);
+                    tracing::warn!(%error, ?delay, "LAN detection failed, retrying");
+                    let sleep = tokio::time::sleep(delay);
+                    tokio::select! {
+                        () = sleep => {}
+                        () = async {
+                            match watcher.as_deref_mut() {
+                                Some(watcher) => watcher.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {}
+                    }
+                }
+                Err(error) => return Err(error.into_error()),
             }
         };
         tracing::info!(
@@ -289,47 +306,25 @@ async fn renew(
     loop {
         if Wall::now() < installed.renew_at {
             let mut timer = std::pin::pin!(lan::watch::sleep_until_wall(installed.renew_at));
+            let mut detect_backoff: Option<Duration> = None;
+            let mut detect_retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
             loop {
-                tokio::select! {
+                let recheck = tokio::select! {
                     () = &mut timer => break,
                     () = async {
                         match watcher.as_deref_mut() {
                             Some(watcher) => watcher.changed().await,
                             None => std::future::pending().await,
                         }
+                    } => true,
+                    () = async {
+                        match detect_retry.as_mut() {
+                            Some(sleep) => sleep.as_mut().await,
+                            None => std::future::pending().await,
+                        }
                     } => {
-                        if Wall::now() >= installed.renew_at {
-                            break;
-                        }
-                        match state.advertised_for_renewal(installed.enrolled()) {
-                            Ok(selected) if selected.ip != installed.ip => {
-                                tracing::info!(
-                                    old_ip = %installed.ip,
-                                    old_interface = installed.interface.as_deref().unwrap_or("explicit"),
-                                    new_ip = %selected.ip,
-                                    new_interface = selected.interface.as_deref().unwrap_or("explicit"),
-                                    "cluster LAN address changed, renewing mesh certificate"
-                                );
-                                break;
-                            }
-                            Ok(selected) => {
-                                if selected.interface != installed.interface {
-                                    tracing::info!(
-                                        ip = %selected.ip,
-                                        old_interface = installed.interface.as_deref().unwrap_or("explicit"),
-                                        new_interface = selected.interface.as_deref().unwrap_or("explicit"),
-                                        "cluster LAN interface updated"
-                                    );
-                                    installed.interface = selected.interface;
-                                }
-                            }
-                            Err(error) => tracing::warn!(
-                                %error,
-                                ip = %installed.ip,
-                                interface = installed.interface.as_deref().unwrap_or("explicit"),
-                                "keeping current mesh identity during LAN change"
-                            ),
-                        }
+                        detect_retry = None;
+                        true
                     }
                     changed = roots.changed() => {
                         changed?;
@@ -337,6 +332,59 @@ async fn renew(
                             || installed.identity.verify(&state.key, installed.ip, &roots.borrow_and_update()).is_err()
                         {
                             break;
+                        }
+                        false
+                    }
+                };
+                if recheck {
+                    if Wall::now() >= installed.renew_at {
+                        break;
+                    }
+                    match state.advertised_for_renewal(installed.enrolled()) {
+                        Ok(selected) if selected.ip != installed.ip => {
+                            tracing::info!(
+                                old_ip = %installed.ip,
+                                old_interface = installed.interface.as_deref().unwrap_or("explicit"),
+                                new_ip = %selected.ip,
+                                new_interface = selected.interface.as_deref().unwrap_or("explicit"),
+                                "cluster LAN address changed, renewing mesh certificate"
+                            );
+                            break;
+                        }
+                        Ok(selected) => {
+                            detect_backoff = None;
+                            detect_retry = None;
+                            if selected.interface != installed.interface {
+                                tracing::info!(
+                                    ip = %selected.ip,
+                                    old_interface = installed.interface.as_deref().unwrap_or("explicit"),
+                                    new_interface = selected.interface.as_deref().unwrap_or("explicit"),
+                                    "cluster LAN interface updated"
+                                );
+                                installed.interface = selected.interface;
+                            }
+                        }
+                        Err(lan::SelectError::Refused(error)) => {
+                            detect_backoff = None;
+                            detect_retry = None;
+                            tracing::warn!(
+                                %error,
+                                ip = %installed.ip,
+                                interface = installed.interface.as_deref().unwrap_or("explicit"),
+                                "keeping current mesh identity during LAN change"
+                            );
+                        }
+                        Err(lan::SelectError::Detect(error)) => {
+                            let delay = api::backoff(detect_backoff);
+                            detect_backoff = Some(delay);
+                            detect_retry = Some(Box::pin(tokio::time::sleep(delay)));
+                            tracing::warn!(
+                                %error,
+                                ?delay,
+                                ip = %installed.ip,
+                                interface = installed.interface.as_deref().unwrap_or("explicit"),
+                                "LAN detection failed during watch, retrying"
+                            );
                         }
                     }
                 }

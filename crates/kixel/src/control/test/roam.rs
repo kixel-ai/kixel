@@ -15,6 +15,7 @@ struct Network {
     state: watch::Sender<NetworkState>,
     seen: watch::Sender<u64>,
     detects: AtomicU64,
+    fail_detects: AtomicU64,
     watchers: Mutex<Vec<mpsc::UnboundedSender<()>>>,
     watched_before_first_detect: AtomicBool,
 }
@@ -67,6 +68,7 @@ impl Network {
             state: watch::channel(NetworkState { candidates, route }).0,
             seen: watch::channel(0).0,
             detects: AtomicU64::new(0),
+            fail_detects: AtomicU64::new(0),
             watchers: Mutex::new(Vec::new()),
             watched_before_first_detect: AtomicBool::new(false),
         })
@@ -124,9 +126,16 @@ impl Network {
 
 impl lan::Detector for Network {
     fn detect(&self, _: IpAddr) -> Result<lan::Candidates> {
-        let state = self.state.borrow().clone();
         let count = self.detects.fetch_add(1, Ordering::SeqCst) + 1;
         self.seen.send_replace(count);
+        if self
+            .fail_detects
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            anyhow::bail!("simulated transient getifaddrs failure (EMFILE)");
+        }
+        let state = self.state.borrow().clone();
         Ok(lan::Candidates {
             addresses: state.candidates,
             route: state.route,
@@ -357,6 +366,7 @@ fn sticky_interface_renewal_rules() {
     );
     let err = lan::advertised_for_renewal(v4, &*net, enrolled_eth1)
         .unwrap_err()
+        .into_error()
         .to_string();
     assert!(err.contains("only local bridge"), "{err}");
 
@@ -370,6 +380,7 @@ fn sticky_interface_renewal_rules() {
     );
     let err = lan::advertised_for_renewal(v4, &*net, enrolled_eth1)
         .unwrap_err()
+        .into_error()
         .to_string();
     assert!(err.contains("multiple private LAN addresses"), "{err}");
 
@@ -377,6 +388,7 @@ fn sticky_interface_renewal_rules() {
     let net = Network::from_candidates(vec![cand("10.10.0.5", "br0", true)], None);
     let err = lan::advertised_for_renewal(v4, &*net, enrolled_eth1)
         .unwrap_err()
+        .into_error()
         .to_string();
     assert!(err.contains("only local bridge"), "{err}");
 
@@ -1223,6 +1235,59 @@ async fn netns_child_exercise() {
     .unwrap();
     assert_eq!(routed.ip, ip("10.77.1.1"));
     assert_eq!(routed.interface.as_deref(), Some("lan1"));
+
+    // 7. IPv6 Docker-style `fd00::1/64` on a local bridge without a default route
+    //    must NOT fool the IPv6 route probe into enrolling `br0`.
+    let v6: SocketAddr = "[::]:4443".parse().unwrap();
+    ip_cmd(&["-6", "addr", "add", "fd00::1/64", "dev", "br0", "nodad"]);
+    let err = lan::advertised(v6, &lan::System).unwrap_err().to_string();
+    assert!(err.contains("only local bridge"), "{err}");
+    assert!(err.contains("br0"), "{err}");
+    // Once `br0` carries the IPv6 default route, it IS enrolled.
+    ip_cmd(&["-6", "route", "add", "default", "dev", "br0"]);
+    let v6_selected = lan::advertised(v6, &lan::System).unwrap();
+    assert_eq!(v6_selected.ip, ip("fd00::1"));
+    assert_eq!(v6_selected.interface.as_deref(), Some("br0"));
+}
+
+#[tokio::test]
+async fn transient_detect_errors_retry_with_backoff_without_network_events() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut panel = Panel::new(Mesh::direct(), "transient-detect", false).await;
+            let first = panel.addr.ip();
+            let second = other_address(first);
+            let network = Network::from_candidates(vec![lan_cand(first, "eth1")], None);
+            panel.bind.set_ip(ip("0.0.0.0"));
+            panel.detector = network.clone();
+            let mut node = panel.start(&[]).await;
+            let _initial = panel.certificate().await;
+            panel.attempted().await;
+
+            // 1. Transient getifaddrs failure during a roam event in renew() must
+            //    retry with backoff and enroll `second` with ZERO extra events.
+            panel.expected_ip.send_replace(second);
+            network.fail_detects.store(1, Ordering::SeqCst);
+            network.update(vec![lan_cand(second, "eth2")], None).await;
+            let roamed = panel.certificate().await;
+            panel.installed(&roamed).await;
+            panel.attempted().await;
+
+            // 2. Transient getifaddrs failure inside replacement() (triggered by
+            //    CA rotation, with ZERO network events) must retry with backoff
+            //    rather than blocking indefinitely on watcher.changed().
+            network.fail_detects.store(1, Ordering::SeqCst);
+            let ca2 = Mesh::direct();
+            panel.authority.send_replace(ca2.clone());
+            panel.snapshot["mesh_ca"] = json!(ca2.root);
+            panel.apply(&mut node).await;
+            let renewed = panel.certificate().await;
+            panel.installed(&renewed).await;
+            panel.attempted().await;
+
+            node.stop().await;
+        })
+        .await;
 }
 
 /// Read-only live verification of the macOS `PF_ROUTE` watcher socket and

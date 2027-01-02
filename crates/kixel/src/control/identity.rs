@@ -176,7 +176,7 @@ impl State {
     pub fn advertised_for_renewal(
         &self,
         enrolled: Option<lan::Enrolled<'_>>,
-    ) -> Result<lan::Selected> {
+    ) -> std::result::Result<lan::Selected, lan::SelectError> {
         lan::advertised_for_renewal(self.bind, &*self.detector, enrolled)
     }
 
