@@ -1273,7 +1273,7 @@ async fn tcp_proxy_preserves_replay_budget_across_pooled_no_capacity_failover() 
     stop_node(replica2).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "current_thread")]
 async fn tcp_and_udp_expose_refuse_suffix_paths_with_unroutable() {
     let fixture = Fixture::new();
     let path = "svc/db";
@@ -1328,13 +1328,7 @@ async fn tcp_and_udp_expose_refuse_suffix_paths_with_unroutable() {
 
     // Also send through a real local UDP --dial mapping. This catches a guard
     // that refuses the flow after connecting the static UDP target.
-    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind UDP suffix client");
-    client
-        .send_to(b"must not reach suffix target", edge.bound[0])
-        .await
-        .expect("send UDP suffix packet");
+    expect_refused_datagram(edge.bound[0]).await;
 
     stop_node(edge).await;
     stop_node(local).await;
