@@ -714,6 +714,8 @@ async fn renewal(revoke: Revoke) {
     let ids = dialing.links(1).await;
     let mut tcp = traffic(&dialing, bind).await;
 
+    serving.live.policy.assert_live_grant(expiry(&old_client));
+
     // Both peers rotate to a new signer while old handshakes are live.
     let roots = format!("{original}{}", replacement.root);
     server.snapshot["mesh_ca"] = json!(roots);
@@ -749,6 +751,7 @@ async fn renewal(revoke: Revoke) {
     client.apply(&mut dialing).await;
     echo(&mut tcp).await;
     assert_eq!(ids, dialing.links(1).await);
+    serving.live.policy.assert_live_grant(expiry(&new_client));
     // Fresh handshakes use the reloaded listener and client identities.
     let fresh = client.connect(server.addr).await.unwrap();
     assert_eq!(
@@ -1589,11 +1592,14 @@ async fn grant_deadline(refusals: bool) {
     let deadline = Wall::from_unix_secs(deadline.unix_timestamp().try_into().unwrap());
     assert!(steps.at() < deadline && deadline < expiry(&leaf));
     assert!(link.connected());
-    steps.advance(deadline);
-    serving.live.policy.expire_grant(steps.at());
+    // Leave one initial backoff on the real relay timer. No further
+    // panel input or test wake can end the lease during this interval.
+    steps.advance(deadline - backoff.initial);
+    let projected = serving.live.policy.project_grant(steps.at(), deadline);
     let _ = timeout(WAIT, link.closed())
         .await
         .expect("invalid grant extension");
+    assert!(Wall::now() >= projected, "lease closed before expiry");
     assert!(client.connect(server.addr).await.is_err());
     serving.stop().await;
     dialing.stop().await;

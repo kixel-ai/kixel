@@ -577,22 +577,26 @@ fn explicit_kixel_subscribe_paths_are_reserved_for_clients_and_peers() {
     assert!(grant.subscribe.path.is_empty());
 }
 
-// The relay owns its host-time lease timers. Project the single test grant's
-// deadline onto that clock without removing its peer or revoking its handle.
 impl Policy {
-    pub(crate) fn expire_grant(&self, at: Wall) {
+    pub(crate) fn assert_live_grant(&self, deadline: Wall) {
+        let state = self.0.lock().unwrap();
+        assert_eq!(state.active.len(), 1);
+        let handle = state.active.values().next().unwrap();
+        assert!(handle.live());
+        assert_eq!(handle.grant.expires, Some(deadline));
+    }
+
+    // Preserve the remaining lifetime on the relay's host clock. Keep the
+    // peer listed and its lease live so the relay has to enforce expiry.
+    pub(crate) fn project_grant(&self, now: Wall, deadline: Wall) -> Wall {
+        self.assert_live_grant(deadline);
         let mut rules = self.rules();
         assert_eq!(rules.deadlines.len(), 1);
         let end = rules.deadlines.values_mut().next().unwrap();
-        assert_eq!(*end, at);
-        {
-            let state = self.0.lock().unwrap();
-            assert_eq!(state.active.len(), 1);
-            let handle = state.active.values().next().unwrap();
-            assert!(handle.live());
-            assert_eq!(handle.grant.expires, Some(at));
-        }
-        *end = Wall::now();
-        self.replace_at(rules, at);
+        assert_eq!(*end, deadline);
+        let projected = Wall::now() + deadline.checked_duration_since(now).unwrap();
+        *end = projected;
+        self.replace_at(rules, now);
+        projected
     }
 }
