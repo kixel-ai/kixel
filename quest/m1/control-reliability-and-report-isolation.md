@@ -121,6 +121,7 @@ EOF/reconnect/Content-Type/incremental-chunk bounds, and `just ci` +
 
 ## Related
 
-- [Strengthen kixel_policy proofs and revoke tunnel scopes when kixel is disabled](/quest/m3/harden-kixel-policy-proofs.md) - extends `kixel_policy`'s remaining AnTT theorems
+- [Close remaining kixel_policy and kixel_hash AnTT proof gaps](/quest/m3/harden-kixel-policy-proofs.md) - extends `kixel_policy`'s remaining AnTT theorems
+- [Fix wildcard LAN bridge exclusion, ambiguous renewal, and event-driven roam](/quest/m2/event-driven-lan-selection-and-renewal.md) - replaces the 5 s LAN polling loop with OS notifications and resolves `#44` and `#45`
 - [Issue #44](https://github.com/kixel-ai/kixel/issues/44) - wildcard container-bridge candidate selection policy
 - [Issue #45](https://github.com/kixel-ai/kixel/issues/45) - ambiguous LAN detection during renewal

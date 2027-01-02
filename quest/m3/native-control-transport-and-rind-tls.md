@@ -74,9 +74,13 @@ Implementation guidance:
      (`401`/`403` never retried), `Snapshot::plan` + `Dials::apply` (retaining
      naturally expired leaf pins for live sessions while immediately dropping
      revoked leaves/issuers and withdrawn unexpired leaves), private LAN IP
-     selection, generation-drain lifecycle, and zero-cardinality `.kixel/node/<id>`
-     report aggregation — proving the bounded SSE, 401/403 non-retry,
-     private-IP, and pin-revocation invariants in AnTT.
+     selection (matching
+     [event-driven-lan-selection-and-renewal.md](/quest/m2/event-driven-lan-selection-and-renewal.md):
+     default-route selection, fallback local-bridge exclusion, strict startup,
+     and sticky `(ip, interface)` renewal on later ambiguity), generation-drain
+     lifecycle, and zero-cardinality `.kixel/node/<id>` report aggregation —
+     proving the bounded SSE, 401/403 non-retry, private-IP/bridge/sticky-renewal,
+     and pin-revocation invariants in AnTT.
    - Implement bounded HTTP/1.1 request/response framing (or adopt
      `kixel-ai/snek#953`'s shared native-Rattle HTTP/1.1 client if ready) over
      Rattle `std::net::TcpStream` + `kixel_tls_rind`, feeding chunks directly
