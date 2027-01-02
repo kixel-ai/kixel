@@ -21,8 +21,12 @@ async fn oversized_sse_lines_and_data_are_refused_by_a_live_node() {
 
             // Several individually bounded fields still exceed the event's
             // accumulated data bound and must be refused as one document.
-            let data = format!("{}\n{}\n{}", "x".repeat(MAX_DOCUMENT / 2),
-                "y".repeat(MAX_DOCUMENT / 2), "z");
+            let data = format!(
+                "{}\n{}\n{}",
+                "x".repeat(MAX_DOCUMENT / 2),
+                "y".repeat(MAX_DOCUMENT / 2),
+                "z"
+            );
             panel.events.send_replace(serde_json::Value::String(data));
             panel.stream_started().await;
             node.stop().await;

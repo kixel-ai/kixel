@@ -354,8 +354,7 @@ async fn serve(
                 if *roots.borrow() != incoming.mesh_ca {
                     roots.send_replace(incoming.mesh_ca.clone());
                 }
-                let withdrawn = rebuild.is_some()
-                    && cluster.peers().snapshot().peers.is_empty();
+                let withdrawn = rebuild.is_some() && cluster.peers().snapshot().peers.is_empty();
                 let transition = kixel_control::generation_transition(
                     incoming.kixel != enabled,
                     rebuild.is_some(),

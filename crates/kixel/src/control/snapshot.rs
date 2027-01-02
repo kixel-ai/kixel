@@ -76,10 +76,7 @@ impl Link {
         )
         .is_ok();
         let authority = url.has_host() && self.url.contains("://");
-        ensure!(
-            authority,
-            "missing control peer authority"
-        );
+        ensure!(authority, "missing control peer authority");
         // Match the relay's dial identity before checking duplicates and
         // looking up the live connection that owns retained pins.
         let path = format!("/{}", moq_auth::path::normalize(url.path()));
@@ -415,7 +412,7 @@ impl Dials {
                                 .as_secs(),
                             now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                             rules.revoked.contains(hash),
-                                pin.authorities.is_empty(),
+                            pin.authorities.is_empty(),
                         ) != 0
                     });
                     pins.extend(candidates.keys().cloned());
