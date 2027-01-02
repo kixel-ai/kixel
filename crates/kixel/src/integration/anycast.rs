@@ -446,6 +446,73 @@ async fn anycast_push_buffer_bounds_pending_groups() {
     stop_node(node.running).await;
 }
 
+/// A live client filters unauthorized claims before sending. Cross a grant
+/// change in flight so the receiving link must enforce the same restriction.
+async fn check_in_flight_claim(scoped: kixel_net::auth::Grant) {
+    use kixel_net::{auth::Grant, link, transport::memory};
+
+    let now = kio::clock::now();
+    let (client, _client_timers) = push::Switch::new(None, now);
+    let (relay, _relay_timers) = push::Switch::new(None, now);
+    let config = |switch: &push::Switch| {
+        link::Config::new()
+            .with_grant(Grant::all())
+            .with_service(Service::MoqPush, Attach::new(switch.node().clone()))
+    };
+    let (tx, rx) = memory::pair(Default::default());
+    let (peer, mut sender) = link::connect(tx, config(&client), now).unwrap();
+    let waiter = &kio::Waiter::noop();
+    sender.poll(now, waiter).unwrap();
+    let request = within("push setup", link::Accept::new(rx).request())
+        .await
+        .unwrap();
+    let (server, mut receiver) = request.ok(config(&relay), now).unwrap();
+    let (port, mut driver) = relay
+        .attach(&server, Role::Client, push::Limits::default())
+        .unwrap();
+    within(
+        "initial push claims",
+        kio::wait(|w| {
+            receiver.poll(now, w).unwrap();
+            sender.poll(now, w).unwrap();
+            std::task::ready!(peer.poll_granted_changed(w, None)).unwrap();
+            port.poll_synced(w)
+        }),
+    )
+    .await;
+
+    let denied = moq_net::Path::new("refused-listen").unwrap();
+    let marker = moq_net::Path::new("z-marker").unwrap();
+    let _listener = client.listen(push::Claim::new(denied.clone())).unwrap();
+    sender.poll(now, waiter).unwrap();
+    let _marker = client.listen(push::Claim::new(marker.clone())).unwrap();
+    sender.poll(now, waiter).unwrap();
+
+    // Read both claims under the live node's narrower grant. Don't drive
+    // the sender again, so it cannot withdraw or resend either claim.
+    server.grant(scoped);
+    receiver.poll(now, waiter).unwrap();
+    assert!(driver.poll(waiter).is_pending());
+    assert_eq!(
+        relay.poll_listening(&marker, false, waiter),
+        std::task::Poll::Ready(true)
+    );
+    assert_eq!(
+        relay.poll_listening(&denied, true, waiter),
+        std::task::Poll::Ready(false),
+        "relay installed an out-of-scope listener"
+    );
+
+    // Restoring the grant must expose the held claim without another send.
+    server.grant(Grant::all());
+    receiver.poll(now, waiter).unwrap();
+    assert!(driver.poll(waiter).is_pending());
+    assert_eq!(
+        relay.poll_listening(&denied, false, waiter),
+        std::task::Poll::Ready(true)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn anycast_push_and_listen_grants_are_directional() {
     let node = start_anycast_node().await;
@@ -527,6 +594,14 @@ async fn anycast_push_and_listen_grants_are_directional() {
         ))
         .expect("marker listener claim");
     wait_for_listener(&node, "z-marker").await;
+    let path = moq_net::Path::new("tenant-a/refused-listen/push").unwrap();
+    let push = node.running.push.as_ref().expect("kixel enabled");
+    assert_eq!(
+        futures_util::FutureExt::now_or_never(push.listening(&path, true)),
+        Some(false),
+        "node installed an out-of-scope listener"
+    );
+    check_in_flight_claim(denied_link.granted()).await;
 
     let (all_publisher_link, all_publisher_port, _all_publisher_switch) =
         anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, true))
