@@ -1,6 +1,7 @@
 //! TCP proxying over kixel-net tunnels.
 
 use anyhow::{Context, Result};
+use bytes::{Buf, Bytes, BytesMut};
 use kixel_net::stream::RefuseCode;
 use kixel_proxy::{AcceptAction, ConnectRefuse, SocketError};
 use moq_net::transport::poll::{RecvStream as _, SendStream as _};
@@ -291,19 +292,21 @@ impl CopyError {
     }
 }
 
+const TCP_READ_CHUNK: usize = 64 * 1024;
+
 struct TcpToTunnel {
-    buffer: Vec<u8>,
-    offset: usize,
-    len: usize,
+    slab: BytesMut,
+    spare: BytesMut,
+    pending: Bytes,
     finished: bool,
 }
 
 impl TcpToTunnel {
     fn new() -> Self {
         Self {
-            buffer: vec![0_u8; 16 * 1024],
-            offset: 0,
-            len: 0,
+            slab: BytesMut::new(),
+            spare: BytesMut::new(),
+            pending: Bytes::new(),
             finished: false,
         }
     }
@@ -312,9 +315,9 @@ impl TcpToTunnel {
         &mut self,
         tunnel: &mut kixel_net::stream::SendStream,
     ) -> std::result::Result<(), CopyError> {
-        while self.offset < self.len {
+        while self.pending.has_remaining() {
             let written = tunnel
-                .write(&self.buffer[self.offset..self.len])
+                .write_buf(&mut self.pending)
                 .await
                 .map_err(|error| CopyError::Tunnel(anyhow::anyhow!(error)))?;
             if written == 0 {
@@ -322,8 +325,41 @@ impl TcpToTunnel {
                     "TCP tunnel write made no progress"
                 )));
             }
-            self.offset += written;
         }
+        Ok(())
+    }
+
+    /// Ensure `self.slab` has room for at least `min_cap` bytes without
+    /// allocating while a prior in-flight chunk is still being drained.
+    async fn ensure_slab(
+        &mut self,
+        tcp: &tokio::net::tcp::ReadHalf<'_>,
+        min_cap: usize,
+    ) -> std::result::Result<(), CopyError> {
+        if self.slab.capacity() >= min_cap || self.slab.try_reclaim(min_cap) {
+            return Ok(());
+        }
+        if self.spare.capacity() >= min_cap || self.spare.try_reclaim(min_cap) {
+            std::mem::swap(&mut self.slab, &mut self.spare);
+            return Ok(());
+        }
+        // Wait for TCP readability before allocating a second slab so idle
+        // round boundaries let the consumer drop the first chunk and reclaim
+        // it in place.
+        tcp.as_ref()
+            .readable()
+            .await
+            .context("wait TCP proxy input")
+            .map_err(CopyError::Tcp)?;
+        if self.slab.try_reclaim(min_cap) {
+            return Ok(());
+        }
+        if self.spare.capacity() >= min_cap || self.spare.try_reclaim(min_cap) {
+            std::mem::swap(&mut self.slab, &mut self.spare);
+            return Ok(());
+        }
+        std::mem::swap(&mut self.slab, &mut self.spare);
+        self.slab.reserve(TCP_READ_CHUNK.max(min_cap));
         Ok(())
     }
 
@@ -344,11 +380,13 @@ impl TcpToTunnel {
             self.flush(tunnel).await?;
             let max = match budget {
                 Some(0) => return Ok(()),
-                Some(remaining) => remaining.min(self.buffer.len()),
-                None => self.buffer.len(),
+                Some(remaining) => remaining.min(TCP_READ_CHUNK),
+                None => TCP_READ_CHUNK,
             };
+            self.ensure_slab(tcp, max).await?;
             let size = tcp
-                .read(&mut self.buffer[..max])
+                .take(max as u64)
+                .read_buf(&mut self.slab)
                 .await
                 .context("read TCP proxy input")
                 .map_err(CopyError::Tcp)?;
@@ -359,8 +397,7 @@ impl TcpToTunnel {
                 self.finished = true;
                 return Ok(());
             }
-            self.offset = 0;
-            self.len = size;
+            self.pending = self.slab.split().freeze();
             if let Some(remaining) = &mut budget {
                 *remaining -= size;
             }
