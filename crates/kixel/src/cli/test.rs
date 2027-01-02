@@ -72,18 +72,39 @@ fn proxy_flags_repeat_without_rewriting_values() {
 fn empty_token_env_leaves_file_settings_in_effect() {
     let cli = UsageCli::parse_from(&[])
         .unwrap()
-        .into_cli(Some(OsString::new()))
+        .into_cli(false, Some(OsString::new()))
         .unwrap();
     assert!(cli.token_file.is_none());
 }
 
 #[test]
-fn help_and_version_are_answers() {
+fn explicit_empty_token_flag_is_preserved_even_with_empty_env() {
+    let flag = OsString::from("--token-file=");
+    let cli = UsageCli::parse_from(&[flag.as_os_str()])
+        .unwrap()
+        .into_cli(true, Some(OsString::new()))
+        .unwrap();
+    assert_eq!(cli.token_file, Some(PathBuf::new()));
+}
+
+#[test]
+fn help_and_version_reject_attached_values() {
     for flag in ["--help", "--version"] {
+        for attached in [format!("{flag}=foo"), format!("{flag}=")] {
+            let error = Cli::parse([OsString::from(&attached)]).unwrap_err();
+            assert_eq!(error, format!("unexpected value for {flag}"));
+            assert!(!error.contains("foo"));
+        }
+    }
+}
+
+#[test]
+fn help_and_version_are_answers() {
+    for flag in ["--help", "-h", "--version", "-V"] {
         let Parsed::Answer(text) = Cli::parse([flag.into()]).unwrap() else {
             panic!("expected answer")
         };
-        if flag == "--version" {
+        if matches!(flag, "--version" | "-V") {
             assert_eq!(text, concat!("kixel ", env!("CARGO_PKG_VERSION")));
         } else {
             assert!(text.contains("--dial") && text.contains("--expose"));
@@ -95,6 +116,18 @@ proptest! {
     #[test]
     fn token_diagnostic_is_independent_of_secret(secret in any::<String>(), prefix in prop::collection::vec(any::<String>(), 0..4)) {
         let args = prefix.into_iter().chain([format!("--token={secret}")]).map(Into::into);
-        prop_assert_eq!(Cli::parse(args).unwrap_err(), "error: unrecognized argument: --token");
+        prop_assert_eq!(Cli::parse(args).unwrap_err(), "unrecognized argument: --token");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_urls_are_not_quoted() {
+    use std::os::unix::ffi::OsStringExt;
+    for flag in ["--upstream", "--peer", "--control"] {
+        let mut arg = format!("{flag}=https://secret@relay/").into_bytes();
+        arg.push(0xff);
+        let error = Cli::parse([OsString::from_vec(arg)]).unwrap_err();
+        assert!(error.contains(flag) && !error.contains("secret"), "{error}");
     }
 }
