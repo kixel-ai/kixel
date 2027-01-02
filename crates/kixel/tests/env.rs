@@ -7,6 +7,7 @@ use std::{
 };
 
 const SECRET: &str = "s3cr3t-value";
+const CONTROL: &str = "--control=https://kixel.example/v1/projects/p/sites/s/nodes/n";
 const LISTEN: [&str; 2] = ["--listen-cert=public.pem", "--listen-key=public.key"];
 /// Past parsing, a node without listener credentials always stops here.
 const PARSED: &str = "public listener needs";
@@ -82,7 +83,6 @@ fn help_documents_variables_even_beside_a_typo() {
 
 #[test]
 fn diagnostics_never_echo_a_token() {
-    const CONTROL: &str = "--control=https://kixel.example/v1/projects/p/sites/s/nodes/n";
     let invalid = format!("{SECRET}\n");
     for token in [SECRET, &invalid] {
         let attached = [
@@ -92,12 +92,8 @@ fn diagnostics_never_echo_a_token() {
         for args in [
             &["--token", token][..],
             &["--control-token", token],
-            &["--", "--token", token],
-            &["--", "--control-token", token],
             &[&attached[0]],
             &[&attached[1]],
-            &["--", &attached[0]],
-            &["--", &attached[1]],
             &["--unknown"],
             &["--kixel=maybe"],
             &["--control"],
@@ -108,7 +104,25 @@ fn diagnostics_never_echo_a_token() {
             assert!(!error.contains(SECRET), "{args:?}: {error}");
         }
     }
+}
 
+#[test]
+fn raw_tokens_after_separator_are_redacted() {
+    for flag in ["--token", "--control-token"] {
+        let attached = format!("{flag}={SECRET}");
+        for args in [&["--", flag, SECRET][..], &["--", &attached]] {
+            let error = refusal::<&str>(&[], args);
+            assert!(
+                error.contains(&format!("unrecognized argument: {flag}")),
+                "{error}"
+            );
+            assert!(!error.contains(SECRET), "{error}");
+        }
+    }
+}
+
+#[test]
+fn invalid_control_token_files_never_echo_contents() {
     let dir = tempfile::tempdir().unwrap();
     let malformed = dir.path().join("malformed.token");
     std::fs::write(&malformed, format!("{SECRET}\nmore")).unwrap();
@@ -125,8 +139,12 @@ fn diagnostics_never_echo_a_token() {
     let error = refusal::<&str>(&[], &[CONTROL, &non_utf8_flag]);
     assert!(error.contains("failed to read token file"), "{error}");
     assert!(!error.contains(SECRET), "{error}");
+}
 
-    let upstream_token = dir.path().join("upstream.jwt");
+#[test]
+fn control_refuses_upstream_token_file_without_echoing_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream_token = dir.path().join(SECRET);
     std::fs::write(&upstream_token, SECRET).unwrap();
     let error = refusal(
         &[

@@ -1,7 +1,5 @@
 //! `N:1` pushes from publishers to the closest listener.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result};
 use kixel_net::{
     link::{Attach, CloseCode, Credential, Service},
@@ -12,16 +10,10 @@ use moq_net::link::push;
 use moq_net::track::Order;
 use moq_net::{frame::Frame, track::Info};
 
-use super::{Fixture, RunningNode, finish_group, start_node, stop_node, tenant_client};
+use super::{
+    Fixture, RunningNode, TEST_TIMEOUT, finish_group, start_node, stop_node, tenant_client, within,
+};
 use crate::test::resolve;
-
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-async fn within<T>(label: &str, fut: impl std::future::Future<Output = T>) -> T {
-    kio::clock::timeout(TEST_TIMEOUT, fut)
-        .await
-        .unwrap_or_else(|_| panic!("{label} timed out"))
-}
 
 struct AnycastNode {
     fixture: Fixture,
@@ -48,25 +40,12 @@ async fn start_anycast_node_with_limits(
 }
 
 fn anycast_jwt(signing: &SigningKey, push: bool, listen: bool) -> String {
-    let push = if push { &[""][..] } else { &[] };
-    let listen = if listen { &[""][..] } else { &[] };
-    anycast_jwt_scoped(signing, push, listen)
-}
-
-fn anycast_jwt_scoped(signing: &SigningKey, push: &[&str], listen: &[&str]) -> String {
     let mut claims = Claims::default().with_root("tenant-a");
-    if !push.is_empty() {
-        claims = claims.with_push(
-            push.iter()
-                .map(|prefix| prefix.parse::<Prefix>().expect("push prefix")),
-        );
+    if push {
+        claims = claims.with_push([Prefix::all()]);
     }
-    if !listen.is_empty() {
-        claims = claims.with_listen(
-            listen
-                .iter()
-                .map(|prefix| prefix.parse::<Prefix>().expect("listen prefix")),
-        );
+    if listen {
+        claims = claims.with_listen([Prefix::all()]);
     }
     signing.sign(&claims).expect("sign anycast JWT").to_string()
 }
@@ -80,7 +59,7 @@ async fn anycast_link(
         .parse()
         .expect("anycast URL");
     let dialed = kio::clock::timeout(
-        Duration::from_secs(10),
+        TEST_TIMEOUT,
         client.link(url, moq_tokio::link::Config::default()),
     )
     .await
@@ -92,12 +71,9 @@ async fn anycast_link(
         .with_grant(kixel_net::auth::Grant::all())
         .with_service(Service::MoqPush, Attach::new(switch.node().clone()));
     let link = dialed.start(config)?;
-    kio::clock::timeout(
-        Duration::from_secs(10),
-        kio::wait(|waiter| link.poll_decided(waiter)),
-    )
-    .await
-    .context("anycast auth timeout")??;
+    kio::clock::timeout(TEST_TIMEOUT, kio::wait(|waiter| link.poll_decided(waiter)))
+        .await
+        .context("anycast auth timeout")??;
     let (port, driver) = switch.attach(&link, Role::Client, push::Limits::default())?;
     tokio::spawn(driver.run());
     Ok((link, port, switch))
@@ -219,6 +195,8 @@ async fn anycast_pushes_reach_one_listener_without_broadcast_announcements() {
         .expect("backup marker claim");
     wait_for_listener(&node, "ingest-backup").await;
 
+    // The marker belongs only to the primary. Its withdrawal orders the
+    // removal of the primary claim before the new producer takes its snapshot.
     drop(listener);
     drop(listener_marker);
     drop(listener_port);
@@ -471,7 +449,7 @@ async fn anycast_push_and_listen_grants_are_directional() {
         anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
             .await
             .expect("listener link");
-    let _listener = listener_switch
+    let listener = listener_switch
         .listen(push::Claim::new(
             moq_net::Path::new("refused").expect("listener path"),
         ))
@@ -489,7 +467,10 @@ async fn anycast_push_and_listen_grants_are_directional() {
     let publish = publisher_port
         .publish(offer, &source)
         .expect("unauthorized publish setup");
-    let result = within("unauthorized push", publish.closed()).await;
+    let result = tokio::select! {
+        incoming = listener.accept() => panic!("unauthorized publisher reached {:?}", incoming.offer().path),
+        result = within("unauthorized push", publish.closed()) => result,
+    };
     assert!(
         matches!(
             result,
@@ -519,22 +500,18 @@ async fn anycast_push_and_listen_grants_are_directional() {
         granted.listen
     );
 
-    // Give a link full push rights and listen rights only for `marker`.
-    // Filing `refused-listen` ahead of `marker` on the same link and waiting
-    // until the relay observes `marker` proves the relay has processed the
-    // denied listen attempt before we publish to `refused-listen/push`.
-    let (denied_listener_link, _denied_listener_port, denied_listener_switch) = anycast_link(
-        &node,
-        &anycast_jwt_scoped(&node.fixture.signing, &[""], &["marker"]),
-    )
-    .await
-    .expect("scoped-listen link");
-    within(
-        "scoped-listen grant",
-        kio::wait(|waiter| denied_listener_link.poll_granted_changed(waiter, None)),
-    )
-    .await
-    .expect("scoped-listen relay grant");
+    // Give a link full push rights and listen rights only for `z-marker`.
+    // The client filters claims by grant. Observe a later authorized claim
+    // on the same route stream before probing for a leaked listener.
+    let scoped = Claims::default()
+        .with_root("tenant-a")
+        .with_push([Prefix::all()])
+        .with_listen(["z-marker".parse::<Prefix>().unwrap()]);
+    let jwt = node.fixture.signing.sign(&scoped).expect("scoped JWT");
+    let (_denied_link, _denied_port, denied_listener_switch) =
+        anycast_link(&node, &jwt.to_string())
+            .await
+            .expect("scoped-listen link");
     let denied_listener = denied_listener_switch
         .listen(push::Claim::new(
             moq_net::Path::new("refused-listen").expect("denied listener path"),
@@ -542,10 +519,10 @@ async fn anycast_push_and_listen_grants_are_directional() {
         .expect("denied listener claim");
     let _marker_listener = denied_listener_switch
         .listen(push::Claim::new(
-            moq_net::Path::new("marker").expect("marker listener path"),
+            moq_net::Path::new("z-marker").expect("marker listener path"),
         ))
         .expect("marker listener claim");
-    wait_for_listener(&node, "marker").await;
+    wait_for_listener(&node, "z-marker").await;
 
     let (_all_publisher_link, all_publisher_port, _all_publisher_switch) =
         anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, true))
@@ -570,7 +547,7 @@ async fn anycast_push_and_listen_grants_are_directional() {
             result,
             Err(push::Error::Refused(push::RefuseCode::UNROUTABLE))
         ),
-        "a push-only grant listened unexpectedly: {result:?}"
+        "a marker-only grant listened outside its scope: {result:?}"
     );
     stop_node(node.running).await;
 }

@@ -8,7 +8,7 @@ use kixel_net::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::{Fixture, RunningNode, start_node, stop_node};
+use super::{Fixture, RunningNode, TEST_TIMEOUT, start_node, stop_node, within};
 use crate::test::{UdpWarnings, resolve};
 use crate::{CertificateHash, Endpoint, PrefixInput};
 
@@ -135,14 +135,9 @@ async fn start_with_default_scope(
     (local, edge)
 }
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+// The relay handles expose no route-change event. Probe once per 10 ms
+// (below the observed 21 ms idle propagation window described below).
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-async fn within<T>(label: &str, fut: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(TEST_TIMEOUT, fut)
-        .await
-        .unwrap_or_else(|_| panic!("{label} timed out"))
-}
 
 async fn dial_tunnel(node: &RunningNode, path: &str) -> Result<stream::Dialed, stream::Error> {
     let dial = stream::Dial::new(KixelPath::new(path).unwrap());
@@ -190,7 +185,7 @@ const MARKER: &str = "marker";
 async fn sync_tunnels(from: &RunningNode, to: &RunningNode) {
     let claim = stream::Claim::new(KixelPath::new(MARKER).unwrap());
     let acceptor = from.tunnels.as_ref().unwrap().accept(claim).unwrap();
-    kio::clock::timeout(Duration::from_secs(10), async {
+    kio::clock::timeout(TEST_TIMEOUT, async {
         tokio::join!(wait_for_tunnel(to, MARKER), async {
             acceptor.accept().await.accept();
         });
@@ -203,7 +198,7 @@ async fn sync_tunnels(from: &RunningNode, to: &RunningNode) {
 async fn sync_flows(from: &RunningNode, to: &RunningNode) {
     let claim = stream::Claim::new(KixelPath::new(MARKER).unwrap());
     let acceptor = from.flows.as_ref().unwrap().accept(claim).unwrap();
-    kio::clock::timeout(Duration::from_secs(10), async {
+    kio::clock::timeout(TEST_TIMEOUT, async {
         tokio::join!(wait_for_flow(to, MARKER), async {
             acceptor.accept().await.accept();
         });
@@ -245,11 +240,11 @@ const UNSCOPED_WAIT: Duration = Duration::from_secs(1);
 async fn stays_refused(expect: impl AsyncFn()) {
     let deadline = tokio::time::Instant::now() + UNSCOPED_WAIT;
     loop {
-        within("scope refusal", expect()).await;
+        expect().await;
         let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
             break;
         };
-        tokio::time::sleep(remaining.min(Duration::from_millis(25))).await;
+        tokio::time::sleep(remaining.min(POLL_INTERVAL)).await;
     }
 }
 
@@ -278,7 +273,7 @@ async fn expect_refused_datagram(bind: SocketAddr) {
         .send_to(b"must be refused", bind)
         .await
         .expect("send refused UDP packet");
-    let warning = tokio::time::timeout(Duration::from_secs(10), warnings.recv())
+    let warning = tokio::time::timeout(TEST_TIMEOUT, warnings.recv())
         .await
         .expect("UDP packet was not refused")
         .expect("UDP warnings");
@@ -313,7 +308,7 @@ async fn expect_reset(bind: SocketAddr) {
 
 async fn wait_for_peer(node: &RunningNode) {
     let mut peers = node.peers.clone();
-    kio::clock::timeout(Duration::from_secs(10), async move {
+    kio::clock::timeout(TEST_TIMEOUT, async move {
         loop {
             let snapshot = kio::wait(|waiter| peers.poll_changed(waiter))
                 .await
@@ -566,25 +561,25 @@ async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
     wait_for_peer(&edge).await;
     wait_for_tunnel(&edge, path).await;
 
-    let mut client = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(bind_addr),
-    )
-    .await
-    .expect("dial listener timeout")
-    .expect("connect dial listener");
-    client
-        .write_all(&payload)
+    let mut client = tokio::time::timeout(TEST_TIMEOUT, tokio::net::TcpStream::connect(bind_addr))
+        .await
+        .expect("dial listener timeout")
+        .expect("connect dial listener");
+    within("write proxy payload", client.write_all(&payload))
         .await
         .expect("write proxy payload");
-    client.shutdown().await.expect("half-close proxy request");
+    within("half-close proxy request", client.shutdown())
+        .await
+        .expect("half-close proxy request");
     let mut got = vec![0; response.len()];
-    tokio::time::timeout(Duration::from_secs(10), client.read_exact(&mut got))
+    tokio::time::timeout(TEST_TIMEOUT, client.read_exact(&mut got))
         .await
         .expect("proxy response timeout")
         .expect("read proxy response");
     assert_eq!(got, response);
-    target_task.await.expect("target task");
+    within("target task", target_task)
+        .await
+        .expect("target task");
 
     stop_node(edge).await;
     tokio::net::TcpListener::bind(bind_addr)
@@ -664,9 +659,12 @@ async fn tcp_proxy_crosses_an_embedded_kixel_relay_hop() {
     }
     let bind_addr = nodes[2].bound[0];
 
-    let mut client = within("hop dial connect", tokio::net::TcpStream::connect(bind_addr))
-        .await
-        .expect("connect dial listener");
+    let mut client = within(
+        "hop dial connect",
+        tokio::net::TcpStream::connect(bind_addr),
+    )
+    .await
+    .expect("connect dial listener");
     within("hop write payload", client.write_all(payload))
         .await
         .expect("write payload");
@@ -734,21 +732,20 @@ async fn udp_proxy_crosses_two_mtls_kixel_nodes() {
         .await
         .expect("send second UDP proxy packet");
     let mut received = [0_u8; 128];
-    let (size, _) = tokio::time::timeout(Duration::from_secs(10), client.recv_from(&mut received))
+    let (size, _) = tokio::time::timeout(TEST_TIMEOUT, client.recv_from(&mut received))
         .await
         .expect("UDP proxy response timeout")
         .expect("receive UDP proxy response");
     assert_eq!(&received[..size], payload);
-    let (size, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        other_client.recv_from(&mut received),
-    )
-    .await
-    .expect("second UDP proxy response timeout")
-    .expect("receive second UDP proxy response");
+    let (size, _) = tokio::time::timeout(TEST_TIMEOUT, other_client.recv_from(&mut received))
+        .await
+        .expect("second UDP proxy response timeout")
+        .expect("receive second UDP proxy response");
     assert_eq!(&received[..size], other_payload);
 
-    target_task.await.expect("target task");
+    within("target task", target_task)
+        .await
+        .expect("target task");
     stop_node(edge).await;
     tokio::net::UdpSocket::bind(bind_addr)
         .await
@@ -793,12 +790,14 @@ async fn udp_proxy_crosses_an_embedded_kixel_relay_hop() {
         .await
         .expect("send UDP proxy packet");
     let mut received = [0_u8; 128];
-    let (size, _) = tokio::time::timeout(Duration::from_secs(10), client.recv_from(&mut received))
+    let (size, _) = tokio::time::timeout(TEST_TIMEOUT, client.recv_from(&mut received))
         .await
         .expect("UDP proxy response timeout")
         .expect("receive UDP proxy response");
     assert_eq!(&received[..size], payload);
-    target_task.await.expect("target task");
+    within("target task", target_task)
+        .await
+        .expect("target task");
 
     for node in nodes.into_iter().rev() {
         stop_node(node).await;
@@ -878,7 +877,10 @@ async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
             within("held TCP accept", acceptor.accept()).await.accept(),
         ));
     }
-    expect_reset(addr).await;
+    tokio::select! {
+        () = expect_reset(addr) => {}
+        _ = acceptor.accept() => panic!("over-capacity TCP tunnel opened"),
+    }
     let (client, (send, recv)) = &mut held[0];
     within("held client shutdown", client.shutdown())
         .await
@@ -889,7 +891,10 @@ async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
             .unwrap()
             .is_none()
     );
-    assert_eq!(within("held write", send.write(b"partial")).await.unwrap(), 7);
+    assert_eq!(
+        within("held write", send.write(b"partial")).await.unwrap(),
+        7
+    );
     let mut data = [0; 7];
     within("held read", client.read_exact(&mut data))
         .await
@@ -1013,9 +1018,12 @@ async fn proxy_udp_refuses_unsupported_protocol_failed_setup_and_excess_flows() 
     let mut held = Vec::new();
     for _ in 0..crate::udp::UDP_MAX_SESSIONS {
         held.push(
-            within("UDP session capacity dial", dial_flow(&node, "limit", "udp"))
-                .await
-                .unwrap(),
+            within(
+                "UDP session capacity dial",
+                dial_flow(&node, "limit", "udp"),
+            )
+            .await
+            .unwrap(),
         );
     }
     assert_eq!(

@@ -9,17 +9,12 @@ use moq_net::{frame::Frame, origin::RouteKind, track::Info};
 use moq_relay::{cluster, sim};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 
-use super::{Fixture, IdentityFiles, finish_group, start_node, stop_node, tenant_client};
+use super::{
+    Fixture, IdentityFiles, TEST_TIMEOUT, finish_group, start_node, stop_node, tenant_client,
+    within,
+};
 use crate::test::{prefixes, resolve, tls_request};
 use crate::{LOCAL_COST, PeerAdmission, Policy};
-
-const TEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-async fn within<T>(label: &str, fut: impl std::future::Future<Output = T>) -> T {
-    kio::clock::timeout(TEST_TIMEOUT, fut)
-        .await
-        .unwrap_or_else(|_| panic!("{label} timed out"))
-}
 
 fn sim_run<F>(test: F)
 where
@@ -81,7 +76,7 @@ async fn cluster_request(
     if let Some(jwt) = jwt {
         url.query_pairs_mut().append_pair("jwt", jwt);
     }
-    let connection = kio::clock::timeout(Duration::from_secs(10), client.connect(url))
+    let connection = kio::clock::timeout(TEST_TIMEOUT, client.connect(url))
         .await
         .context("cluster connect timeout")?
         .context("cluster connect")?;
@@ -102,7 +97,7 @@ async fn connect_viewer(
     let url: url::Url = format!("https://localhost:{}/tenant-a", public.port())
         .parse()
         .expect("viewer URL");
-    let session = kio::clock::timeout(Duration::from_secs(10), client.connect(url))
+    let session = kio::clock::timeout(TEST_TIMEOUT, client.connect(url))
         .await
         .context("viewer connect timeout")?
         .context("viewer connect")?;
@@ -149,7 +144,7 @@ async fn publish_live(
         .parse()
         .expect("publisher URL");
     let session = kio::clock::timeout(
-        Duration::from_secs(10),
+        TEST_TIMEOUT,
         client.with_publisher(origin.consume()).connect(url),
     )
     .await
@@ -210,7 +205,11 @@ fn publish_track(
 async fn hold_track(origin: &moq_net::origin::Producer, path: &str) -> moq_net::track::Subscriber {
     let broadcast = within(
         "broadcast available",
-        origin.consume().follow(path, None).expect("follow").available(),
+        origin
+            .consume()
+            .follow(path, None)
+            .expect("follow")
+            .available(),
     )
     .await
     .expect("route lookup")
@@ -304,23 +303,6 @@ fn upstream_links_never_transit_between_upstreams() {
         // `sim::Net::upstream` attaches a throwaway subscriber origin; wire `b`
         // as its own subscriber so routes offered by `edge` surface on `b`.
         let mut b_accepted = net.listen("b");
-        let b_sub = b.clone();
-        drop(kio::clock::sim::spawn(async move {
-            let mut sessions = Vec::new();
-            while let Some((link, version)) = b_accepted.next().await {
-                let server = moq_net::Server::new()
-                    .with_versions(version.into())
-                    .with_publisher(b_sub.consume())
-                    .with_subscriber(b_sub.clone());
-                let Ok((session, driver)) =
-                    server.accept(moq_net::clock::Instant::now(), link).await
-                else {
-                    continue;
-                };
-                drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
-                sessions.push(session);
-            }
-        }));
         let mut announced = b.consume().routes();
 
         let edge = edge_cluster(
@@ -332,6 +314,21 @@ fn upstream_links_never_transit_between_upstreams() {
             ],
         )
         .await;
+        let (link, version) = within("upstream B connection", b_accepted.next())
+            .await
+            .expect("upstream B link");
+        let server = moq_net::Server::new()
+            .with_versions(version.into())
+            .with_publisher(b.consume())
+            .with_subscriber(b.clone());
+        let (_b_session, driver) = within(
+            "upstream B handshake",
+            server.accept(moq_net::clock::Instant::now(), link),
+        )
+        .await
+        .expect("upstream B session");
+        drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
+
         let (_published, track) = publish_track(&a, "tenant-a/cam");
         let mut viewer = hold_track(&edge.origin, "tenant-a/cam").await;
         let group = track
@@ -610,7 +607,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     let (_upstream_session, _upstream_route, upstream_track) =
         publish_live(upstream_client, upstream.public, b"upstream-route").await;
 
-    let upstream_cost = kio::clock::timeout(Duration::from_secs(10), async {
+    let upstream_cost = kio::clock::timeout(TEST_TIMEOUT, async {
         while let Some(event) = routes.next().await {
             if event.announce.prefix.as_str() == "tenant-a/cam"
                 && matches!(
@@ -663,7 +660,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         assert_eq!(&frame.payload[..], b"upstream-route");
     }
     drop(viewers);
-    let idle = kio::clock::timeout(Duration::from_secs(10), async {
+    let idle = kio::clock::timeout(TEST_TIMEOUT, async {
         loop {
             if kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter))
                 .await
@@ -681,7 +678,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     let local_client = tenant_client(&mesh.root, &jwt);
     let (_local_session, _local_route, _local_track) =
         publish_live(local_client, local.public, b"local-route").await;
-    let local_cost = kio::clock::timeout(Duration::from_secs(10), async {
+    let local_cost = kio::clock::timeout(TEST_TIMEOUT, async {
         while let Some(event) = routes.next().await {
             if event.announce.prefix.as_str() == "tenant-a/cam"
                 && matches!(
@@ -725,7 +722,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
 
 async fn expect_revoked(session: moq_tokio::Connection) {
     let _ = kio::clock::timeout(
-        Duration::from_secs(10),
+        TEST_TIMEOUT,
         kio::wait(|waiter| session.poll_closed(waiter)),
     )
     .await
