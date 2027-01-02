@@ -78,9 +78,11 @@ Implementation guidance:
    `crates/kixel/src/config/test.rs`):**
    - **Multi-hop LAN beats WAN upstream:** construct a 3-hop local mTLS path
      (`A -> B -> C -> D`, cost 3, priority 0) alongside a direct 1-hop upstream
-     (`A -> Upstream -> D`, cost 2, priority -1); assert traffic routes over
-     the 3-hop local mesh and never hits the upstream, and verify the test
-     fails if `.with_priority(-1)` is removed.
+     (`A -> Upstream -> D`, cost 2, priority -1); assert no **media frames**
+     cross the upstream (since default `standby` still opens a lightweight
+     metadata probe on the backup route — or also run with `[cluster] standby = false`
+     to assert zero upstream subscriptions), and verify the test fails if
+     `.with_priority(-1)` is removed.
    - **Standby failover and override:** verify a subscriber fails over to a
      backup route when the primary local peer stalls/drops under default
      settings, and add a config test asserting default `standby == Some(true)`

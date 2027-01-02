@@ -45,8 +45,9 @@ Implementation guidance (cold bugfix — keep simple):
    - Cover `kixel` `true -> false` with identical nonempty peer scopes (must
      revoke without caller sanitization), `true -> false` with empty scopes
      (may renew), `false -> true` with nonempty scopes (revokes old empty-scope
-     lease so peer re-admits cleanly), stale renewals, and non-control static
-     configs.
+     lease under `Renew`/`Revoke`, later updated to in-place `Action::Update`
+     when [live-peer-grants-and-client-metadata.md](/quest/m2/live-peer-grants-and-client-metadata.md)
+     lands), stale renewals, and non-control static configs.
    - Verify the refusal/revocation test fails if the `rules.kixel` normalization
      guard is removed.
 

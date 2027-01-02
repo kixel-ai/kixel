@@ -6,12 +6,15 @@ Fix the verified control-plane, stats-reporting, and documentation bugs audited
 in PRs `#33` and `#42` (plus the immediate MoQ telemetry fixes and `#56`)
 before `v0.1.0`:
 
-1. **Non-fatal, MoQ-aligned node reports (`control/report.rs`,
-   `control.rs`):** telemetry failures never terminate `serve()` or drop
-   data-plane traffic, and `<root>/.kixel/node/<id>` reports use
-   `with_max_age(None)`, deltas with `Refresh::with_ratio(8)` + `poll_refresh()`,
-   demand-driven initial publish, and clean `finish()` via `Relay::accepted_left()`
-   on drain.
+1. **Non-fatal, MoQ-aligned node reports & local `.kixel` reservation
+   (`control/report.rs`, `control.rs`, `rattle/kixel_policy`):** telemetry
+   failures never terminate `serve()` or drop data-plane traffic;
+   `<root>/.kixel/node/<id>` reports use `with_max_age(None)`, deltas with
+   `Refresh::with_ratio(8)` + `poll_refresh()`, demand-driven initial publish,
+   and clean `finish()` via `Relay::accepted_left()` on drain; and
+   `rattle/kixel_policy` reserves any `.kixel` path segment in explicit client
+   JWT and mTLS peer **subscribe** roots/prefixes (proven in AnTT, without
+   blocking uplink JWT `publish` grants targeting `.kixel/node/<id>`).
 2. **Control-plane correctness (`control/snapshot.rs`, `control.rs`,
    `control/api.rs`, `control/lan.rs`):** eliminate wall-clock skew between
    `Snapshot::plan` and `Dials::apply`, preserve retired-CA issuer history when
@@ -26,8 +29,9 @@ before `v0.1.0`:
    pre-`v0.1.0` legacy `identity.json` migration path before `v0.1.0` freezes
    it, and correct `README.md`'s control-mode `[::]:4443` and VPN claims.
 
-Non-goals: isolating `<root>/.kixel/node/<id>` from wildcard JWT client and
-mTLS peer subscriptions (split into
+Non-goals: blocking wildcard `subscribe: [""]` JWT clients and `Prefixes::all()`
+mTLS peers (both accepted and dialed) from reading `<root>/.kixel/node/<id>`
+via upstream `exclude_hidden` (split into
 [isolate-kixel-node-reports.md](/quest/m1/isolate-kixel-node-reports.md) so
 this quest builds now without waiting on `moq-dev/moq#15265`); porting
 `control/` to Rattle (deferred to Wave 2 native Rattle); resolving the LAN
@@ -74,7 +78,7 @@ Implementation guidance:
      `id` and multi-segment `a/b`) and compute `totals(&self.registry)` /
      Deflate outside the `reports` mutex where practical.
    - Set `.with_max_age(None)` on `totals.json`'s `track::Info` (matching
-     `moq-stats/src/produce.rs:536` so `track::Info::default()`'s
+     `moq-stats/src/produce.rs:709-710` so `track::Info::default()`'s
      `Some(Duration::ZERO)` does not immediately mark superseded 1 s groups
      stale).
    - Enable deltas (`with_deltas(true)`) with `track::Refresh::default().with_ratio(8)`
@@ -92,7 +96,20 @@ Implementation guidance:
      `snapshot::Producer::finish()` on every report, then drop `DrainGuard`
      and `reports` so the uplink closes cleanly instead of retiring at
      `draining.started()` and aborting readers with `Error::Dropped`.
-2. **Fix `Snapshot::plan` and `Dials::apply` (`control/snapshot.rs`):**
+2. **Reserve explicit `.kixel` subscribe paths locally (`rattle/kixel_policy`,
+   `policy.rs`):**
+   - In `rattle/kixel_policy`, reject or strip any client JWT or mTLS peer
+     **subscribe** root or prefix containing a `.kixel` path segment at **any**
+     position (so explicit `.kixel/...` and `<root>/.kixel/...` subscribe
+     grants are refused right now without waiting on `moq-dev/moq#15265`),
+     without blocking authorized uplink JWT `publish` grants targeting
+     `.kixel/node/<id>` (used by edge-to-hub deployments and
+     `control/test/reports.rs:296-305`).
+   - Prove the reservation in `rattle/kixel_policy/specs/Lib.antt`, regenerate
+     via `just mir`, verify via `just rattle`, and add real-node refusal tests
+     for explicit `.kixel` and `project/.kixel/node/<id>` subscribe grants
+     (verifying each refusal fails if the guard is removed).
+3. **Fix `Snapshot::plan` and `Dials::apply` (`control/snapshot.rs`):**
    - Capture `now: Wall` once in `Snapshot::plan` and carry it in `Plan` for
      `Dials::apply` so NTP backward steps between `plan` and `apply` cannot
      turn a naturally expired leaf into a false withdrawal kill. Keep existing
@@ -108,7 +125,7 @@ Implementation guidance:
      if the union is removed.
    - Validate each upstream's `token_root` against its uplink URL path
      (matching static config's `upstream_root` check).
-3. **Fix control loop, SSE stream, and LAN poller (`control.rs`,
+4. **Fix control loop, SSE stream, and LAN poller (`control.rs`,
    `control/api.rs`, `control/lan.rs`):**
    - Move `roots.send_replace(incoming.mesh_ca.clone())` in `control.rs` to run
      *after* `snapshot.json` and `ca.pem` are durably written to disk (and
@@ -129,7 +146,7 @@ Implementation guidance:
      replace `moq_net::reconnect::Backoff::default().max.unwrap()` in `lan.rs`
      with an explicit `Duration::from_secs(5)` constant; and percent-decode the
      `node` path segment consistently in `Api::new`.
-4. **Drop pre-`v0.1.0` `identity.json` migration and fix `README.md`:**
+5. **Drop pre-`v0.1.0` `identity.json` migration and fix `README.md`:**
    - Delete legacy `identity.json` reading/renaming in `control/identity.rs`
      (keeping only PEM-addressed `identity-<sha256>.json`) and remove the
      legacy rollback paragraph from `README.md`.
@@ -140,8 +157,15 @@ Implementation guidance:
 
 Tests: real multi-node control tests covering non-fatal report error recovery,
 immediate cold-start report delivery, delta/refresh cadence, clean `finish()`
-on drain, NTP-skew consistency, `#56` relisted-leaf retired-CA revocation, SSE
-EOF/reconnect/Content-Type/incremental-chunk bounds, and `just ci`.
+on drain, explicit `.kixel` subscribe refusal (failing if the guard is
+removed), NTP-skew consistency, `#56` relisted-leaf retired-CA revocation, SSE
+EOF/reconnect/Content-Type/incremental-chunk bounds, `just mir`, `just rattle`,
+`just ci`, `nix build .#kixel --no-link`, and native Linux `nix flake check`.
+
+## Hosts
+
+- linux - runs `just mir`, `just rattle`, `just ci`, and `nix flake check`
+- nix - verifies `nix build .#kixel --no-link` and `nix flake check` after regenerating `rattle/kixel_policy/src/generated/`
 
 ## Closes
 

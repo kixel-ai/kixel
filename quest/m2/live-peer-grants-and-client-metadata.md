@@ -9,13 +9,15 @@ in pinned `moq-dev/moq` across `rattle/kixel_policy` and
 1. **In-place inbound mTLS peer grant updates (`rattle/kixel_policy`,
    `policy.rs`):** when `rules.kixel == true` and a live accepted peer's
    `publish`, `subscribe`, or tunnel/push `directions` change while its
-   certificate stays valid and its `root` is unchanged, update its grant in
-   place via `lease::Producer::update(grant)` instead of revoking and dropping
-   the mTLS session. Keep hard `Reason::Forbidden` revocation on `peer.root`
-   changes (because `moq-relay/src/auth.rs:714-729` makes a `Reconnect`-draining
+   certificate is still listed or naturally expired with a valid replacement
+   deadline and its `root` is unchanged (including `kixel` `false -> true`
+   adding tunnel scopes), update its grant in place via
+   `lease::Producer::update(grant)` instead of revoking and dropping the mTLS
+   session. Keep hard `Reason::Forbidden` revocation on `peer.root` changes
+   (because `moq-relay/src/auth.rs:714-729` makes a `Reconnect`-draining
    connection lease unrevocable until the drain deadline), on certificate
-   revocation/withdrawal, and when `rules.kixel == false` with nonempty tunnel
-   scopes (preserving `#53`).
+   revocation or early withdrawal before expiry, and when `rules.kixel == false`
+   with nonempty tunnel scopes (preserving `#53`).
 2. **Client JWT `Grant::metadata` (`jti`) and `Grant::publish.exclude_hidden`:**
    stamp `{"jti": <token_id>}` into `grant.metadata` when a verified client JWT
    carries `claims.id` (enabling `moq-net` `N:1` `PUSH` `Offer::epoch`
@@ -79,12 +81,22 @@ Implementation guidance:
      distinguishes:
      - in-place update (`Action::Update(Grant)` or equivalent carrying updated
        `publish`, `subscribe`, `directions`, and `expires`) when the peer cert
-       remains valid, `peer.root == lease.root`, and (when `rules.kixel == false`)
-       the existing lease holds no active tunnel/push directions;
-     - hard revoke (`Action::Revoke`) when the cert is revoked, expired, or
-       removed, when `peer.root` changed, or when `rules.kixel == false` and
+       is not revoked, either remains listed or expired naturally
+       (`lease.deadline <= now`) while the peer still has a valid replacement
+       deadline (preserving `engine.rt:292-302` and
+       `renewal_preserves_a_tcp_tunnel_past_both_leaf_expiries`),
+       `peer.root == lease.root`, and (when `rules.kixel == false`) the
+       existing lease holds no active tunnel/push directions. On a `kixel`
+       `false -> true` transition with nonempty scopes, this intentionally
+       supersedes `#53`'s pre-`Update` revoke-and-readmit behavior so the live
+       accepted peer gains tunnel scopes in place (updating the `false -> true`
+       case in `crates/kixel/src/policy/test.rs`);
+     - hard revoke (`Action::Revoke`) when the cert or chain is revoked, when
+       an unlisted leaf was withdrawn **before** its expiry
+       (`lease.deadline > now`), when the peer has no valid replacement
+       deadline, when `peer.root` changed, or when `rules.kixel == false` and
        the lease still holds nonempty tunnel/push directions (preserving
-       `#53`'s fail-closed guarantee from
+       `#53`'s fail-closed security guarantee from
        [policy-kixel-off-revocation.md](/quest/m2/policy-kixel-off-revocation.md)).
    - Strengthen `specs/Lib.antt` so every `Action::Update` proves `Bounded`,
      `Clear`, `peer.root == lease.root`, `rules.kixel == false => Disabled`,
@@ -99,49 +111,66 @@ Implementation guidance:
      `grant.metadata.insert("jti".into(), id.to_string())` (never use
      per-connection `request.id`, which changes on reconnect and would defeat
      `Offer::epoch` replacement).
-   - For client JWT `publish`, add every non-hidden prefix in
-     `grant.publish.path` (`!prefix.is_hidden()`) to
-     `grant.publish.exclude_hidden`. Because `moq_net::Prefixes` collapses
-     covering sets such as `["", ".kixel/node/edge"]` into `[""]` during JWT
-     parsing and `Publish::exclude_hidden` overrides covering prefixes
-     (`moq-auth/src/grant.rs:155-159`), any JWT carrying a covering non-hidden
-     prefix like `""` is fail-closed against hidden paths beneath it. A single
-     control-mode uplink token that needs to publish both ordinary prefixes and
-     `.kixel/node/<id>` should list non-covering prefixes (for example
-     `publish: ["cam", ".kixel/node/edge"]`, where `Prefixes` does not collapse
-     them and `exclude_hidden: ["cam"]` does not reach `.kixel/node/edge`), or
-     use a standalone explicit hidden-prefix (`publish: [".kixel/node/<id>"]`)
-     or root-scoped (`root: "<root>/.kixel/node/<id>", publish: [""]`) token.
-     Update any `"wide"` token test in `crates/kixel/src/control/test/reports.rs`
-     that previously published `.kixel/node/ghost` under `publish: [""]` to
-     assert refusal for wildcard tokens and verify explicit `.kixel/node/...`
-     grants still work.
+   - For client JWT `publish`:
+     - When `grant.publish.path` contains **no** explicit hidden prefix, set a
+       **constant `grant.publish.exclude_hidden = [""]`** (never derived per
+       publish prefix, so in-band JWT refreshes widening `publish: ["cam"]` ->
+       `["cam", "mic"]` keep identical `exclude_hidden` and pass
+       `moq-relay/src/auth/refresh.rs:434`).
+     - When `grant.publish.path` mixes non-covering non-hidden prefixes with an
+       explicit hidden prefix (for example `publish: ["cam", ".kixel/node/edge"]`),
+       populate `grant.publish.exclude_hidden` with only the non-hidden
+       prefixes (`["cam"]`), and when all publish prefixes are explicit hidden
+       prefixes (such as `[".kixel/node/edge"]`), leave `exclude_hidden` empty.
+       Note that switching to or from a token carrying explicit hidden prefixes
+       changes `exclude_hidden` and requires reconnecting.
+     - Because `moq_net::Prefixes` collapses covering sets such as
+       `["", ".kixel/node/edge"]` into `[""]` during JWT parsing and
+       `Publish::exclude_hidden` overrides covering prefixes
+       (`moq-auth/src/grant.rs:155-159`), any JWT carrying a covering
+       non-hidden prefix like `""` is fail-closed against hidden paths beneath
+       it. A single control-mode uplink token that needs to publish both
+       ordinary prefixes and `.kixel/node/<id>` should list non-covering
+       prefixes (`["cam", ".kixel/node/edge"]`), or use a standalone explicit
+       hidden-prefix (`publish: [".kixel/node/<id>"]`) or root-scoped
+       (`root: "<root>/.kixel/node/<id>", publish: [""]`) token.
+     - Update any `"wide"` token test in `crates/kixel/src/control/test/reports.rs`
+       that previously published `.kixel/node/ghost` under `publish: [""]` to
+       assert refusal for wildcard tokens and verify explicit `.kixel/node/...`
+       grants still work.
    - Map `VerifyingSet::verify` errors (`moq_auth::Error::TokenExpired` ->
      `Reason::Expired`, malformed JWT/UTF-8/kind/duplicate/mismatch ->
      `Reason::Malformed`, revoked/unknown/path/no-keys -> `Reason::Forbidden`)
      into `moq_auth::Refusal` on `moq_relay::auth::Error::Refused`.
 3. **Real-node integration and refusal tests (`crates/kixel/src/policy/test.rs`,
    `crates/kixel/src/integration/`):**
-   - **Live accepted peer scope update:** change an **inbound accepted** mTLS
-     peer's `publish`, `subscribe`, `dial`, `accept`, `push`, and `listen`
-     scopes via `Policy::replace` while `kixel == true`; verify the accepted
-     session stays alive (no disconnect/re-admit) while newly added scopes
-     immediately succeed and removed scopes are immediately refused. Verify
-     `kixel: false` with active tunnel scopes and `peer.root` changes still
-     revoke immediately with `Forbidden`.
+   - **Live accepted peer scope update & natural-expiry rotation:** change an
+     **inbound accepted** mTLS peer's `publish`, `subscribe`, `dial`, `accept`,
+     `push`, and `listen` scopes via `Policy::replace` while `kixel == true`
+     (including a `false -> true` transition adding tunnel scopes and a scope
+     change on a naturally expired leaf with a valid replacement cert); verify
+     the accepted session stays alive (no disconnect/re-admit, keeping
+     `renewal_preserves_a_tcp_tunnel_past_both_leaf_expiries` green) while
+     newly added scopes immediately succeed and removed scopes are immediately
+     refused. Verify `kixel: false` with active tunnel scopes, early leaf
+     withdrawal before expiry, and `peer.root` changes still revoke immediately
+     with `Forbidden`.
    - **Client JWT `jti` metadata:** verify a JWT client with `jti` replaces an
      active `N:1` `PUSH` stream across reconnect via `Offer::epoch` and exposes
      `metadata["jti"]` to a `DIAL`/`PUSH` acceptor, while a JWT without `jti`
      sends empty metadata.
-   - **Hidden-publish exclusion:** verify both a wildcard `publish: [""]` JWT
-     and a mixed covering `publish: ["", ".kixel/node/edge"]` JWT (collapsed to
-     `[""]` by `Prefixes`) are refused when publishing `.kixel/node/edge` or
-     `.stats/node`, while non-covering multi-prefix
+   - **Hidden-publish exclusion & in-band JWT refresh:** verify both a wildcard
+     `publish: [""]` JWT and a mixed covering `publish: ["", ".kixel/node/edge"]`
+     JWT (collapsed to `[""]` by `Prefixes`) are refused when publishing
+     `.kixel/node/edge` or `.stats/node`, while non-covering multi-prefix
      `publish: ["cam", ".kixel/node/edge"]`, standalone explicit
      `root: "org", publish: [".kixel/node/edge"]`, and root-scoped
      `root: "org/.kixel/node/edge", publish: [""]` JWTs all succeed on
      `.kixel/node/edge` (and verify the wildcard refusal test fails if
-     `exclude_hidden` is removed).
+     `exclude_hidden` is removed). Add an in-band refresh test where a client
+     admitted with `publish: ["cam"]` attaches a refreshed JWT with
+     `publish: ["cam", "mic"]` and verify the refresh succeeds in place without
+     closing the session.
    - **Refusal reasons:** verify expired client JWT produces
      `SessionError::Expired`, malformed JWT produces `MalformedAuthToken`, and
      wrong-path/revoked peer produces `Unauthorized` (verifying refusal tests

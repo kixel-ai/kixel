@@ -42,10 +42,13 @@ Implementation guidance:
    - Run one totals-only `moq_stats::Producer` per relay generation at
      `.kixel/self/node/<id>` (placed directly beneath `.kixel/` so it is
      automatically covered by
+     [control-reliability-and-report-isolation.md](/quest/m1/control-reliability-and-report-isolation.md)'s
+     `.kixel` AnTT reservation and
      [isolate-kixel-node-reports.md](/quest/m1/isolate-kixel-node-reports.md)'s
-     `.kixel` AnTT reservation and `Grant::subscribe.exclude_hidden` without
-     adding a separate access guard), coordinated with `Relay::accepted_left()`
-     and `moq_stats::Producer::finish()` on graceful drain.
+     `Grant::subscribe.exclude_hidden` / `Peer::with_export_exclude_hidden`
+     without adding a separate access guard), coordinated with
+     `Relay::accepted_left()` and `moq_stats::Producer::finish()` on graceful
+     drain.
    - In `crates/kixel/src/control/snapshot.rs`, mount that single internal
      broadcast read-only onto every control uplink `Peer` at exact path
      `.kixel/node/<id>` via `Peer::with_mount_exact(format!(".kixel/node/{id}"), format!(".kixel/self/node/{id}"))`

@@ -23,12 +23,16 @@ boot, but is no longer used as the live TLS reload channel).
    (`crates/kixel/src/control/snapshot.rs`):**
    - Delete `Pin` and `Registration::sessions` (`(connection.id, peer.reconnects)`
      pin tracking).
-   - Inspect each live `PeerConnection`'s verified leaf SHA-256 fingerprint and
-     verified certificate chain directly against `revoked_certs` and the active
-     peer's unexpired/allowed leaf hashes: kill a dialed connection iff its
-     actual leaf or any CA in its verified chain is revoked (or its leaf was
-     withdrawn before expiry), making `#56`-class issuer-history bugs
-     structurally unrepresentable.
+   - Inspect each live `PeerConnection`'s verified leaf SHA-256 fingerprint,
+     verified certificate chain fingerprints, and leaf expiry (`expires` /
+     `not_after`, matching `moq_auth::Tls::expires`) directly against
+     `revoked_certs` and the active peer's allowed leaf hashes: kill a dialed
+     connection iff its actual leaf or any CA in its verified chain is revoked,
+     or its leaf is no longer listed while still unexpired (`expires > now`),
+     while keeping a naturally expired leaf (`expires <= now`) alive as long as
+     the peer retains a valid replacement certificate. This makes `#56`-class
+     issuer-history bugs structurally unrepresentable without dropping healthy
+     rotated sessions.
 3. **Switch cluster TLS reloads to in-memory `Builder` hooks
    (`crates/kixel/src/control/identity.rs`, `crates/kixel/src/control.rs`):**
    - Wire `Builder::with_cluster_identity`, `Builder::with_cluster_reload`, and
@@ -58,7 +62,7 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#15267](https://github.com/moq-dev/moq/issues/15267) exposes verified TLS leaf/chain fingerprints on `moq_relay::nodes::PeerConnection` and adds `Builder::with_cluster_{identity,reload,client_auth}`. Check: `PeerConnection` carries verified TLS fingerprints and `moq_relay::Builder` exposes cluster identity/reload/client_auth hooks on `moq-dev/moq` `main`.
+- moq-dev/moq: [moq-dev/moq#15267](https://github.com/moq-dev/moq/issues/15267) exposes verified TLS leaf/chain fingerprints and leaf expiry (`expires` / `not_after`, matching `moq_auth::Tls`) on `moq_relay::nodes::PeerConnection` and adds `Builder::with_cluster_{identity,reload,client_auth}`. Check: `PeerConnection` carries verified TLS leaf/chain fingerprints plus leaf expiry and `moq_relay::Builder` exposes cluster identity/reload/client_auth hooks on `moq-dev/moq` `main`.
 
 ## Related
 
