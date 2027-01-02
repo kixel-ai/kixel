@@ -1053,7 +1053,8 @@ async fn proxy_fatal_error_or_panic_stops_node_and_releases_listeners() {
         let mut cli = fixture.cli("local");
         cli.dial.push(dial("fatal", "udp://"));
         let config = resolve(cli);
-        let relay = moq_relay::Relay::load(config.relay).await.unwrap();
+        let (builder, cluster_trigger) = crate::build_relay(config.relay);
+        let relay = builder.load().await.unwrap();
         let mut proxies = crate::spawn_proxies(&config.proxy, &relay).await.unwrap();
         let addr = proxies.bound[0];
         let ready = relay.ready();
@@ -1062,7 +1063,7 @@ async fn proxy_fatal_error_or_panic_stops_node_and_releases_listeners() {
             assert!(!panic, "injected panic");
             anyhow::bail!("injected failure")
         });
-        let error = crate::run_node(relay, config.policy, proxies)
+        let error = crate::run_node(relay, cluster_trigger, config.policy, proxies)
             .await
             .unwrap_err();
         assert!(format!("{error:#}").contains(if panic {

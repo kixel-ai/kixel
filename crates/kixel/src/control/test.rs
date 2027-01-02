@@ -1640,9 +1640,9 @@ async fn upstreams() {
 
     // A newly dialed client sees the latest project verification keys.
     let mut config = moq_tokio::connect::Config::default();
+    config.bind = Some("127.0.0.1:0".parse().unwrap());
     config.tls.root = vec![edge.path("ca.pem")];
-    let port = a.live.public.port();
-    let connect = || {
+    let connect = |port: u16| {
         let url: url::Url = format!("https://localhost:{}/project", port)
             .parse()
             .unwrap();
@@ -1654,24 +1654,39 @@ async fn upstreams() {
             .with_credentials(vec![token(&signing, "viewer").parse().unwrap()])
             .connect(url)
     };
-    connect().await.unwrap().close().await.unwrap();
+    connect(a.live.public.port())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
     a_panel.snapshot["auth_keys"] = json!([]);
     let mut a = a;
     a_panel.apply(&mut a).await;
-    assert!(connect().await.is_err());
+    assert!(connect(a.live.public.port()).await.is_err());
     node.stop().await;
-    // A valid first-time client reaching the old listener during the
-    // toggle should get GOAWAY, not a permanent authentication failure.
+    // With two-phase shutdown, new external clients are refused immediately
+    // while the old generation drains, then admitted once the rebuild starts.
     let mut shutdown = a.live.shutdown.clone();
     let guard = shutdown.serve();
     a_panel.snapshot["kixel"] = json!(true);
     a_panel.snapshot["auth_keys"] = json!([signing.verifying().unwrap().to_jwk()]);
     a_panel.events.send_replace(a_panel.snapshot.clone());
     timeout(WAIT, shutdown.started()).await.unwrap();
-    let viewer = timeout(WAIT, connect()).await.unwrap().unwrap();
-    drop(viewer);
+    assert!(
+        timeout(WAIT, connect(a.live.public.port()))
+            .await
+            .unwrap()
+            .is_err(),
+        "draining generation must refuse new external clients immediately"
+    );
     drop(guard);
     a.live = observe(&mut a.task, &mut a.rx).await;
+    let viewer = timeout(WAIT, connect(a.live.public.port()))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(viewer);
     a.stop().await;
     b.stop().await;
 }
@@ -2734,4 +2749,287 @@ fn api_percent_decoding_content_type_sse_chunk_bounds_and_upstream_root() {
     let multi = format!("event: snapshot\ndata: {half}\ndata: {half}\n\n");
     let mut offset = 0;
     assert!(parser.next_in_chunk(multi.as_bytes(), &mut offset).is_err());
+}
+
+#[tokio::test]
+async fn control_upstream_priority_implementation_token_and_two_phase_drain() {
+    tokio::task::LocalSet::new()
+        .run_until(control_lifecycle())
+        .await;
+}
+
+async fn control_lifecycle() {
+    let mesh = Mesh::new();
+    let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+
+    // 1. Snapshot::plan demotes every control upstream with priority -1 while
+    // leaving local peers at default priority (None / 0).
+    let plan_snapshot: Snapshot = serde_json::from_value(json!({
+        "id": "edge",
+        "mesh_ca": mesh.root,
+        "auth_keys": [signing.verifying().unwrap().to_jwk()],
+        "kixel": false,
+        "upstreams": [{
+            "url": "https://upstream.example/project",
+            "root": "project",
+            "token": token(&signing, "up")
+        }],
+        "peers": [{
+            "id": "lan-peer",
+            "url": "https://10.0.0.2:4443/",
+            "root": "project",
+            "cert_hashes": [{
+                "hash": "ab".repeat(32),
+                "expires": (OffsetDateTime::now_utc() + Duration::from_secs(3600)).unix_timestamp()
+            }]
+        }],
+        "revoked_certs": []
+    }))
+    .unwrap();
+    let plan = plan_snapshot.plan("edge").unwrap();
+    assert_eq!(plan.dials().len(), 2);
+    let (up_peer, up_id) = &plan.dials()[0];
+    assert!(up_id.is_none());
+    assert!(up_peer.upstream());
+    assert_eq!(up_peer.priority(), Some(-1));
+    assert_eq!(up_peer.cost(), Some(crate::UPSTREAM_COST));
+    let (local_peer, local_id) = &plan.dials()[1];
+    assert_eq!(local_id.as_deref(), Some("lan-peer"));
+    assert!(!local_peer.upstream());
+    assert_eq!(local_peer.priority(), None);
+    assert_eq!(local_peer.cost(), Some(crate::LOCAL_COST));
+
+    // 2. Real control-mode nodes: verify wire implementation token (`kixel/<version>`)
+    // in both directions, plus two-phase shutdown (immediate external refusal while
+    // live peer continues serving draining external client, then clean cluster drain).
+    let mut peer_panel = Panel::new(mesh.clone(), "peer", false).await;
+    peer_panel.snapshot["kixel"] = json!(false);
+    let mut edge_panel = public(&mesh, "edge", &signing).await;
+    edge_panel.slow_drain();
+    edge_panel.snapshot["kixel"] = json!(false);
+
+    // Raw moq-relay upstream bound on the same LAN IP as `edge` (avoiding
+    // loopback/LAN mixing) so we inspect `admission.request.implementation`.
+    let raw_key = KeyPair::generate().unwrap();
+    let mut raw_params = CertificateParams::new(Vec::new()).unwrap();
+    raw_params.subject_alt_names = vec![SanType::IpAddress(edge_panel.addr.ip())];
+    let raw_csr = raw_params
+        .serialize_request(&raw_key)
+        .unwrap()
+        .pem()
+        .unwrap();
+    let raw_cert = mesh.sign(
+        CertificateSigningRequestParams::from_pem(&raw_csr).unwrap(),
+        false,
+    );
+    let raw_cert_path = edge_panel.dir.path().join("raw-upstream.pem");
+    let raw_key_path = edge_panel.dir.path().join("raw-upstream.key");
+    fs::write(&raw_cert_path, raw_cert["certPem"].as_str().unwrap()).unwrap();
+    fs::write(&raw_key_path, raw_key.serialize_pem()).unwrap();
+    let mut raw_cfg = moq_relay::Config::default();
+    raw_cfg.listen.config.bind = Some(moq_tokio::listen::Bind::Addr(SocketAddr::new(
+        edge_panel.addr.ip(),
+        0,
+    )));
+    raw_cfg.listen.config.tls.cert = vec![raw_cert_path];
+    raw_cfg.listen.config.tls.key = vec![raw_key_path];
+    let mut raw_upstream = moq_relay::Relay::load(raw_cfg)
+        .await
+        .unwrap()
+        .with_signals(false);
+    let raw_addr = raw_upstream.quic_addr().unwrap();
+    let mut raw_admissions = raw_upstream.admissions().unwrap();
+    let raw_trigger = raw_upstream.shutdown_trigger().clone();
+    let raw_task = tokio::spawn(raw_upstream.run());
+
+    let mut peer_node = peer_panel.start(&[]).await;
+    let peer_cert = peer_panel.certificate().await;
+    let mut edge_node = edge_panel.start(&[]).await;
+    let edge_cert = edge_panel.certificate().await;
+
+    // Peer accepts inbound from edge; edge dials peer AND raw_upstream.
+    let mut edge_inbound = edge_panel.peer(&edge_cert);
+    let unused = UdpSocket::bind((edge_panel.addr.ip(), 0)).unwrap();
+    edge_inbound["url"] = json!(format!("https://{}", unused.local_addr().unwrap()));
+    peer_panel.snapshot["peers"] = json!([edge_inbound]);
+    peer_panel.apply(&mut peer_node).await;
+
+    let mut peer_outbound = peer_panel.peer(&peer_cert);
+    peer_outbound["root"] = json!("project");
+    edge_panel.snapshot["peers"] = json!([peer_outbound]);
+    edge_panel.snapshot["upstreams"] = json!([{
+        "url": format!("https://{raw_addr}/project"),
+        "root": "project",
+        "token": token(&signing, "edge-up"),
+        "dial": [],
+        "accept": []
+    }]);
+    edge_panel.apply(&mut edge_node).await;
+
+    // Dialed upstream observes `kixel/<version>` in SETUP.
+    let admission = timeout(WAIT, raw_admissions.next())
+        .await
+        .expect("raw upstream admission timeout")
+        .expect("raw upstream admission");
+    assert_eq!(
+        admission.request.implementation.as_deref(),
+        Some(crate::IMPLEMENTATION),
+        "control-mode outbound dial must advertise kixel/<version>"
+    );
+    drop(admission);
+
+    // Withdraw raw_upstream (which refused admission) so only the healthy peer link remains.
+    edge_panel.snapshot["upstreams"] = json!([]);
+    edge_panel.apply(&mut edge_node).await;
+    edge_node.links(1).await;
+
+    // Publish a live broadcast on `peer_node`, subscribe from a real external JWT viewer on `edge_node`.
+    let route = peer_node
+        .live
+        .cluster
+        .origin
+        .route("cam", Default::default())
+        .unwrap();
+    let track = route
+        .broadcast()
+        .create_track(
+            "video",
+            moq_net::track::Info::default()
+                .with_timescale(moq_net::Timescale::MILLI)
+                .with_max_age(None),
+        )
+        .unwrap();
+    let mut edge_routes = edge_node.live.cluster.origin.consume().routes();
+    timeout(WAIT, async {
+        while let Some(event) = edge_routes.next().await {
+            if event.announce.prefix.as_str() == "project/cam"
+                && matches!(
+                    event.kind,
+                    moq_net::origin::RouteKind::Start
+                        | moq_net::origin::RouteKind::Update
+                        | moq_net::origin::RouteKind::Restart
+                )
+            {
+                return;
+            }
+        }
+        panic!("origin closed");
+    })
+    .await
+    .expect("peer route on edge");
+
+    let mut viewer_cfg = moq_tokio::connect::Config::default();
+    viewer_cfg.bind = Some("127.0.0.1:0".parse().unwrap());
+    viewer_cfg.version = vec!["moq-lite-07".parse().unwrap()];
+    viewer_cfg.tls.root = vec![edge_panel.path("ca.pem")];
+    viewer_cfg.tls.system_roots = Some(false);
+    let viewer_url: url::Url =
+        format!("https://localhost:{}/project", edge_node.live.public.port())
+            .parse()
+            .unwrap();
+    let viewer_origin = moq_tokio::origin::spawn();
+    let viewer_conn = timeout(
+        WAIT,
+        viewer_cfg
+            .clone()
+            .init(Default::default())
+            .unwrap()
+            .with_reconnect(true)
+            .with_credentials(vec![token(&signing, "viewer").parse().unwrap()])
+            .with_subscriber(viewer_origin.clone())
+            .connect(viewer_url.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let broadcast = timeout(WAIT, viewer_origin.consume().request("cam", None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        viewer_conn.monitor().peer_implementation().as_deref(),
+        Some(crate::IMPLEMENTATION),
+        "control-mode public listener must advertise kixel/<version>"
+    );
+    let mut sub = timeout(WAIT, broadcast.track("video").unwrap().subscribe(None))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let send_frame = |ms: u64, data: &[u8]| {
+        let g = track
+            .append_group(moq_net::frame::Frame::new(
+                moq_net::Timestamp::from_millis(ms).unwrap(),
+                data,
+            ))
+            .unwrap();
+        let end = g.start + 1;
+        g.finish_at(end).unwrap();
+    };
+    send_frame(10, b"before-shutdown");
+    let mut g = timeout(WAIT, sub.recv_group())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &timeout(WAIT, g.read_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .payload[..],
+        b"before-shutdown"
+    );
+
+    // Start Phase 1 (external drain): new external clients refused immediately,
+    // while peer continues serving the draining external viewer.
+    edge_node.live.trigger.start();
+    let mut ext_shutdown = edge_node.live.shutdown.clone();
+    timeout(WAIT, ext_shutdown.started()).await.unwrap();
+    assert!(
+        timeout(
+            WAIT,
+            viewer_cfg
+                .clone()
+                .init(Default::default())
+                .unwrap()
+                .with_reconnect(false)
+                .with_credentials(vec![token(&signing, "newcomer").parse().unwrap()])
+                .connect(viewer_url)
+        )
+        .await
+        .unwrap()
+        .is_err(),
+        "control-mode draining node must refuse new external clients immediately"
+    );
+
+    send_frame(20, b"during-control-drain");
+    let mut g = timeout(WAIT, sub.recv_group())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        &timeout(WAIT, g.read_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .payload[..],
+        b"during-control-drain"
+    );
+
+    // Closing the draining external client advances Phase 2 and exits cleanly.
+    viewer_conn.close().await.unwrap();
+    drop(sub);
+    timeout(WAIT, edge_node.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    peer_node.stop().await;
+    raw_trigger.start();
+    raw_task.await.unwrap().unwrap();
 }

@@ -145,6 +145,11 @@ impl Plan {
             ..Default::default()
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn dials(&self) -> &[(Peer, Option<String>)] {
+        &self.dials
+    }
 }
 
 fn active_mesh_ca(
@@ -245,6 +250,7 @@ impl Snapshot {
                 .peer(self.kixel, &mut urls)?
                 .with_cost(UPSTREAM_COST)
                 .with_upstream(true)
+                .with_priority(-1)
                 .with_token(&upstream.token);
             let url = url::Url::parse(peer.url())?;
             let url_root = url.path().trim_matches('/');

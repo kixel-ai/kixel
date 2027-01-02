@@ -161,6 +161,7 @@ fn resolve_sets_upstream_and_peer_scopes_without_transit_defaults() {
     assert_eq!(config.relay.cluster.connect.len(), 3);
     let upstream = &config.relay.cluster.connect[0];
     assert!(upstream.upstream());
+    assert_eq!(upstream.priority(), Some(-1));
     assert_eq!(upstream.cost(), Some(UPSTREAM_COST));
     assert_eq!(upstream.dial(), Some(&moq_net::Prefixes::new()));
     assert_eq!(upstream.accept(), Some(&moq_net::Prefixes::new()));
@@ -173,9 +174,51 @@ fn resolve_sets_upstream_and_peer_scopes_without_transit_defaults() {
         Some(&moq_net::Prefixes::new())
     );
     assert!(!peer.upstream());
+    assert_eq!(peer.priority(), None);
     assert_eq!(peer.cost(), Some(LOCAL_COST));
     assert_eq!(peer.dial(), Some(&moq_net::Prefixes::new()));
     assert_eq!(peer.accept(), Some(&moq_net::Prefixes::new()));
+}
+
+#[test]
+fn upstream_priority_and_standby_defaults_preserve_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("node.jwt");
+    let payload = serde_json::to_string(&moq_auth::Claims::default()).unwrap();
+    let token = format!(
+        "e30.{}.sig",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+    );
+    std::fs::write(&token_path, token).unwrap();
+
+    let default_body = format!(
+        r#"
+token_file = {:?}
+[[upstream]]
+url = "https://primary.example/"
+[[upstream]]
+url = "https://secondary.example/"
+cost = 15
+[[peer]]
+url = "moqt://local.example/"
+"#,
+        token_path.display()
+    );
+    let node = configured(&default_body, &[]).unwrap();
+    assert_eq!(node.relay.cluster.standby, Some(true));
+    assert_eq!(node.relay.cluster.connect.len(), 3);
+    assert_eq!(node.relay.cluster.connect[0].priority(), Some(-1));
+    assert_eq!(node.relay.cluster.connect[0].cost(), Some(UPSTREAM_COST));
+    assert_eq!(node.relay.cluster.connect[1].priority(), Some(-1));
+    assert_eq!(node.relay.cluster.connect[1].cost(), Some(15));
+    assert_eq!(node.relay.cluster.connect[2].priority(), None);
+    assert_eq!(node.relay.cluster.connect[2].cost(), Some(LOCAL_COST));
+
+    let opt_out = configured("[cluster]\nstandby = false\n", &[]).unwrap();
+    assert_eq!(opt_out.relay.cluster.standby, Some(false));
+
+    let opt_in = configured("[cluster]\nstandby = true\n", &[]).unwrap();
+    assert_eq!(opt_in.relay.cluster.standby, Some(true));
 }
 #[test]
 fn inbound_only_peer_from_toml_is_admission_only() {
