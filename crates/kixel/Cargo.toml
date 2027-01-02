@@ -1,5 +1,6 @@
 [package]
 name = "kixel"
+publish = false
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -8,6 +9,10 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
+arrayvec = "0.7"
+bytes = "1"
+# Use local atomic fences. Process-wide membarrier interrupts unrelated workers on retirement.
+papaya = { version = "0.2.5", default-features = false }
 kixel_policy = { path = "../../rattle/kixel_policy" }
 kixel_proxy = { path = "../../rattle/kixel_proxy" }
 if-addrs = "0.15"
@@ -39,6 +44,7 @@ moq-stats = { git = "https://github.com/moq-dev/moq.git", branch = "main" }
 moq-tokio = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["_kixel"] }
 
 [dev-dependencies]
+swole = "=0.6.2"
 proptest = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["test-util"] }
 futures-util = "0.3"
@@ -53,6 +59,16 @@ workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kuic-sock = { git = "https://github.com/moq-dev/moq.git", branch = "main" }
+nix = { version = "0.32", features = ["net", "uio"] }
+rustix = { version = "1", features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[[bench]]
+name = "data_plane"
+harness = false

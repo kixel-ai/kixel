@@ -3,7 +3,7 @@
 ## Goal
 
 Assemble the complete native Rattle `kixel` executable (`rattle/kixel_bin`),
-replacing `crates/kixel/src/main.rs` and every remaining Rust runtime/I/O
+replacing `crates/kixel/src/{main,lib}.rs` and every remaining Rust runtime/I/O
 adapter (`crates/kixel/src/{cli,config,policy,proxy,udp,control}.rs` and
 `integration*` tests) by wiring native Rattle CLI/config, `kixel_policy`,
 `kixel_proxy`, and `kixel_control` / `kixel_control_io` directly onto
@@ -104,7 +104,4 @@ Linux (`x86_64`, `aarch64`) and macOS (`aarch64`), and `just ci`.
 
 - [Align MoQ upstream priority, standby failover defaults, implementation tag, and two-phase drain](/quest/m2/moq-routing-and-relay-lifecycle.md) - sets upstream priority, standby failover, implementation tag, and two-phase drain parity
 - [Adopt totals-only moq_stats::Producer and single mounted report broadcast](/quest/m2/adopt-moq-stats-producer.md) - sets single-mounted totals-only telemetry parity
-- [Add swole physics-limit benchmark suite for kixel proxy and relay hot paths](/quest/m2/swole-data-plane-benchmarks.md) - gates native `kixel_bin` data-plane throughput, PPS, and latency parity
-- [Push 1:1 TCP proxy to hardware limits and remove hardcoded 128-connection cap](/quest/m2/zero-copy-tcp-proxy-hot-path.md) - sets the cap-free zero-copy TCP proxy contract carried into `proxy_io.rt`
-- [Push 1:1 UDP proxy to hardware limits with direct flow dispatch and batched I/O](/quest/m2/direct-batched-udp-proxy-hot-path.md) - sets the direct-flow batched UDP proxy contract carried into `udp_io.rt`
 - [Fix wildcard LAN bridge exclusion, ambiguous renewal, and event-driven roam](/quest/m2/event-driven-lan-selection-and-renewal.md) - sets the bridge-exclusion, sticky-renewal, and event-driven roam contract carried into `lan_io.rt`
