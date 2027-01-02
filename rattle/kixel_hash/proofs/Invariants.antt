@@ -1,7 +1,18 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
-from Rattle.kixel_hash.crate.given use fingerprint-normalize_hash-given
-from Rattle.kixel_hash.specs use Hex
+from Rattle.kixel_hash.crate.given use
+    fingerprint-normalize_hash-given, fingerprint-separators-given
+from Rattle.kixel_hash.specs use Hex, body, digest, groups
+from RattleGenerated.Prelude use false, ◌++◌, ◌≡◌
 
 abbrev pub fingerprint-normalize_hash {𝓁} : fingerprint-normalize_hash-given {𝓁, _}
-fingerprint-normalize_hash = record { digits = λ now. Hex now.out }
+fingerprint-normalize_hash = record {
+  digits = λ now.
+      Hex now.out × (now.out ++ digest now.digits-iterator ≡ digest (body now.args.input.now));
+}
+
+abbrev pub fingerprint-separators {𝓁} : fingerprint-separators-given {𝓁, _}
+fingerprint-separators = record {
+  groups =
+      λ now. groups false 0 now.args.bytes.now ≡ groups now.grouped now.width now.groups-iterator;
+}

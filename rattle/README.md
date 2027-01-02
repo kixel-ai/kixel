@@ -62,7 +62,8 @@ Rattle proves properties of **64-bit MIR**. Wave 1 ships two translated cores â€
 [kixel_proxy](kixel_proxy) (TCP permit/timeout and UDP session/target state
 machines) â€” plus the Rattle-only library [kixel_hash](kixel_hash), where every
 function terminates, is panic-free, and every successful fingerprint
-normalization contains exactly 64 lowercase ASCII hex bytes.
+normalization preserves the input digits in order after prefix removal,
+separator validation and case folding to 64 lowercase ASCII hex bytes.
 
 Tests cover the accepted fingerprint syntax, Unicode trimming in Rust, error
 mapping, independent state-machine oracles, and how real nodes use these

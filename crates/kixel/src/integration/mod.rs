@@ -229,7 +229,9 @@ impl Fixture {
 }
 
 struct RunningNode {
+    udp_sessions: Vec<crate::udp::Sessions>,
     auth: moq_relay::auth::Auth,
+    policy: crate::Policy,
     bound: Vec<std::net::SocketAddr>,
     origin: moq_net::origin::Producer,
     public: std::net::SocketAddr,
@@ -262,11 +264,15 @@ async fn start_node(config: crate::NodeConfig) -> RunningNode {
     let proxies = crate::spawn_proxies(&config.proxy, &relay)
         .await
         .expect("start proxies");
+    let udp_sessions = proxies.udp_sessions.clone();
     let bound = proxies.bound.clone();
+    let policy = config.policy.clone();
     let relay_task = tokio::spawn(crate::run_node(relay, config.policy, proxies));
     ready.wait().await.expect("relay ready");
     RunningNode {
+        udp_sessions,
         auth,
+        policy,
         origin,
         public,
         cluster,
