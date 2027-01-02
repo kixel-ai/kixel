@@ -4,17 +4,19 @@ use anyhow::{Context, Result};
 use bytes::{Buf, Bytes, BytesMut};
 use kixel_net::stream::RefuseCode;
 use kixel_proxy::{AcceptAction, ConnectRefuse, SocketError};
-use moq_net::transport::poll::{RecvStream as _, SendStream as _};
+use moq_net::transport::poll::{Chunks as _, SendStream as _};
 use moq_relay::shutdown;
 use std::{
-    io,
+    io::{self, IoSlice},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::{net::TcpStream, sync::Notify, task::JoinSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -405,23 +407,121 @@ impl TcpToTunnel {
     }
 }
 
+fn refresh_waiter<'a>(
+    slot: &'a mut Option<kio::Waiter>,
+    cx: &std::task::Context<'_>,
+) -> &'a kio::Waiter {
+    let reuse = slot
+        .as_ref()
+        .is_some_and(|waiter| cx.waker().will_wake(waiter.waker()));
+    if !reuse {
+        *slot = Some(kio::Waiter::new(cx.waker().clone()));
+    }
+    slot.as_ref().unwrap()
+}
+
 pub(crate) async fn proxy_tunnel_to_tcp(
     mut tunnel: kixel_net::stream::RecvStream,
     mut tcp: tokio::net::tcp::WriteHalf<'_>,
 ) -> Result<()> {
-    while let Some(bytes) = tunnel
-        .read_chunk(16 * 1024)
-        .await
-        .map_err(|error| anyhow::anyhow!(error))?
-    {
-        tcp.write_all(&bytes)
-            .await
-            .context("write TCP proxy output")?;
-    }
-    tcp.shutdown()
-        .await
-        .context("half-close TCP proxy output")?;
-    Ok(())
+    const MAX_IOVECS: usize = 8;
+    let mut chunks: [Bytes; MAX_IOVECS] = std::array::from_fn(|_| Bytes::new());
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut eof = false;
+    let mut waiter: Option<kio::Waiter> = None;
+    let noop = kio::Waiter::noop();
+
+    std::future::poll_fn(|cx| {
+        loop {
+            while end < MAX_IOVECS && !eof {
+                let poll = if start == end {
+                    let w = refresh_waiter(&mut waiter, cx);
+                    tunnel.get_mut().poll_read_chunk(w, usize::MAX)
+                } else {
+                    tunnel.get_mut().poll_read_chunk(&noop, usize::MAX)
+                };
+                match poll {
+                    Poll::Ready(Ok(Some(chunk))) => {
+                        if !chunk.is_empty() {
+                            chunks[end] = chunk;
+                            end += 1;
+                        }
+                    }
+                    Poll::Ready(Ok(None)) => {
+                        eof = true;
+                        break;
+                    }
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(anyhow::anyhow!(error)));
+                    }
+                    Poll::Pending => {
+                        if start == end {
+                            return Poll::Pending;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if start < end {
+                let count = end - start;
+                let written = if count == 1 {
+                    match Pin::new(&mut tcp).poll_write(cx, &chunks[start]) {
+                        Poll::Ready(Ok(n)) => n,
+                        Poll::Ready(Err(error)) => {
+                            return Poll::Ready(Err(error).context("write TCP proxy output"));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                } else {
+                    let mut slices = [IoSlice::new(&[]); MAX_IOVECS];
+                    for (slot, chunk) in slices.iter_mut().zip(&chunks[start..end]) {
+                        *slot = IoSlice::new(chunk);
+                    }
+                    match Pin::new(&mut tcp).poll_write_vectored(cx, &slices[..count]) {
+                        Poll::Ready(Ok(n)) => n,
+                        Poll::Ready(Err(error)) => {
+                            return Poll::Ready(Err(error).context("write TCP proxy output"));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                };
+                if written == 0 {
+                    return Poll::Ready(Err(anyhow::anyhow!(
+                        "write TCP proxy output made no progress"
+                    )));
+                }
+                let mut remaining = written;
+                while remaining > 0 && start < end {
+                    let len = chunks[start].len();
+                    if remaining >= len {
+                        remaining -= len;
+                        chunks[start] = Bytes::new();
+                        start += 1;
+                    } else {
+                        chunks[start].advance(remaining);
+                        remaining = 0;
+                    }
+                }
+                if start == end {
+                    start = 0;
+                    end = 0;
+                }
+                continue;
+            }
+
+            debug_assert!(eof);
+            return match Pin::new(&mut tcp).poll_shutdown(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
+                Poll::Ready(Err(error)) => {
+                    Poll::Ready(Err(error).context("half-close TCP proxy output"))
+                }
+                Poll::Pending => Poll::Pending,
+            };
+        }
+    })
+    .await
 }
 
 // Cancellation can drop a worker before its first poll or during either
