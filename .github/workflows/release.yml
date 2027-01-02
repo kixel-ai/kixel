@@ -85,25 +85,20 @@ jobs:
           path: dist
       - name: Verify all target archives are present
         run: |
-          expected=$(printf 'kixel-%s-%s.tar.gz\n' \
-            "${RELEASE_TAG}" linux-aarch64 \
-            "${RELEASE_TAG}" linux-x86_64 \
-            "${RELEASE_TAG}" macos-aarch64)
-          actual=$(
-            for path in dist/*.tar.gz dist/.*.tar.gz; do
-              [ -e "$path" ] || [ -L "$path" ] || continue
-              test -f "$path" && test -s "$path" || {
-                echo "missing or empty release archive: $path" >&2
-                exit 1
-              }
-              basename -- "$path"
-            done | LC_ALL=C sort
-          )
-          test "$actual" = "$expected" || {
-            echo "unexpected release archives in dist/:" >&2
-            printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
+          shopt -s dotglob nullglob
+          archives=(dist/*.tar.gz)
+          targets=(linux-aarch64 linux-x86_64 macos-aarch64)
+          test "${#archives[@]}" -eq "${#targets[@]}" || {
+            echo "unexpected release archive count: ${#archives[@]}" >&2
             exit 1
           }
+          for target in "${targets[@]}"; do
+            path="dist/kixel-${RELEASE_TAG}-${target}.tar.gz"
+            [[ -f "$path" && -s "$path" && ! -L "$path" ]] || {
+              echo "missing, empty or invalid release archive: $path" >&2
+              exit 1
+            }
+          done
       - name: Generate and sign release checksums
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
@@ -140,42 +135,37 @@ jobs:
             --tag "kixel-smoke:${RELEASE_TAG}" \
             --load image
           test "$(docker run --rm --platform linux/amd64 "kixel-smoke:${RELEASE_TAG}" --version)" = "kixel ${RELEASE_TAG#v}"
-      - name: Create draft GitHub release
+      - name: Prepare draft GitHub release
         id: draft
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          releases=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases")
-          published=$(jq -r --arg tag "${RELEASE_TAG}" \
-            '[.[][] | select(.draft == false and .tag_name == $tag) | .id] | length' <<<"$releases")
-          test "$published" -eq 0 || {
-            echo "release ${RELEASE_TAG} is already published" >&2
-            exit 1
+          # Reuse only this run's draft. Never delete a release or overwrite
+          # assets on a published release or a maintainer's draft.
+          title="kixel ${RELEASE_TAG} (Actions run ${GITHUB_RUN_ID})"
+          matching_releases() {
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" |
+              jq -c --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)]'
           }
-          while IFS= read -r stale_id; do
-            [ -n "$stale_id" ] || continue
-            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${stale_id}"
-          done < <(jq -r --arg tag "${RELEASE_TAG}" \
-            '.[][] | select(.draft == true and .tag_name == $tag) | .id' <<<"$releases")
-
-          options=(--draft --verify-tag)
-          if [[ "${RELEASE_TAG}" == *-* ]]; then
-            options+=(--prerelease)
+          matches=$(matching_releases)
+          if [[ "$matches" == '[]' ]]; then
+            options=(--draft --verify-tag --title "$title" --generate-notes)
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${options[@]}"
+            matches=$(matching_releases)
           fi
-          gh release create "${RELEASE_TAG}" dist/*.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig \
-            --repo "$GITHUB_REPOSITORY" \
-            --generate-notes \
-            "${options[@]}"
-
-          draft_ids=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" \
-            | jq -r --arg tag "${RELEASE_TAG}" \
-              '.[][] | select(.draft == true and .tag_name == $tag) | .id')
-          count=$(printf '%s\n' "$draft_ids" | grep -c '^[0-9][0-9]*$' || true)
-          test "$count" -eq 1 || {
-            echo "expected 1 draft release for ${RELEASE_TAG}, found ${count}" >&2
-            exit 1
-          }
-          printf 'release_id=%s\n' "$draft_ids" >> "$GITHUB_OUTPUT"
+          release_id=$(jq -er --arg title "$title" '
+            if length == 1 and .[0].draft and .[0].name == $title
+                and .[0].author.login == "github-actions[bot]"
+            then .[0].id
+            else error("expected one unpublished draft owned by this workflow run")
+            end' <<<"$matches")
+          gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          printf 'release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
           registry: ghcr.io
@@ -198,4 +188,4 @@ jobs:
           RELEASE_ID: ${{ steps.draft.outputs.release_id }}
         run: |
           gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-            -F draft=false >/dev/null
+            -F draft=false -f name="$RELEASE_TAG" >/dev/null

@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+export LC_ALL=C
 
 die() {
     echo "release signing: $*" >&2
@@ -41,16 +42,21 @@ if ! openssl pkey -in "$key" -text -noout < /dev/null 2>/dev/null | grep -q 'ASN
 fi
 
 files=$(
-    for path in "$dist"/*.tar.gz; do
-        [ -f "$path" ] || continue
-        basename -- "$path"
-    done | LC_ALL=C sort
+    for path in "$dist"/*.tar.gz "$dist"/.*.tar.gz "$dist"/.tar.gz; do
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        [ -f "$path" ] && [ ! -L "$path" ] || die "release archive is not a regular file: $path"
+        name=${path##*/}
+        case "$name" in
+            *[[:space:]]*|*\\*) die "invalid archive filename: $name" ;;
+        esac
+        printf '%s\n' "$name"
+    done
 )
 [ -n "$files" ] || die "no .tar.gz release assets found in $dist"
 
 sums="$dist/SHA256SUMS"
 signature="$dist/SHA256SUMS.sig"
-printf '%s\n' "$files" | while IFS= read -r filename; do
+printf '%s\n' "$files" | sort | while IFS= read -r filename; do
     hash_line=$(sha256 "$dist/$filename")
     digest=${hash_line%% *}
     is_sha256_hex "$digest" || die "invalid SHA-256 output for $filename"

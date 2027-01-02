@@ -5,6 +5,7 @@
 # trusts, which nothing here checks. To rotate, add the new key to the installer
 # first, then to that file, then replace the RELEASE_SIGNING_KEY secret.
 set -eu
+export LC_ALL=C
 
 die() {
     echo "release verification: $*" >&2
@@ -39,13 +40,17 @@ public_keys=$2
 
 temporary_key=$(mktemp)
 listed_files=$(mktemp)
+manifest=$(mktemp)
 cleanup() {
-    rm -f "$temporary_key" "$listed_files"
+    rm -f "$temporary_key" "$listed_files" "$manifest"
 }
 trap cleanup EXIT HUP INT TERM
 
+# Verify and parse the same snapshot. Shell read can silently drop NULs.
+tr -d '\000' < "$dist/SHA256SUMS" > "$manifest"
+cmp -s "$manifest" "$dist/SHA256SUMS" || die "invalid binary SHA256SUMS"
+
 cr=$(printf '\r')
-tab=$(printf '\t')
 
 # Every listed key must be usable, so a typo in one cannot hide behind a match
 # on another.
@@ -76,7 +81,7 @@ while IFS= read -r line || [ -n "$line" ]; do
     openssl pkey -pubin -in "$temporary_key" -noout -text 2>/dev/null |
         grep -q 'ASN1 OID: prime256v1' || die "public key $count is not a P-256 key"
     if openssl dgst -sha256 -verify "$temporary_key" \
-        -signature "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS" >/dev/null 2>&1; then
+        -signature "$dist/SHA256SUMS.sig" "$manifest" >/dev/null 2>&1; then
         verified=$count
     fi
 done < "$public_keys"
@@ -97,9 +102,11 @@ while IFS= read -r line || [ -n "$line" ]; do
             ;;
     esac
     case "$filename" in
-        ''|.|..|*/*|*\\*|*' '*|*"$tab"*|*"$cr"*)
+        */*|*\\*|*[[:space:]]*)
             die "invalid filename in SHA256SUMS: $filename"
             ;;
+        *.tar.gz) ;;
+        *) die "invalid filename in SHA256SUMS: $filename" ;;
     esac
     is_sha256_hex "$digest" || die "invalid SHA-256 digest in SHA256SUMS for $filename"
     if grep -qxF -- "$filename" "$listed_files"; then
@@ -107,20 +114,24 @@ while IFS= read -r line || [ -n "$line" ]; do
     fi
     printf '%s\n' "$filename" >> "$listed_files"
 
-    [ -f "$dist/$filename" ] || die "listed archive is missing: $filename"
+    [ -f "$dist/$filename" ] && [ ! -L "$dist/$filename" ] || die "listed archive is missing: $filename"
     actual_line=$(sha256 "$dist/$filename")
     actual=${actual_line%% *}
     is_sha256_hex "$actual" || die "invalid SHA-256 output for $filename"
     [ "$actual" = "$digest" ] || die "checksum mismatch for $filename"
     verified_files=$((verified_files + 1))
-done < "$dist/SHA256SUMS"
+done < "$manifest"
 
 [ "$verified_files" -gt 0 ] || die "SHA256SUMS contains no entries"
 
-for path in "$dist"/*.tar.gz "$dist"/.*.tar.gz; do
+for path in "$dist"/*.tar.gz "$dist"/.*.tar.gz "$dist"/.tar.gz; do
     [ -e "$path" ] || [ -L "$path" ] || continue
-    [ -f "$path" ] || die "release archive is not a regular file: $(basename -- "$path")"
-    name=$(basename -- "$path")
+    name=${path##*/}
+    [ -f "$path" ] && [ ! -L "$path" ] || die "release archive is not a regular file: $name"
+    # grep interprets an embedded newline as a second pattern.
+    case "$name" in
+        *[[:space:]]*) die "invalid archive filename: $name" ;;
+    esac
     grep -qxF -- "$name" "$listed_files" || die "unlisted release archive in $dist: $name"
 done
 

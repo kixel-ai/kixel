@@ -19,6 +19,9 @@ let
   isSafeSecretPath = value:
     lib.isString value && lib.hasPrefix "/" value && outsideStore value;
 
+  # A user-supplied TOML table can itself have type = "derivation".
+  isTable = value: lib.isAttrs value && !(lib.isDerivation value && value ? outPath);
+
   exposedSecrets = path: value:
     if path != [ ] && lib.elem (lib.last path) neverInlineNames then [ ]
     else if path != [ ] && lib.elem (lib.last path) pathSecretNames then
@@ -27,7 +30,7 @@ let
       else
         lib.optional (!isSafeSecretPath value) (lib.concatStringsSep "." path)
     else if lib.isList value then lib.concatMap (exposedSecrets path) value
-    else if lib.isAttrs value && !lib.isDerivation value then
+    else if isTable value then
       lib.concatLists (lib.mapAttrsToList (name: exposedSecrets (path ++ [ name ])) value)
     else [ ];
   exposed = lib.unique (exposedSecrets [ ] cfg.settings);
@@ -36,7 +39,7 @@ let
     if path != [ ] && lib.elem (lib.last path) neverInlineNames then
       [ (lib.concatStringsSep "." path) ]
     else if lib.isList value then lib.concatMap (inlineSecrets path) value
-    else if lib.isAttrs value && !lib.isDerivation value then
+    else if isTable value then
       lib.concatLists (lib.mapAttrsToList (name: inlineSecrets (path ++ [ name ])) value)
     else [ ];
   inline = lib.unique (inlineSecrets [ ] cfg.settings);
@@ -46,18 +49,35 @@ let
   # like stripped ASCII tabs/newlines, spaces in userinfo, and special schemes
   # without `//`) before they reach the world-readable store or systemd unit.
   cleanUrl = value: lib.replaceStrings [ "\t" "\r" "\n" ] [ "" "" "" ] value;
-  isProxyDial = value:
-    builtins.match "(--dial=)?(tcp|udp)://[]0-9A-Fa-f.:%[]+=.*" value != null;
-  urlPrefix = "(--[A-Za-z0-9-]+=)? *([A-Za-z][A-Za-z0-9+.-]*://|([hH][tT][tT][pP]|[wW][sS])[sS]?:[/\\\\]*)";
   hasUrlUserinfo = value:
-    builtins.match "${urlPrefix}[^/?#\\\\]*@.*" value != null;
+    let
+      url = lib.toLower value;
+      prefix = "(--[a-z0-9-]+=)?[[:cntrl:] ]*";
+      # Only WHATWG special schemes treat a backslash as a path separator.
+      special = prefix + "(https?|wss?|ftp|file):";
+    in if builtins.match (special + ".*") url != null then
+      builtins.match (special + "[/\\\\]*[^/?#\\\\]*@.*") url != null
+    else
+      builtins.match (prefix + "([a-z][a-z0-9+.-]*:)?//[^/?#]*@.*") url != null;
   hasUrlJwt = value:
-    builtins.match "[^?#]*\\?([^#]*&)?([jJ]|%[46][aA])([wW]|%[57]7)([tT]|%[57]4)([=&#, ].*)?" value != null;
+    builtins.match "[^?#]*\\?([^#]*&)?([jJ]|%[46][aA])([wW]|%[57]7)([tT]|%[57]4)([=&#].*|,cert=.*|[[:cntrl:] ]*)" value != null;
   hasUrlCredentials = value:
     lib.isString value && (
       let cleaned = cleanUrl value;
-      in !isProxyDial cleaned && (hasUrlUserinfo cleaned || hasUrlJwt cleaned)
+      in hasUrlUserinfo cleaned || hasUrlJwt cleaned
     );
+
+  # In a dial mapping the text after the bind address is a path, not
+  # authority userinfo. Do not grant this exception to other URL inputs.
+  unsafeArg = index: arg:
+    let
+      previous = if index == 0 then "" else builtins.elemAt cfg.extraArgs (index - 1);
+      dial = lib.hasPrefix "--dial=" arg || previous == "--dial";
+      control = lib.hasPrefix "--control=" arg || previous == "--control";
+      cleaned = cleanUrl arg;
+      mapping = builtins.match "(--dial=)?(tcp|udp)://[]0-9A-Fa-f.:%[]+=.*" arg != null;
+    in (control && lib.hasInfix "?" arg)
+      || hasUrlJwt cleaned || (!(dial && mapping) && hasUrlUserinfo cleaned);
 
   hasInlineTokenArg = arg:
     arg == "--token"
@@ -67,7 +87,7 @@ let
 
   credentialUrls = path: value:
     if lib.isList value then lib.concatMap (credentialUrls path) value
-    else if lib.isAttrs value && !lib.isDerivation value then
+    else if isTable value then
       lib.concatLists (lib.mapAttrsToList (name: credentialUrls (path ++ [ name ])) value)
     else
       lib.optional (hasUrlCredentials value) (lib.concatStringsSep "." path);
@@ -171,7 +191,7 @@ in
       { assertion = cfg.control == null || !hasUrlCredentials cfg.control; message = "services.kixel.control must not contain URL credentials (userinfo or jwt query parameter)"; }
       { assertion = cfg.control == null || hasUrlCredentials cfg.control || !lib.hasInfix "?" cfg.control; message = "services.kixel.control must not contain a query string"; }
       { assertion = lib.all outsideStore cfg.extraArgs; message = "services.kixel.extraArgs must not name files in the world-readable Nix store"; }
-      { assertion = lib.all (arg: !hasUrlCredentials arg) cfg.extraArgs; message = "services.kixel.extraArgs must not contain URL credentials (userinfo or jwt query parameter)"; }
+      { assertion = !(lib.any lib.id (lib.imap0 unsafeArg cfg.extraArgs)); message = "services.kixel.extraArgs must not contain URL credentials or a control query"; }
       { assertion = lib.all (arg: !hasInlineTokenArg arg) cfg.extraArgs; message = "services.kixel.extraArgs must not pass inline token flags (--token or --control-token)"; }
       { assertion = exposed == [ ]; message = "services.kixel.settings must name secrets by absolute path outside the Nix store: ${lib.concatStringsSep ", " exposed}"; }
       { assertion = inline == [ ]; message = "services.kixel.settings must not set inline credential fields: ${lib.concatStringsSep ", " inline}"; }

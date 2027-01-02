@@ -70,6 +70,9 @@ let
     userinfo = "https://user:pass@relay.example/root";
     userinfo-user-only = "moqt://user@relay.example/root";
     userinfo-password-only = "https://:pass@relay.example/root";
+    userinfo-domain = "moqt://domain\\user:pass@relay.example/root";
+    userinfo-control = (builtins.fromJSON ''"\u0001"'') + "https://user:pass@relay.example/root";
+    userinfo-network-path = "//user:pass@relay.example/root";
     userinfo-space = "https://user :pass@relay.example/root";
     userinfo-tab = "https://user\t:pass@relay.example/root";
     userinfo-newline = "https://user\n:pass@relay.example/root";
@@ -83,6 +86,7 @@ let
     jwt-tab = "https://relay.example/root?j\twt=dummy-token";
     jwt-special-no-slashes = "https:relay.example/root?jwt=dummy-token";
     jwt-schemeless = "relay.example/root?jwt=dummy-token";
+    jwt-dial-like = "udp://127.0.0.1:80=path?jwt=dummy-token";
     jwt-encoded-upper = "https://relay.example/root?%6Awt=dummy-token";
     jwt-encoded-all = "https://relay.example/root?a=1&%6a%77%74=dummy-token";
     jwt-encoded-mid = "https://relay.example/root?j%77t=dummy-token";
@@ -102,16 +106,9 @@ let
         control = "https://control.example.com/v1/projects/a%20project/sites/s/nodes/n";
         controlTokenFile = secret;
         environmentFile = secret;
-        # Certificates are public and may live in the store. Non-credential `@`
-        # in paths/queries and non-`jwt` parameter names remain accepted.
+        # Certificates are public and may live in the store.
         settings = lib.foldl' lib.recursiveUpdate {
           listen.tls.cert = stored;
-          upstream = [
-            "https://relay.example/users/alice@example.com?x=jwt&jwt2=1&%256Awt=1&%6awt%3D=1"
-          ];
-          peer = [
-            { url = "moql://peer.example/path?email=a@b#jwt=ignored"; }
-          ];
         } (map (set: set secret) (lib.attrValues secrets));
         extraArgs = [
           "--allow-non-loopback"
@@ -122,6 +119,21 @@ let
         ];
       };
       expected = [ ];
+    };
+    # Separate from recursiveUpdate above, which replaces whole lists.
+    valid-urls = {
+      settings.settings = {
+        upstream = [
+          "https://relay.example/users/alice@example.com?x=jwt&jwt2=1&%256Awt=1&%6awt%3D=1"
+          "https://relay.example\\alice@example.com?jwt other=1&jwt,other=2"
+        ];
+        peer = [ { url = "moql://peer.example/path?email=a@b#jwt=ignored"; } ];
+      };
+      expected = [ ];
+    };
+    derivation-table = {
+      settings.settings.cluster = { type = "derivation"; token = "/secret"; };
+      expected = [ "services.kixel.settings must not set inline credential fields: cluster.token" ];
     };
     valid-file = {
       settings = { configFile = "/etc/kixel.toml"; };
@@ -143,6 +155,14 @@ let
       settings = { extraArgs = [ "--peer-key=${stored}" ]; };
       expected = [ "services.kixel.extraArgs must not name files in the world-readable Nix store" ];
     };
+  } // lib.mapAttrs' (name: args: lib.nameValuePair "unsafe-argument-${name}" {
+    settings.extraArgs = args;
+    expected = [ "services.kixel.extraArgs must not contain URL credentials or a control query" ];
+  }) {
+    control-query = [ "--control" "${control}?token=dummy-token" ];
+    control-query-eq = [ "--control=${control}?token=dummy-token" ];
+    dial-jwt = [ "--dial" "udp://127.0.0.1:80=path?jwt=dummy-token" ];
+    non-dial = [ "--upstream" "tcp://127.0.0.1:80=user@relay.example" ];
   } // each files (name: lib.nameValuePair "relative-${name}" {
     settings = { inherit control; ${name} = "secret"; };
     expected = [ "services.kixel.${name} must be an absolute path" ];
@@ -166,7 +186,7 @@ let
   }) badUrls
   // lib.mapAttrs' (kind: url: lib.nameValuePair "extraArgs-url-${kind}" {
     settings = { extraArgs = [ "--peer=${url},cert=00" ]; };
-    expected = [ "services.kixel.extraArgs must not contain URL credentials (userinfo or jwt query parameter)" ];
+    expected = [ "services.kixel.extraArgs must not contain URL credentials or a control query" ];
   }) badUrls
   // lib.mapAttrs' (kind: args: lib.nameValuePair "extraArgs-inline-${kind}" {
     settings = { extraArgs = args; };

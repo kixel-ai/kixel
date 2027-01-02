@@ -112,6 +112,21 @@ awk '{ printf "%s\r\n", $0 }' "$release" > "$keys"
 
 # release-sign.sh refusals
 mkdir "$tmp/empty-dist"
+mkdir "$tmp/bad-dist"
+ln -s "$dist/kixel-v0.0.0-linux-aarch64.tar.gz" "$tmp/bad-dist/link.tar.gz"
+refuse_sign "a symlink" "not a regular file" "$tmp/bad-dist" "$tmp/key.pem"
+rm "$tmp/bad-dist/link.tar.gz"
+touch "$tmp/bad-dist/bad name.tar.gz"
+refuse_sign "an ambiguous archive name" "invalid archive filename" "$tmp/bad-dist" "$tmp/key.pem"
+
+# Exercise the digest guard independently of the installed SHA-256 tool.
+mkdir "$tmp/bin"
+printf '%s\n' '#!/bin/sh' 'echo "deadbeef  -"' > "$tmp/bin/sha256sum"
+chmod +x "$tmp/bin/sha256sum"
+cp -R "$dist" "$tmp/bad-hash"
+PATH="$tmp/bin:$PATH" refuse_sign "a truncated hash" "invalid SHA-256 output" "$tmp/bad-hash" "$tmp/key.pem"
+PATH="$tmp/bin:$PATH" refuse "a truncated hash" "invalid SHA-256 output" "$dist" "$release"
+
 refuse_sign "a P-384 signing key" "not a P-256 EC key" "$dist" "$tmp/p384.pem"
 refuse_sign "a public key passed as signing key" "not a P-256 EC key" "$dist" "$release"
 refuse_sign "an empty dist directory" "no .tar.gz release assets found" "$tmp/empty-dist" "$tmp/key.pem"
@@ -168,6 +183,21 @@ printf '%s\n' hidden > "$tmp/unlisted-hidden/.hidden.tar.gz"
 refuse "a hidden unlisted tarball" "unlisted release archive in" \
     "$tmp/unlisted-hidden" "$release"
 
+cp -R "$dist" "$tmp/dot-tar"
+touch "$tmp/dot-tar/.tar.gz"
+refuse "a bare .tar.gz" "unlisted release archive in" "$tmp/dot-tar" "$release"
+
+cp -R "$dist" "$tmp/newline-tar"
+touch "$tmp/newline-tar/kixel-v0.0.0-linux-x86_64.tar.gz
+extra.tar.gz"
+refuse "a multiline archive name" "invalid archive filename" "$tmp/newline-tar" "$release"
+
+cp -R "$dist" "$tmp/link-tar"
+archive=kixel-v0.0.0-linux-x86_64.tar.gz
+rm "$tmp/link-tar/$archive"
+ln -s "$dist/$archive" "$tmp/link-tar/$archive"
+refuse "a listed symlink" "listed archive is missing" "$tmp/link-tar" "$release"
+
 cp -R "$dist" "$tmp/dir-tar"
 mkdir "$tmp/dir-tar/kixel-v0.0.0-dir.tar.gz"
 refuse "a directory disguised as a tarball" "release archive is not a regular file" \
@@ -188,6 +218,14 @@ first_line=$(head -n 1 "$dist/SHA256SUMS")
 first_digest=${first_line%%'  '*}
 first_file=${first_line#*'  '}
 upper_digest=$(printf '%s' "$first_digest" | tr 'abcdef' 'ABCDEF')
+
+cp -R "$dist" "$tmp/binary"
+printf '\000' >> "$tmp/binary/SHA256SUMS"
+openssl dgst -sha256 -sign "$tmp/key.pem" -out "$tmp/binary/SHA256SUMS.sig" "$tmp/binary/SHA256SUMS"
+refuse "a signed NUL" "invalid binary SHA256SUMS" "$tmp/binary" "$release"
+
+sign_custom_sums "$tmp/not-archive" "$first_digest  README"
+refuse "a non-archive entry" "invalid filename in SHA256SUMS" "$tmp/not-archive" "$release"
 
 sign_custom_sums "$tmp/bad-hex-len" "deadbeef  $first_file"
 refuse "a signed truncated digest" "invalid SHA-256 digest in SHA256SUMS" \
