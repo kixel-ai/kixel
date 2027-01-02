@@ -15,18 +15,17 @@ grants are fixed and have no lease ID.
 - Replacement emits one event per tracked lease in order. Updating a
   live peer lease in place (`Action::Update(Grant)`) requires a clear
   chain, an unchanged `peer.root`, either a listed leaf for the original
-  peer or a known TLS expiry at or before the supplied time, a replacement
-  deadline, and (when `kixel` is off) empty tunnel/push directions on both
-  the tracked lease and the updated grant. Every updated grant matches the
-  peer's effective `publish`, `subscribe` (with `.kixel` stripped),
-  `directions`, `tier`, and bounded `expires` (63 unsigned bits of Unix
-  nanoseconds). Any violation emits `Action::Revoke`.
+  peer or a known TLS expiry at or before the supplied time, a bounded
+  grant expiry (63 unsigned bits of Unix nanoseconds), and (when `kixel`
+  is off) empty tunnel/push directions on both the tracked lease and the
+  updated grant. Every updated grant matches the peer's effective `publish`,
+  `subscribe` (with `.kixel` stripped), `directions` and `tier`. Any violation
+  emits `Action::Revoke`.
 - A successful [client projection](src/client.rt) has no peer link, tier,
-  root alias, dial or accept. It preserves both rates and expiry, refuses
-  to rebase a publish prefix across unnamed hidden (`.`-prefixed)
-  connect-path segments, and strips `.kixel` subscribe scopes. An
-  attachment must supply its own out-of-band token. With `kixel` off,
-  both kinds of admission have empty dial, accept, push and listen.
+  root alias, dial or accept. It preserves both rates and expiry and strips
+  `.kixel` subscribe scopes. An attachment must supply its own out-of-band
+  token. With `kixel` off, both kinds of admission have empty dial, accept,
+  push and listen.
 - Both `admit_client` (`NoKixelSubscribe`) and `admit_peer` /
   `replace_rules` (`PeerSubscribeSafe`) strip subscribe prefixes
   containing a `.kixel` path segment at any position and clear subscribe
@@ -38,7 +37,8 @@ These guarantees start at the engine's rule sets, normalized certificate
 and decoded query fields. Tests cover construction of those inputs, token
 consistency, path projection against `moq_auth::Claims::authorize`, live
 scope/root/`kixel` transitions, deadline selection, handle delivery and
-retirement.
+retirement. Tests also check that `has_hidden` prevents rebasing a publish
+prefix across unnamed dot-prefixed segments in the connect path.
 
 [Rust](../../crates/kixel/src/policy.rs) supplies the authenticated TLS
 chain, trims hashes, decodes form fields, verifies the selected JWT,

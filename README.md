@@ -49,7 +49,10 @@ stats format. Peer and uplink links count under the `cluster` tier, so the
 default tier counts local clients only. Totals restart from zero with the
 relay and carry no broadcast name or session label. The node sends them only
 while someone is subscribed, and only if its uplink token may publish that
-path. Control mode therefore refuses `[stats]` and `cluster.tier` settings.
+path. A wildcard publish grant no longer covers hidden reports. Name
+`.kixel/node/<node id>` explicitly without a covering wildcard, or scope the
+token root to the report path. Control mode refuses `[stats]` and
+`cluster.tier` settings.
 
 The node strips explicit subscribe prefixes containing a `.kixel` segment
 from client JWTs and mTLS peer grants. A reserved root clears all subscriptions.

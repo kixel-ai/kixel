@@ -36,10 +36,10 @@ Implementation guidance:
    - `engine.rt:admit_peer`: prove `Ok((id, grant))` came from a matching peer
      in `engine.old.rules.peers`, preserves that peer's scopes/root/tier, and
      advances `engine.next` monotonically so active lease IDs stay unique.
-   - `engine.rt:action` / `specs.Sound`: prove `Action::Renew(end)` implies
-     `peer.root == lease.root`, effective `directions == lease.directions`, and
-     `end == wire_expiry(peer.deadline)` (building on
-     [policy-kixel-off-revocation.md](/quest/m2/policy-kixel-off-revocation.md)).
+   - `engine.rt:action` / `specs.Sound`: prove `Action::Update(grant)` requires
+     `peer.deadline == Some(end)` and `grant.expires == Some(wire_expiry(end))`.
+     Prove `replace_rules` stores the updated grant's effective directions on
+     the lease for the next replacement.
    - `engine.rt:release`: prove every released ID is removed from `active` and
      every non-released ID is retained.
    - `client.rt:client_token` and `project` / `admit_client`: prove

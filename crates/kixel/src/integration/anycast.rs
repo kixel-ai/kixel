@@ -693,9 +693,7 @@ async fn anycast_push_carries_jti_metadata_and_replaces_epoch_across_reconnect()
     .with_identity(identity.clone())
     .with_epoch(1);
     let publish1 = port1.publish(offer1, &source1).expect("publish epoch 1");
-    let incoming1 = kio::clock::timeout(Duration::from_secs(10), listener.accept())
-        .await
-        .expect("epoch 1 listener timeout");
+    let incoming1 = within("epoch 1 listener", listener.accept()).await;
     let offer1_seen = incoming1.offer().clone();
     assert_eq!(offer1_seen.epoch, 1);
     assert_eq!(offer1_seen.metadata.get("jti"), Some("caller-1"));
@@ -724,9 +722,7 @@ async fn anycast_push_carries_jti_metadata_and_replaces_epoch_across_reconnect()
     .with_identity(identity.clone())
     .with_epoch(2);
     let publish2 = port2.publish(offer2, &source2).expect("publish epoch 2");
-    let incoming2 = kio::clock::timeout(Duration::from_secs(10), listener.accept())
-        .await
-        .expect("epoch 2 listener timeout");
+    let incoming2 = within("epoch 2 listener", listener.accept()).await;
     let offer2_seen = incoming2.offer().clone();
     assert_eq!(offer2_seen.identity, offer1_seen.identity);
     assert_eq!(offer2_seen.epoch, 2);
@@ -736,9 +732,7 @@ async fn anycast_push_carries_jti_metadata_and_replaces_epoch_across_reconnect()
     // Listener authorizes epoch replacement because non-empty metadata matches and epoch increased.
     drop(group1);
     drop(sub1);
-    let replaced = kio::clock::timeout(Duration::from_secs(10), publish1.closed())
-        .await
-        .expect("epoch 1 replacement timeout");
+    let replaced = within("epoch 1 replacement", publish1.closed()).await;
     assert!(
         matches!(replaced, Err(push::Error::Reset(_))),
         "epoch 1 should reset after listener replacement, got {replaced:?}"
@@ -768,13 +762,12 @@ async fn anycast_push_carries_jti_metadata_and_replaces_epoch_across_reconnect()
             .expect("epoch 2 track end")
             .is_none()
     );
-    kio::clock::timeout(Duration::from_secs(10), publish2.closed())
+    within("epoch 2 completion", publish2.closed())
         .await
-        .expect("epoch 2 completion timeout")
         .expect("epoch 2 completion");
     drop(source1);
-    drop(link1);
-    drop(link2);
+    link1.close(CloseCode::NO_ERROR, "done");
+    link2.close(CloseCode::NO_ERROR, "done");
 
     // A JWT without jti carries empty metadata (cannot authenticate epoch replacement).
     let anon_jwt = anycast_jwt_with_id(&node.fixture.signing, true, false, None);
@@ -787,9 +780,7 @@ async fn anycast_push_carries_jti_metadata_and_replaces_epoch_across_reconnect()
     .with_identity(identity)
     .with_epoch(3);
     let publish3 = port3.publish(offer3, &source3).expect("publish no-jti");
-    let incoming3 = kio::clock::timeout(Duration::from_secs(10), listener.accept())
-        .await
-        .expect("no-jti listener timeout");
+    let incoming3 = within("no-jti listener", listener.accept()).await;
     assert!(
         incoming3.offer().metadata.is_empty(),
         "expected empty metadata without jti, got {:?}",
@@ -816,11 +807,10 @@ async fn anycast_push_carries_jti_metadata_and_replaces_epoch_across_reconnect()
             .is_none()
     );
     assert!(sub3.recv_group().await.expect("no-jti track end").is_none());
-    kio::clock::timeout(Duration::from_secs(10), publish3.closed())
+    within("no-jti completion", publish3.closed())
         .await
-        .expect("no-jti completion timeout")
         .expect("no-jti completion");
-    drop(link3);
-    drop(listener_link);
+    link3.close(CloseCode::NO_ERROR, "done");
+    listener_link.close(CloseCode::NO_ERROR, "done");
     stop_node(node.running).await;
 }
