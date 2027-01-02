@@ -1,0 +1,191 @@
+use crate::engine::{Directions, Grant, Prefixes, Refusal};
+
+#[derive(Drop)]
+pub struct Query {
+    pub present: bool,
+    pub values: Vec<String>,
+}
+
+/// Fields after application/x-www-form-urlencoded decoding. A peer
+/// cannot carry even an empty jwt. Only nonempty values count for clients.
+pub fn query_jwts(fields: Vec<(String, String)>) -> Query
+    ensures { result.present ≡ false → specs.NoJwt fields }
+{
+    let mut query = Query {
+        present: false,
+        values: Vec::new(),
+    };
+    'fields: for (name, value) in fields {
+        if name.as_str() == "jwt" {
+            query.present = true;
+            if !value.is_empty() {
+                query.values.push(value);
+            }
+        }
+    }
+    query
+}
+
+pub fn client_token(
+    configured: bool,
+    attached: bool,
+    setup: Option<(u64, Vec<u8>)>,
+    query: Query,
+) -> Result<String, Refusal>
+    ensures {
+        elim result [
+        | Ok token ↦ (configured ≡ true)
+            × (attached ≡ false → length query.values ≤ 1)
+            × (attached ≡ true → setup ≡ Some (0, token))
+        | Err _ ↦ ⊤
+        ]
+    }
+{
+    if !configured {
+        return Err(Refusal::NoKeys);
+    }
+    // Refreshes retain the original Connect query. Only the newly
+    // attached token authenticates them.
+    let from_query = if attached {
+        None
+    } else {
+        if query.values.len() > 1 {
+            return Err(Refusal::Duplicate);
+        }
+        query.values.into_iter().next()
+    };
+    if let Some((kind, bytes)) = setup {
+        // moq_auth::Token::OUT_OF_BAND
+        if kind != 0 {
+            return Err(Refusal::WrongKind);
+        }
+        let token = String::from_utf8(bytes).map_err(|_| Refusal::InvalidUtf8)?;
+        if let Some(other) = from_query {
+            if token != other {
+                return Err(Refusal::Mismatch);
+            }
+        }
+        Ok(token)
+    } else if attached {
+        Err(Refusal::MissingAttached)
+    } else {
+        from_query.ok_or(Refusal::Missing)
+    }
+}
+
+#[derive(Drop)]
+pub struct Claims {
+    pub root: String,
+    pub publish: Prefixes,
+    pub subscribe: Prefixes,
+    pub publish_rate: Option<u64>,
+    pub subscribe_rate: Option<u64>,
+    pub push: Prefixes,
+    pub listen: Prefixes,
+    pub expires: Option<u64>,
+}
+
+// Both arguments are normalized. A trailing odd backslash would escape
+// the slash after the prefix and end the match inside a segment.
+fn below<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return Some(path);
+    }
+    let rest = path.strip_prefix(prefix)?;
+    if rest.is_empty() {
+        return Some("");
+    }
+    if prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+        return None;
+    }
+    rest.strip_prefix('/')
+}
+
+// Prefix::rooted validates the joined text even for push/listen when
+// kixel is off. Enforce Path::MAX_BYTES and Path::MAX_PARTS before
+// dropping any of those grants. Both inputs are already normalized.
+fn valid_rooted(path: &str) -> bool {
+    if path.len() > 4096 {
+        return false;
+    }
+    let mut parts = 1;
+    let mut escape = false;
+    for byte in path.bytes() {
+        if escape {
+            if byte != b'\\' && byte != b'/' {
+                return false;
+            }
+            escape = false;
+        } else if byte == b'\\' {
+            escape = true;
+        } else if byte == b'*' {
+            return false;
+        } else if byte == b'/' {
+            if parts >= 32 {
+                return false;
+            }
+            parts += 1;
+        }
+    }
+    !escape
+}
+
+fn scope(paths: Prefixes, suffix: &str, root: &str) -> Result<Prefixes, Refusal> {
+    let mut result = Vec::new();
+    if !root.is_empty() && !paths.is_empty() && !valid_rooted(root) {
+        return Err(Refusal::Path);
+    }
+    for path in paths {
+        if !root.is_empty() {
+            let mut full = root.to_string();
+            if !path.is_empty() {
+                full.push('/');
+                full.push_str(&path);
+            }
+            if !valid_rooted(&full) {
+                return Err(Refusal::Path);
+            }
+            result.push(full);
+        } else if let Some(rest) = below(&path, suffix) {
+            result.push(rest.to_string());
+        } else if below(suffix, &path).is_some() {
+            result.push(String::new());
+        }
+    }
+    Ok(result)
+}
+
+pub fn project(claims: Claims, path: &str, kixel: bool) -> Result<Grant, Refusal>
+    ensures { elim result [ Ok g ↦ specs.Client kixel claims g | Err _ ↦ ⊤ ] }
+{
+    let (suffix, root) = if let Some(rest) = below(path, &claims.root) {
+        (rest, "")
+    } else if let Some(rest) = below(&claims.root, path) {
+        ("", rest)
+    } else {
+        return Err(Refusal::Path);
+    };
+    let publish = scope(claims.publish, suffix, root)?;
+    let subscribe = scope(claims.subscribe, suffix, root)?;
+    let push = scope(claims.push, suffix, root)?;
+    let listen = scope(claims.listen, suffix, root)?;
+    if publish.is_empty() && subscribe.is_empty() && push.is_empty() && listen.is_empty() {
+        return Err(Refusal::Path);
+    }
+    Ok(Grant {
+        peer: false,
+        root: None,
+        tier: None,
+        publish,
+        subscribe,
+        publish_rate: claims.publish_rate,
+        subscribe_rate: claims.subscribe_rate,
+        directions: Directions {
+            dial: Vec::new(),
+            accept: Vec::new(),
+            push: if kixel { push } else { Vec::new() },
+            listen: if kixel { listen } else { Vec::new() },
+        },
+        expires: claims.expires,
+    })
+}

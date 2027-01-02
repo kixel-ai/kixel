@@ -1,0 +1,71 @@
+from Rattle.core.specs.Traits.Cmp use list_cmp, nat_cmp, text_eq
+from Rattle.kixel_policy.types use
+    client-Claims as Claims, engine-Action as Action, engine-Certificate as Certificate,
+    engine-Directions as Directions, engine-Grant as Grant, engine-Lease as Lease,
+    engine-Peer as Peer, engine-Rules as Rules
+from Rattle.std.specs.Collections.BTree use Each, has
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, true, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+
+abbrev pub Disabled : Directions → Type 0
+Disabled d = (d.dial ≡ []) × (d.accept ≡ []) × (d.push ≡ []) × (d.listen ≡ [])
+
+abbrev pub Client : Bool → Claims → Grant → Type 0
+Client kixel claims g =
+    (g.peer ≡ false)
+    × (g.root ≡ None)
+    × (g.tier ≡ None)
+    × (g.publish_rate ≡ claims.publish_rate)
+    × (g.subscribe_rate ≡ claims.subscribe_rate)
+    × (g.expires ≡ claims.expires)
+    × (g.directions.dial ≡ [])
+    × (g.directions.accept ≡ [])
+    × (kixel ≡ false → Disabled g.directions)
+
+abbrev pub Bounded : Option ℕ → Type 0
+Bounded None = ⊤
+Bounded (Some end) = end ≤ 9223372036854775807
+
+-- The certificate checked at admission is the one that will be rechecked.
+abbrev pub Registered : List Lease → List Lease → ℕ → Certificate → Type 0
+Registered old new id cert =
+    (lease : Lease) × (new ≡ old ++ [ lease ]) × (lease.id ≡ id) × (lease.cert ≡ cert)
+
+-- Membership is the standard library's BTreeSet lookup on canonical hash bytes.
+abbrev pub Unrevoked : Rules → List ℕ → Type 0
+Unrevoked rules hash = has (list_cmp nat_cmp hash) rules.revoked ≡ false
+
+abbrev pub Clear : Rules → Certificate → Type 0
+Clear rules cert = Unrevoked rules cert.leaf × Each (Unrevoked rules) cert.chain
+
+-- First peer with the lease's original identity. A missing peer or leaf
+-- does not match, even if another peer has the same leaf.
+abbrev pub listed : List Peer → Lease → Bool
+listed [] _ = false
+listed (peer ∷ rest) lease =
+    cond (text_eq peer.id lease.peer) (has (list_cmp nat_cmp lease.cert.leaf) peer.hashes)
+      (listed rest lease)
+
+abbrev pub Expired : Option ℕ → ℕ → Type 0
+Expired None _ = ⊥
+Expired (Some expiry) now = expiry ≤ now
+
+-- Revoke is the only possible event for any revoked certificate, or
+-- for an unlisted leaf whose original TLS lifetime has not elapsed.
+abbrev pub Sound : Rules → ℕ → Lease → Action → Type 0
+Sound _ _ _ Action.Revoke = ⊤
+Sound rules now lease (Action.Renew end) =
+    Bounded (Some end)
+    × Clear rules lease.cert
+    × ((listed rules.peers lease ≡ true) ⊎ Expired lease.cert.expires now)
+
+-- One event per tracked lease, with the same ID, in admission order.
+abbrev pub Events : Rules → ℕ → List Lease → List (ℕ × Action) → Type 0
+Events _ _ [] [] = ⊤
+Events rules now (lease ∷ rest) (event ∷ more) =
+    (event.0 ≡ lease.id) × Sound rules now lease event.1 × Events rules now rest more
+Events _ _ _ _ = ⊥
+
+-- ASCII "jwt" in the decoded form fields, even with an empty value.
+abbrev pub NoJwt : List (List ℕ × List ℕ) → Type 0
+NoJwt = Each λ (field : List ℕ × List ℕ). text_eq field.0 [ 106, 119, 116 ] ≡ false

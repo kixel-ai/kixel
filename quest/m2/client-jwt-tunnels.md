@@ -3,14 +3,14 @@
 ## Goal
 
 Wire directional `dial` and `accept` prefix grants from `moq_auth::Permissions`
-into local client JWT admission in `crates/kixel/src/policy.rs` (when
-`self.rules.kixel` is true), update `Cargo.lock` to the `moq-dev/moq` revision
+into local client JWT admission in `rattle/kixel_policy` (when
+`rules.kixel` is true), update `Cargo.lock` to the `moq-dev/moq` revision
 carrying `moq-dev/moq#14847`, and verify end to end that local JWT-authenticated
 clients can `DIAL`/`ACCEPT` `kixel-net` streams and datagrams across peered
 `kixel` nodes and upstreams with strict directional prefix isolation.
 
 Non-goals: changing mTLS peer tunnel grants (already wired in
-`crates/kixel/src/policy.rs`); adding static CLI flags for client tunnel
+`rattle/kixel_policy/src/engine.rt`); adding static CLI flags for client tunnel
 scopes; or permitting client tunnels when `kixel.enabled = false` or the
 control panel sends `kixel: false`.
 
@@ -31,13 +31,13 @@ Implementation guidance:
 1. **Bump `moq-dev/moq` crates (`Cargo.lock`, `flake.nix` if `kio` changes):**
    - Run `just moq-bump` once `moq-dev/moq#14847` lands and verify
      `nix build .#kixel --no-link` if `kio`'s git revision changes.
-2. **Wire `dial` and `accept` into client JWT grants
-   (`crates/kixel/src/policy.rs`):**
-   - Inside `State::admit` (the client JWT branch), when `self.rules.kixel` is
-     true, set `grant.dial = permissions.dial` and
-     `grant.accept = permissions.accept` alongside `push` and `listen`.
-   - When `self.rules.kixel` is false, keep `grant.dial` and `grant.accept`
-     empty regardless of JWT claims.
+2. **Wire `dial` and `accept` into client JWT grants**
+   - Pass the verified claims through `verified` in `crates/kixel/src/policy.rs`
+     to `Claims` in `rattle/kixel_policy/src/client.rt`. In `project`, rebase
+     each direction independently and gate both alongside `push` and `listen`.
+   - Update `Client` in `rattle/kixel_policy/specs/Lib.antt` to bound these
+     grants by their own claims. Keep the proof that all four directions
+     are empty when kixel is disabled. Regenerate with `just mir`.
    - Preserve strict isolation: `publish`/`subscribe` and `push`/`listen` must
      never imply `dial`/`accept`, and client JWTs must never grant `Link::Peer`
      or bypass peer/upstream link scopes.

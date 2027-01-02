@@ -543,12 +543,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     rules.revoked.insert(local_identity.hash.clone());
     policy.replace(rules);
     for session in [listed, overlapping] {
-        let _ = kio::clock::timeout(
-            Duration::from_secs(10),
-            kio::wait(|waiter| session.poll_closed(waiter)),
-        )
-        .await
-        .expect("revocation must close each live session");
+        expect_revoked(session).await;
     }
     assert!(
         connect_cluster(&mesh.root, local_identity, edge.cluster)
@@ -686,4 +681,48 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     stop_node(edge).await;
     stop_node(upstream).await;
     stop_node(local).await;
+}
+
+async fn expect_revoked(session: moq_tokio::Connection) {
+    let _ = kio::clock::timeout(
+        Duration::from_secs(10),
+        kio::wait(|waiter| session.poll_closed(waiter)),
+    )
+    .await
+    .expect("revocation must close each live session");
+}
+
+#[tokio::test]
+async fn live_mtls_withdrawal_and_issuer_revocation_during_rotation() {
+    let fixture = Fixture::new();
+    let local = fixture.identity("local");
+    let successor = fixture.identity("revoked-intermediate");
+    let mut cli = fixture.cli("edge");
+    let mut peer = inbound_endpoint("local", &local.hash);
+    peer.cert_hashes
+        .push(crate::CertificateHash::Text(successor.hash.clone()));
+    cli.peers.push(peer);
+    let config = resolve(cli);
+    let policy = config.policy.clone();
+    let edge = start_node(config).await;
+    let mut rules = policy.rules();
+    let far = kio::clock::Wall::UNIX_EPOCH + Duration::from_nanos(u64::MAX);
+    rules.deadlines.insert(successor.hash.clone(), far);
+    policy.replace(rules.clone());
+    let connect = |identity| connect_cluster(&fixture.mesh.root, identity, edge.cluster);
+    let old = connect(local).await.unwrap();
+    let current = connect(successor).await.unwrap();
+
+    // Neither the peer ID nor its effective deadline changes. Removing
+    // the old, unexpired leaf must end just its own connection.
+    assert!(rules.peers[0].cert_hashes.remove(&local.hash));
+    policy.replace(rules.clone());
+    expect_revoked(old).await;
+    assert!(current.poll_closed(&kio::Waiter::noop()).is_pending());
+
+    rules.revoked.insert(fixture.mesh.intermediate_hash.clone());
+    policy.replace(rules);
+    expect_revoked(current).await;
+    assert!(connect(successor).await.is_err());
+    stop_node(edge).await;
 }

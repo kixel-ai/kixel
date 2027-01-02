@@ -1,0 +1,27 @@
+[rs]
+exports = [
+    "kixel_proxy::tcp::impl-Permits::new",
+    "kixel_proxy::tcp::impl-Permits::acquire",
+    "kixel_proxy::tcp::impl-Permits::release",
+    "kixel_proxy::tcp::needs_zero_linger_rst",
+    "kixel_proxy::tcp::timeouts",
+    "kixel_proxy::tcp::accept_error",
+    "kixel_proxy::udp::impl-Sessions::new",
+    "kixel_proxy::udp::impl-Sessions::full",
+    "kixel_proxy::udp::impl-Sessions::open",
+    "kixel_proxy::udp::impl-Sessions::reap",
+    "kixel_proxy::udp::impl-Session::dispatch",
+    "kixel_proxy::udp::impl-Session::receive",
+    "kixel_proxy::udp::impl-Session::expire",
+    "kixel_proxy::udp::supports_udp",
+    "kixel_proxy::udp::idle_seconds",
+    "kixel_proxy::udp::fits_packet",
+    "kixel_proxy::udp::max_packet",
+    "kixel_proxy::udp::transient",
+    "kixel_proxy::udp::impl-Targets::packet_error",
+    "kixel_proxy::udp::impl-Targets::reply",
+    "kixel_proxy::udp::impl-Targets::awaiting_reply",
+    "kixel_proxy::udp::impl-Targets::new",
+    "kixel_proxy::udp::impl-Targets::next_target",
+]
+no-interp-reason = "The Rust node tests the typed exports against independent proxy models and real TCP and UDP flows."

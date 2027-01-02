@@ -19,9 +19,11 @@ fn peer_admission(leaf: &str) -> PeerAdmission {
 
 #[test]
 fn client_jwt_query_helpers_ignore_empty_values_but_detect_duplicates() {
-    assert!(has_jwt_query(Some("jwt=")));
-    assert_eq!(query_jwts(Some("a=1&jwt=one&jwt=two")), vec!["one", "two"]);
-    assert_eq!(query_jwts(Some("a=1&jwt=")), Vec::<String>::new());
+    let empty = engine::query_jwts(form_fields(Some("a=1&jwt=")));
+    assert!(empty.present);
+    assert!(empty.values.is_empty());
+    let both = engine::query_jwts(form_fields(Some("a=1&jwt=one&jwt=two")));
+    assert_eq!(both.values, ["one", "two"]);
 }
 
 /// Publish `policy`'s own rules again with new deadlines.
@@ -224,5 +226,227 @@ proptest! {
         prop_assert_eq!(!grant.listen.is_empty(), enabled && listen);
         request.tls = Some(moq_auth::Peer::new("peer", leaf));
         prop_assert!(policy.admit(&request).is_err());
+    }
+}
+
+#[test]
+fn signed_rates_survive_rebasing_in_their_original_directions() {
+    moq_tokio::crypto::install_default();
+    let key = SigningKey::generate(Algorithm::EdDSA, None).unwrap();
+    let policy = Policy::new(
+        Some(key.verifying().unwrap()),
+        vec![],
+        BTreeSet::new(),
+        false,
+    );
+    let publish = moq_auth::Rate::from_bps(8000).unwrap();
+    let subscribe = moq_auth::Rate::MAX;
+    let claims = Claims::default()
+        .with_root("room")
+        .with_publish(prefixes(&["cam/upload"]))
+        .with_subscribe(prefixes(&["cam/view"]))
+        .with_publish_rate(publish)
+        .with_subscribe_rate(subscribe);
+    let mut request = moq_auth::Request::new("client", Transport::Quic, "/room/cam");
+    request.query = Some(format!("jwt=&j%77t={}", key.sign(&claims).unwrap()));
+    let grant = policy.admit(&request).unwrap().grant();
+    assert_eq!(grant.publish.path, prefixes(&["upload"]));
+    assert_eq!(grant.subscribe.path, prefixes(&["view"]));
+    assert_eq!(grant.publish.rate, Some(publish));
+    assert_eq!(grant.subscribe.rate, Some(subscribe));
+}
+
+// Generate replacements over a live cohort. Every round re-opens the
+// original policy and admits another lease, so revocations are permanent
+// even when a later snapshot would allow the same leaf again.
+proptest! {
+    #[test]
+    fn replacement_histories_match_live_leases(
+        changes in prop::collection::vec((0u8..16, any::<u64>(), any::<bool>()), 2..20),
+    ) {
+        let leaf = "ab".repeat(32);
+        let issuer = "cd".repeat(32);
+        let rotated = "ef".repeat(32);
+        let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
+        let mut base = policy.rules();
+        base.tier = Some("edge".into());
+        let far = wall(u64::MAX);
+        base.deadlines.insert(leaf.clone(), far);
+        let mut leases = Vec::new();
+        for (change, end, disconnect) in changes {
+            policy.replace(base.clone());
+            let mut request = tls_request(&leaf, &[&leaf, &issuer.to_uppercase()]);
+            let expiry = match end % 3 {
+                0 => None,
+                1 => Some(Wall::UNIX_EPOCH),
+                _ => Some(far),
+            };
+            request.tls.as_mut().unwrap().expires = expiry;
+            let new = policy.admit(&request).unwrap();
+            leases.push((new, expiry, true));
+            if disconnect {
+                let at = end as usize % leases.len();
+                leases.remove(at);
+            }
+
+            let mut rules = base.clone();
+            rules.deadlines.insert(leaf.clone(), wall(end));
+            let peer = &mut rules.peers[0];
+            match change {
+                0 => { rules.revoked.insert(issuer.clone()); }
+                1 => { rules.revoked.insert(leaf.clone()); }
+                2 => peer.id = "other".into(),
+                3 => peer.root = None,
+                4 => peer.push = prefixes(&["other"]),
+                5 => peer.listen = prefixes(&["other"]),
+                6 => peer.dial = prefixes(&["other"]),
+                7 => peer.accept = prefixes(&["other"]),
+                8 => rules.deadlines.clear(),
+                9 | 10 => {
+                    peer.cert_hashes = [rotated.clone()].into();
+                    rules.deadlines.insert(rotated.clone(), wall(end));
+                }
+                // Replacement historically compares the raw directional scopes.
+                // Control clears them when disabling kixel. Changing the flag
+                // alone, publish or subscribe doesn't alter a live grant.
+                11 => rules.kixel = false,
+                12 => peer.publish = prefixes(&["other"]),
+                13 => peer.subscribe = prefixes(&["other"]),
+                14 => {
+                    peer.cert_hashes.insert(rotated.clone());
+                    rules.deadlines.insert(rotated.clone(), far);
+                }
+                _ => {}
+            }
+            policy.replace(rules);
+            for (new, expiry, live) in &mut leases {
+                *live &= match change {
+                    0..=8 => false,
+                    9 | 10 => *expiry == Some(Wall::UNIX_EPOCH),
+                    _ => true,
+                };
+                if *live {
+                    let expected = if change == 14 { u64::MAX } else { end };
+                    prop_assert!(closed(new).is_pending());
+                    prop_assert_eq!(new.grant().publish.path, prefixes(&["pub"]));
+                    prop_assert_eq!(new.grant().subscribe.path, prefixes(&["sub"]));
+                    prop_assert_eq!(new.grant().dial, prefixes(&["dial"]));
+                    prop_assert_eq!(new.grant().expires, Some(wall(expected.min(i64::MAX as u64))));
+                } else {
+                    prop_assert_eq!(closed(new), std::task::Poll::Ready(Reason::Forbidden));
+                }
+            }
+            prop_assert_eq!(policy.0.lock().unwrap().active.len(), leases.iter().filter(|lease| lease.2).count());
+            prop_assert_eq!(policy.admit(&request).is_ok(), !matches!(change, 0 | 1 | 9 | 10));
+        }
+    }
+
+    #[test]
+    fn token_sources_agree_on_connect_and_refresh(
+        attached in any::<bool>(), setup in 0..5u8, query in 0..6u8,
+    ) {
+        moq_tokio::crypto::install_default();
+        let key = SigningKey::generate(Algorithm::EdDSA, None).unwrap();
+        let policy = Policy::new(Some(key.verifying().unwrap()), vec![], BTreeSet::new(), true);
+        let claims = Claims::default().with_publish([moq_auth::Prefix::all()]);
+        let jwt = key.sign(&claims).unwrap();
+        let other = key.sign(&claims.with_root("room/cam")).unwrap();
+        let mut req = moq_auth::Request::new("client", Transport::Quic, "/room");
+        req.query = match query {
+            0 => None,
+            1 => Some("jwt=&jwt".into()),
+            2 => Some(format!("jwt={jwt}")),
+            3 => Some(format!("jwt={other}")),
+            4 => Some(format!("jwt={jwt}&%6Awt={jwt}")),
+            _ => Some(format!("jwt=&%6A%77t={}&x=+", jwt.replace('.', "%2e"))),
+        };
+        req.token = match setup {
+            0 => None,
+            1 => Some(Token::new(Token::OUT_OF_BAND, jwt)),
+            2 => Some(Token::new(Token::OUT_OF_BAND, other)),
+            3 => Some(Token::new(1, jwt)),
+            _ => Some(Token::new(Token::OUT_OF_BAND, vec![0xff])),
+        };
+        let grant = policy.decide(&req, attached).ok().map(|lease| lease.grant());
+        let source = if attached || query < 2 { setup } else if query == 4 { 0 } else {
+            let value = if query == 3 { 2 } else { 1 };
+            if setup == 0 || setup == value { value } else { 0 }
+        };
+        let expected = match source {
+            1 => Some(prefixes(&[""])),
+            2 => Some(prefixes(&["cam"])),
+            _ => None,
+        };
+        prop_assert_eq!(grant.map(|g| g.publish.path), expected);
+    }
+
+    #[test]
+    fn signed_path_projection_matches_moq_auth(
+        root in prop::sample::select(vec!["", "a", "a/b", "ab", r"a\/b", r"a\\", "é"]),
+        path in prop::sample::select(vec!["", "/", "a", "//a/", "/a/b", "ab", "a//b/c", r"a\/b", r"a\", r"a\\/b", "é/b"]),
+        scopes in prop::array::uniform4(prop::sample::select(vec!["", "a", "a/b", "b", "b/c", r"a\/b", "é"])),
+        enabled in any::<bool>(),
+    ) {
+        moq_tokio::crypto::install_default();
+        let key = SigningKey::generate(Algorithm::EdDSA, None).unwrap();
+        let policy = Policy::new(Some(key.verifying().unwrap()), vec![], BTreeSet::new(), enabled);
+        let claims = Claims::default().with_root(root)
+            .with_publish(prefixes(&scopes[0..1]))
+            .with_subscribe(prefixes(&scopes[1..2]))
+            .with_push(prefixes(&scopes[2..3]))
+            .with_listen(prefixes(&scopes[3..4]))
+            .with_expires(Wall::from_unix_secs(4_000_000_000));
+        let mut req = moq_auth::Request::new("client", Transport::Quic, path);
+        req.token = Some(Token::new(Token::OUT_OF_BAND, key.sign(&claims).unwrap()));
+        let actual = policy.admit(&req).ok().map(|lease| lease.grant());
+        let expected = claims.authorize(path).ok().map(|scope| {
+            let mut grant = moq_auth::Grant::new(scope.publish, scope.subscribe);
+            if enabled {
+                grant.push = scope.push;
+                grant.listen = scope.listen;
+            }
+            grant.expires = claims.expires;
+            grant
+        });
+        prop_assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn chain_must_start_at_the_normalized_leaf_and_be_valid_throughout() {
+    let leaf = "ab".repeat(32);
+    let display = format!(" SHA256:{} ", leaf.to_uppercase());
+    let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), false);
+    assert!(policy.admit(&tls_request(&display, &[&leaf])).is_ok());
+    assert!(policy.admit(&tls_request("malformed", &[&leaf])).is_err());
+    assert!(
+        policy
+            .admit(&tls_request(&leaf, &[&"cd".repeat(32), &leaf]))
+            .is_err()
+    );
+    assert!(
+        policy
+            .admit(&tls_request(&leaf, &[&display, "malformed"]))
+            .is_err()
+    );
+}
+
+#[test]
+fn disabled_push_still_checks_rooted_prefix_limits() {
+    let policy = Policy::new(None, vec![], BTreeSet::new(), false);
+    for root in [
+        "a/".repeat(moq_net::Path::MAX_PARTS - 1) + "a",
+        "a".repeat(moq_net::Path::MAX_BYTES),
+    ] {
+        let claims = Claims::default()
+            .with_root(root)
+            .with_publish([moq_auth::Prefix::all()])
+            .with_push(prefixes(&["cam"]));
+        assert!(claims.authorize("/").is_err());
+        let state = policy.0.lock().unwrap();
+        assert_eq!(
+            engine::admit_client(&state.engine, verified(&claims), ""),
+            Err(Refusal::Path)
+        );
     }
 }
