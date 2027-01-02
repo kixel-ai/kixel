@@ -1063,6 +1063,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inventory"
+version = "0.3.29"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "788ca6fc4011e5807409aa60950a718845b4e834e6d6aa65163a23a576bc6a41"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1288,14 +1297,17 @@ name = "kixel"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arrayvec",
  "axum",
  "base64 0.23.1",
+ "bytes",
  "futures-util",
  "if-addrs",
  "kio",
  "kixel-net",
  "kixel_policy",
  "kixel_proxy",
+ "kuic-sock",
  "libc",
  "moq-auth",
  "moq-crypto",
@@ -1304,14 +1316,18 @@ dependencies = [
  "moq-relay",
  "moq-stats",
  "moq-tokio",
+ "nix",
+ "papaya",
  "pem 3.0.6",
  "proptest",
  "rcgen",
  "reqwest",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "swole",
  "tempfile",
  "time",
  "tokio",
@@ -1559,6 +1575,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1777,6 +1802,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1915,6 +1953,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6881983c52c2be976c49e2392997568cbc9a976c7d31462cb969fa058c3d486b"
 dependencies = [
  "indexmap 2.15.0",
+]
+
+[[package]]
+name = "papaya"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "da2442474a9404698c42509b8967f437249dbc7b50493e83020333d3943ec0ae"
+dependencies = [
+ "equivalent",
+ "seize",
 ]
 
 [[package]]
@@ -2496,6 +2544,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "seize"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2780,6 +2834,27 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "swole"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d29d77c92cc030d25c184276e9fb706d4b28b8927225d353e789e945111a3fe"
+dependencies = [
+ "inventory",
+ "swole-macros",
+]
+
+[[package]]
+name = "swole-macros"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73377122946b50f3d7c72684270adcc5d69dea4ca6af29d89864a0024ff7b8f4"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.13",
+]
 
 [[package]]
 name = "syn"

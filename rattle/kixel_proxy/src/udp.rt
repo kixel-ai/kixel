@@ -1,125 +1,67 @@
-//! A listener owns membership. Each registered client has a single queue,
-//! exclusively borrowed by the listener or its worker for one transition.
-ghost { from native.List use get_elem? };
-
+//! The worker carries the opening packet. While waiting for ACCEPT, retain
+//! one more datagram without letting a burst displace either packet.
 use crate::tcp::SocketError;
-use std::collections::{HashSet, VecDeque};
-
-#[derive(Drop)]
-pub struct Sessions {
-    members: HashSet<Address>,
-    ghost bounded: { length members ≤ 128 },
-}
+use std::collections::HashSet;
 
 #[derive(Drop)]
 pub struct Session {
-    client: Address,
-    packets: VecDeque<Vec<u8>>,
-    closed: bool,
-    ghost bounded: { length packets ≤ 64 },
-    ghost empty: { closed ≡ true → packets ≡ [] },
+    live: bool,
+    pending: Option<Vec<u8>>,
+    ghost drained: { live ≡ true → pending ≡ None },
 }
 
 #[derive(Drop)]
 pub enum Dispatch {
     Queued,
     Full,
-    Restart(Vec<u8>),
-}
-
-impl Sessions {
-    pub fn new() -> Sessions
-        ensures { result.members ≡ [] }
-    {
-        Sessions {
-            members: HashSet::new(),
-        }
-    }
-
-    pub fn full(&self) -> bool
-        ensures { result ≡ true ↔ length self.now.members ≡ 128 }
-    {
-        self.members.len() == 128
-    }
-
-    /// The first packet travels with the worker, outside the FIFO.
-    pub fn open(&mut self, client: Address) -> Option<Session>
-        ensures { length self.new.members ≤ 128 }
-        ensures added {
-            elim result [
-              | Some session ↦ (session.client ≡ client) × (session.closed ≡ false) × (session.packets ≡ [])
-                × (length self.new.members ≡ length self.old.members + 1)
-                × (specs.visited self.new.members client ≡ true)
-              | None ↦ (self.new ≡ self.old) × ((length self.old.members ≡ 128) ⊎ (specs.visited self.old.members client ≡ true))
-            ]
-        }
-    {
-        if self.full() || self.members.contains(&client) {
-            return None;
-        }
-        self.members.insert(client);
-        Some(Session {
-            client,
-            packets: VecDeque::new(),
-            closed: false,
-        })
-    }
-
-    /// Remove only an expired registration. A delayed sweep never tears
-    /// down a session that resumed on the same socket address.
-    pub fn reap(&mut self, session: &Session) -> bool
-        ensures { length self.new.members ≤ length self.old.members }
-        ensures removed {
-            result ≡ true → (session.now.closed ≡ true)
-              × (length self.new.members + 1 ≡ length self.old.members)
-              × (specs.visited self.new.members session.now.client ≡ false)
-        }
-    {
-        session.closed && self.members.remove(&session.client)
-    }
+    Send(Vec<u8>),
 }
 
 impl Session {
-    /// Restart in place if the previous worker exited between sweeps.
-    #[inline]
+    pub fn dialing() -> Session
+        ensures { (result.live ≡ false) × (result.pending ≡ None) }
+    {
+        Session {
+            live: false,
+            pending: None,
+        }
+    }
+
+    /// A concurrent accept may finish before the listener enters the handshake.
     pub fn dispatch(&mut self, packet: Vec<u8>) -> Dispatch
-        ensures { (length self.new.packets ≤ 64) × (self.old.client ≡ self.new.client) × (self.new.closed ≡ false) }
+        ensures { self.new.live ≡ self.old.live }
         ensures sent {
             elim result [
-              | types.udp-Dispatch.Restart first ↦ (self.old.closed ≡ true) × (first ≡ packet) × (self.new.packets ≡ [])
-              | types.udp-Dispatch.Full ↦ (length self.old.packets ≡ 64) × (self.new ≡ self.old)
-              | types.udp-Dispatch.Queued ↦ self.new.packets ≡ self.old.packets ++ [ packet ]
+              | types.udp-Dispatch.Send p ↦ (self.old.live ≡ true) × (p ≡ packet) × (self.new ≡ self.old)
+              | types.udp-Dispatch.Full ↦ (self.old.live ≡ false) × (self.new ≡ self.old)
+                  × (elim self.old.pending [ Some _ ↦ ⊤ | None ↦ ⊥ ])
+              | types.udp-Dispatch.Queued ↦ (self.old.live ≡ false) × (self.old.pending ≡ None)
+                  × (self.new.pending ≡ Some packet)
             ]
         }
     {
-        if self.closed {
-            self.closed = false;
-            return Dispatch::Restart(packet);
+        if self.live {
+            return Dispatch::Send(packet);
         }
-        if self.packets.len() == 64 {
+        if self.pending.is_some() {
             return Dispatch::Full;
         }
-        self.packets.push_back(packet);
+        self.pending = Some(packet);
         Dispatch::Queued
     }
 
-    #[inline]
-    pub fn receive(&mut self) -> Option<Vec<u8>>
-        ensures { (self.new.packets ≡ drop 1 self.old.packets) × (length self.new.packets ≤ 64) }
-        ensures first { result ≡ get_elem? self.old.packets 0 }
-        ensures same { (self.new.client ≡ self.old.client) × (self.new.closed ≡ self.old.closed) }
+    pub fn accept(&mut self) -> Option<Vec<u8>>
+        ensures { (self.new.live ≡ true) × (self.new.pending ≡ None) × (result ≡ self.old.pending) }
     {
-        self.packets.pop_front()
+        self.live = true;
+        self.pending.take()
     }
+}
 
-    /// The idle timer, cancellation and all other worker exits expire the
-    /// queue. No stale packets may leak into the next flow.
-    pub fn expire(&mut self)
-        ensures { (self.new.closed ≡ true) × (self.new.packets ≡ []) × (self.new.client ≡ self.old.client) }
-    {
-        self.packets.clear();
-        self.closed = true;
-    }
+pub fn expired(inactive_seconds: u64) -> bool
+    ensures { result ≡ true ↔ 60 ≤ inactive_seconds }
+{
+    inactive_seconds >= idle_seconds()
 }
 
 pub fn supports_udp(protocol: &[u8]) -> bool
