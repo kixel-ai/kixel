@@ -10,33 +10,105 @@ let
   # Match anywhere, so that an alias such as //nix/store is caught too.
   outsideStore = path: !lib.hasInfix "${builtins.storeDir}/" path;
 
-  # `settings` is rendered into the world-readable store, so its secrets must
-  # stay in files that are not. `auth_key` may be symmetric, which can also sign.
-  # `tokens` holds credentials inline: no value fits.
-  secretNames = [ "auth_key" "key" "peer_key" "secret" "token" "token_file" "tokens" ];
+  # `settings` is rendered into the world-readable store, so path-valued secrets
+  # must stay in files outside it, and inline credential fields (`token`,
+  # `tokens`) are never allowed there.
+  pathSecretNames = [ "auth_key" "control_token_file" "key" "listen_key" "peer_key" "secret" "token_file" ];
+  neverInlineNames = [ "control_token" "token" "tokens" ];
+
+  isSafeSecretPath = value:
+    lib.isString value && lib.hasPrefix "/" value && outsideStore value;
+
+  # A user-supplied TOML table can itself have type = "derivation".
+  isTable = value: lib.isAttrs value && !(lib.isDerivation value && value ? outPath);
+
   exposedSecrets = path: value:
-    if lib.isList value then lib.concatMap (exposedSecrets path) value
-    else if lib.isAttrs value && !lib.isDerivation value then
+    if path != [ ] && lib.elem (lib.last path) neverInlineNames then [ ]
+    else if path != [ ] && lib.elem (lib.last path) pathSecretNames then
+      if lib.isList value then
+        lib.optional (!lib.all isSafeSecretPath value) (lib.concatStringsSep "." path)
+      else
+        lib.optional (!isSafeSecretPath value) (lib.concatStringsSep "." path)
+    else if lib.isList value then lib.concatMap (exposedSecrets path) value
+    else if isTable value then
       lib.concatLists (lib.mapAttrsToList (name: exposedSecrets (path ++ [ name ])) value)
-    else
-      lib.optional
-        (lib.elem (lib.last path) secretNames
-          && !(lib.isString value && lib.hasPrefix "/" value && outsideStore value))
-        (lib.concatStringsSep "." path);
+    else [ ];
   exposed = lib.unique (exposedSecrets [ ] cfg.settings);
+
+  inlineSecrets = path: value:
+    if path != [ ] && lib.elem (lib.last path) neverInlineNames then
+      [ (lib.concatStringsSep "." path) ]
+    else if lib.isList value then lib.concatMap (inlineSecrets path) value
+    else if isTable value then
+      lib.concatLists (lib.mapAttrsToList (name: inlineSecrets (path ++ [ name ])) value)
+    else [ ];
+  inline = lib.unique (inlineSecrets [ ] cfg.settings);
+
+  # Reject URLs carrying userinfo (`://...@`) or a `jwt` query parameter
+  # (including percent-encoded forms like `%6Awt` and WHATWG URL edge cases
+  # like stripped ASCII tabs/newlines, spaces in userinfo, and special schemes
+  # without `//`) before they reach the world-readable store or systemd unit.
+  cleanUrl = value: lib.replaceStrings [ "\t" "\r" "\n" ] [ "" "" "" ] value;
+  hasUrlUserinfo = value:
+    let
+      url = lib.toLower value;
+      prefix = "(--[a-z0-9-]+=)?[[:cntrl:] ]*";
+      # Only WHATWG special schemes treat a backslash as a path separator.
+      special = prefix + "(https?|wss?|ftp|file):";
+    in if builtins.match (special + ".*") url != null then
+      builtins.match (special + "[/\\\\]*[^/?#\\\\]*@.*") url != null
+    else
+      builtins.match (prefix + "([a-z][a-z0-9+.-]*:)?//[^/?#]*@.*") url != null;
+  hasUrlJwt = value:
+    builtins.match "[^?#]*\\?([^#]*&)?([jJ]|%[46][aA])([wW]|%[57]7)([tT]|%[57]4)([=&#].*|,cert=.*|[[:cntrl:] ]*)" value != null;
+  hasUrlCredentials = value:
+    lib.isString value && (
+      let cleaned = cleanUrl value;
+      in hasUrlUserinfo cleaned || hasUrlJwt cleaned
+    );
+
+  # In a dial mapping the text after the bind address is a path, not
+  # authority userinfo. Do not grant this exception to other URL inputs.
+  unsafeArg = index: arg:
+    let
+      previous = if index == 0 then "" else builtins.elemAt cfg.extraArgs (index - 1);
+      dial = lib.hasPrefix "--dial=" arg || previous == "--dial";
+      control = lib.hasPrefix "--control=" arg || previous == "--control";
+      cleaned = cleanUrl arg;
+      mapping = builtins.match "(--dial=)?(tcp|udp)://[]0-9A-Fa-f.:%[]+=.*" arg != null;
+    in (control && lib.hasInfix "?" arg)
+      || hasUrlJwt cleaned || (!(dial && mapping) && hasUrlUserinfo cleaned);
+
+  hasInlineTokenArg = arg:
+    arg == "--token"
+    || lib.hasPrefix "--token=" arg
+    || arg == "--control-token"
+    || lib.hasPrefix "--control-token=" arg;
+
+  credentialUrls = path: value:
+    if lib.isList value then lib.concatMap (credentialUrls path) value
+    else if isTable value then
+      lib.concatLists (lib.mapAttrsToList (name: credentialUrls (path ++ [ name ])) value)
+    else
+      lib.optional (hasUrlCredentials value) (lib.concatStringsSep "." path);
+  urlCredentials = lib.unique (credentialUrls [ ] cfg.settings);
 
   configFile =
     if cfg.settings != { } then toml.generate "kixel.toml" cfg.settings else cfg.configFile;
 
-  command = utils.escapeSystemdExecArgs (
-    [ "${cfg.package}/bin/kixel" ]
-    ++ lib.optionals (configFile != null) [ "--config" configFile ]
-    ++ lib.optionals (cfg.control != null) [ "--control" cfg.control ]
+  # Escape user and Nix values for systemd while leaving the `%d` credentials
+  # directory specifier unescaped for systemd to expand at runtime.
+  command = lib.concatStringsSep " " (
+    map utils.escapeSystemdExecArg (
+      [ "${cfg.package}/bin/kixel" ]
+      ++ lib.optionals (configFile != null) [ "--config" configFile ]
+      ++ lib.optionals (cfg.control != null) [ "--control" cfg.control ]
+    )
     ++ lib.optionals (cfg.controlTokenFile != null) [
       "--control-token-file"
-      "/run/credentials/kixel.service/control-token"
+      "%d/control-token"
     ]
-    ++ cfg.extraArgs
+    ++ map utils.escapeSystemdExecArg cfg.extraArgs
   );
 
   # These are strings on purpose. Nix path values are copied into the store.
@@ -116,8 +188,14 @@ in
     ]) [ "configFile" "controlTokenFile" "environmentFile" ] ++ [
       { assertion = cfg.configFile == null || cfg.settings == { }; message = "services.kixel.configFile and services.kixel.settings are mutually exclusive"; }
       { assertion = cfg.controlTokenFile == null || cfg.control != null; message = "services.kixel.controlTokenFile requires services.kixel.control"; }
+      { assertion = cfg.control == null || !hasUrlCredentials cfg.control; message = "services.kixel.control must not contain URL credentials (userinfo or jwt query parameter)"; }
+      { assertion = cfg.control == null || hasUrlCredentials cfg.control || !lib.hasInfix "?" cfg.control; message = "services.kixel.control must not contain a query string"; }
       { assertion = lib.all outsideStore cfg.extraArgs; message = "services.kixel.extraArgs must not name files in the world-readable Nix store"; }
+      { assertion = !(lib.any lib.id (lib.imap0 unsafeArg cfg.extraArgs)); message = "services.kixel.extraArgs must not contain URL credentials or a control query"; }
+      { assertion = lib.all (arg: !hasInlineTokenArg arg) cfg.extraArgs; message = "services.kixel.extraArgs must not pass inline token flags (--token or --control-token)"; }
       { assertion = exposed == [ ]; message = "services.kixel.settings must name secrets by absolute path outside the Nix store: ${lib.concatStringsSep ", " exposed}"; }
+      { assertion = inline == [ ]; message = "services.kixel.settings must not set inline credential fields: ${lib.concatStringsSep ", " inline}"; }
+      { assertion = urlCredentials == [ ]; message = "services.kixel.settings must not contain URL credentials (userinfo or jwt query parameter): ${lib.concatStringsSep ", " urlCredentials}"; }
     ];
 
     users.groups.kixel = {};
