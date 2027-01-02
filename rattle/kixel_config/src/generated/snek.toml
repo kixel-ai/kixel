@@ -1,0 +1,32 @@
+deps = ["kixel_hash"]
+
+[rs]
+exports = [
+    "kixel_config::resolve::normalize_hash",
+    "kixel_config::resolve::validate_tables",
+    "kixel_config::resolve::resolve",
+    "kixel_config::resolve::routing",
+    "kixel_config::resolve::validate_tls",
+    "kixel_config::resolve::impl-Peers::new",
+    "kixel_config::resolve::impl-Peers::register",
+    "kixel_config::resolve::impl-Peers::identify",
+    "kixel_config::resolve::peer_url",
+    "kixel_config::resolve::upstream_url",
+    "kixel_config::resolve::peer_credentials",
+    "kixel_config::proxy::nonempty",
+    "kixel_config::jwt::token_payload",
+    "kixel_config::jwt::needs_overlap",
+    "kixel_config::proxy::proxy_endpoint",
+    "kixel_config::proxy::valid_target",
+    "kixel_config::proxy::impl-Mappings::new",
+    "kixel_config::proxy::impl-Mappings::expose",
+    "kixel_config::proxy::impl-Mappings::dial",
+    "kixel_config::cli::parse_args",
+    "kixel_config::cli::token_file",
+    "kixel_config::cli::unknown_env",
+    "kixel_config::cli::mapping",
+    "kixel_config::cli::parse_bool",
+    "kixel_config::cli::peer",
+    "kixel_config::url::ensure_secure_url",
+]
+no-interp-reason = "The node exercises the typed Rust exports against argument, URL, mapping and configuration oracles."

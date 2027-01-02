@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 anyhow = "1"
 kixel_hash = { path = "../../rattle/kixel_hash" }
+kixel_config = { path = "../../rattle/kixel_config" }
 if-addrs = "0.15"
 rcgen = "0.14.12"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }

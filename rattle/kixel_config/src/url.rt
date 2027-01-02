@@ -1,0 +1,46 @@
+#[derive(Clone, Copy)]
+pub enum UrlError {
+    Plaintext,
+    Jwt,
+    Userinfo,
+}
+
+fn has_jwt(names: &[Vec<u8>]) -> bool
+    ensures { result ≡ specs.has_jwt names.now }
+{
+    for name in names {
+        if name.as_slice() == &b"jwt"[..] {
+            return true;
+        }
+    }
+    false
+}
+
+/// The host's URL parser canonicalizes the scheme and form-decodes each name.
+pub fn ensure_secure_url(
+    scheme: &[u8],
+    names: Vec<Vec<u8>>,
+    username: bool,
+    password: bool,
+) -> Result<(), UrlError>
+    ensures {
+        result ≡ Ok tt → (specs.tls scheme.now ≡ true) × (specs.has_jwt names ≡ false)
+            × (username ≡ false) × (password ≡ false)
+    }
+{
+    if !(scheme == &b"https"[..]
+        || scheme == &b"moqt"[..]
+        || scheme == &b"moql"[..]
+        || scheme == &b"wss"[..]
+        || scheme == &b"tls"[..])
+    {
+        return Err(UrlError::Plaintext);
+    }
+    if has_jwt(&names) {
+        return Err(UrlError::Jwt);
+    }
+    if username || password {
+        return Err(UrlError::Userinfo);
+    }
+    Ok(())
+}

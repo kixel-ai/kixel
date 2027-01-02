@@ -1,0 +1,72 @@
+//! Node CLI and configuration decisions over the host's decoded inputs.
+
+#![never_panics]
+#![total]
+
+pub mod cli;
+pub mod url;
+pub mod resolve;
+pub mod jwt;
+pub mod proxy;
+
+fn main() -> u8 {
+    if !exercise() {
+        return 1;
+    }
+    if jwt::token_payload("e30.e30").is_err() || jwt::needs_overlap("", "") {
+        return 1;
+    }
+    let _ = cli::token_file(None, None);
+    if cli::unknown_env("x")
+        || cli::mapping("a=b", true).is_none()
+        || cli::parse_bool("1").is_none()
+        || cli::peer("a").is_err()
+    {
+        return 1;
+    }
+    let mut m = proxy::Mappings::new();
+    if proxy::proxy_endpoint("host", None).is_err()
+        || !proxy::valid_target("host:1", false)
+        || !proxy::nonempty("x")
+        || !m.expose(false, "x")
+        || m.dial(true, proxy::Bind::V6(1, 0, 0), false).is_err()
+    {
+        return 1;
+    }
+    if cli::parse_args(Vec::new(), false).is_ok()
+        && url::ensure_secure_url(b"https", Vec::new(), false, false).is_ok()
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn exercise() -> bool {
+    use resolve::*;
+    let Ok(plan) = resolve(Settings::default()) else {
+        return false;
+    };
+    let Ok(routes) = routing(plan.enabled, false, false, 0, 0, Vec::new(), Vec::new()) else {
+        return false;
+    };
+    let mut peers = Peers::new(Vec::new());
+    let _ = peer_url(None, 0);
+    validate_tables(Tables::default()).is_ok()
+        && normalize_hash("x").is_err()
+        && validate_tls(
+            plan.control,
+            routes,
+            false,
+            false,
+            true,
+            Tls::default(),
+            false,
+            Tls::default(),
+        )
+        .is_ok()
+        && peers.register(Vec::new()).is_ok()
+        && peers.identify(None, None, None).is_ok()
+        && upstream_url(Some("https://relay")).is_ok()
+        && peer_credentials(false).is_ok()
+}

@@ -1,0 +1,345 @@
+//! Decisions in diagnostic order. Host operations (relay decoding, loading the
+//! auth key, parsing addresses, reading JWTs) occur between these stages.
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Default)]
+pub struct Tls {
+    pub cert: bool,
+    pub key: bool,
+    pub root: bool,
+}
+
+impl Tls {
+    fn complete(self) -> bool {
+        self.cert && self.key && self.root
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Tables {
+    pub auth: bool,
+    pub connect: bool,
+    pub token: bool,
+    pub api: bool,
+    pub lan: bool,
+    pub public_root: bool,
+    pub wrapper: Tls,
+    pub client: Tls,
+    pub server: Tls,
+    pub cluster_listen: bool,
+    pub bind: bool,
+    pub web: bool,
+    pub internal: bool,
+}
+
+pub fn validate_tables(t: Tables) -> Result<(), String> {
+    if t.auth {
+        return Err("auth configuration is controlled by kixel and cannot be set".to_owned());
+    }
+    if t.connect {
+        return Err("cluster.connect is not supported by kixel".to_owned());
+    }
+    if t.token {
+        return Err("cluster.token is not supported by kixel".to_owned());
+    }
+    if t.api {
+        return Err("cluster.api is not supported by kixel".to_owned());
+    }
+    if t.lan {
+        return Err("cluster.lan is not supported by kixel".to_owned());
+    }
+    if t.public_root {
+        return Err(
+            "[listen.tls] root is not supported by kixel; public listeners are JWT-only".to_owned(),
+        );
+    }
+    if t.wrapper.cert && t.client.cert {
+        return Err("peer_cert conflicts with [connect.tls] cert; set only one".to_owned());
+    }
+    if t.wrapper.cert && t.server.cert {
+        return Err("peer_cert conflicts with [cluster.listen] cert; set only one".to_owned());
+    }
+    if t.wrapper.key && t.client.key {
+        return Err("peer_key conflicts with [connect.tls] key; set only one".to_owned());
+    }
+    if t.wrapper.key && t.server.key {
+        return Err("peer_key conflicts with [cluster.listen] key; set only one".to_owned());
+    }
+    if t.wrapper.root && t.client.root {
+        return Err("mesh_ca conflicts with [connect.tls] root; set only one".to_owned());
+    }
+    if t.wrapper.root && t.server.root {
+        return Err("mesh_ca conflicts with [cluster.listen] root; set only one".to_owned());
+    }
+    if t.cluster_listen && t.bind {
+        return Err("cluster_listen conflicts with [cluster.listen] bind; set only one".to_owned());
+    }
+    if t.web {
+        return Err("[web] is not supported by kixel".to_owned());
+    }
+    if t.internal {
+        return Err("[internal] is not supported by kixel".to_owned());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Settings {
+    pub control: bool,
+    pub control_token: bool,
+    pub peers: usize,
+    pub upstreams: usize,
+    pub revocations: usize,
+    pub auth_key: bool,
+    pub token_file: bool,
+    pub mesh: Tls,
+    pub listener: Tls,
+    pub connect_tls: bool,
+    pub stats: bool,
+    pub tier: bool,
+    pub cli_kixel: Option<bool>,
+    pub file_kixel: Option<bool>,
+    pub cli_allow: Option<bool>,
+    pub file_allow: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Plan {
+    pub control: bool,
+    pub enabled: Option<bool>,
+    pub allow_non_loopback: bool,
+}
+
+pub fn resolve(s: Settings) -> Result<Plan, String>
+    ensures {
+        elim result [
+            Ok plan ↦ (plan.control ≡ s.control)
+              × (plan.control ≡ true → (s.peers ≡ 0) × (s.upstreams ≡ 0) × (s.revocations ≡ 0)
+                × (s.auth_key ≡ false) × (s.token_file ≡ false)
+                × (s.mesh.cert ≡ false) × (s.mesh.key ≡ false) × (s.mesh.root ≡ false)
+                × (s.listener.cert ≡ false) × (s.listener.key ≡ false) × (s.listener.root ≡ false)
+                × (s.connect_tls ≡ false) × (plan.enabled ≡ None)
+                × (s.stats ≡ false) × (s.tier ≡ false))
+            | Err _ ↦ ⊤
+        ]
+    }
+{
+    if !s.control && s.control_token {
+        return Err("--control-token-file needs --control".to_owned());
+    }
+    let enabled = s.cli_kixel.or(s.file_kixel);
+    if s.control {
+        if s.peers != 0
+            || s.upstreams != 0
+            || s.revocations != 0
+            || s.auth_key
+            || s.token_file
+            || s.mesh.cert
+            || s.mesh.key
+            || s.mesh.root
+            || s.listener.cert
+            || s.listener.key
+            || s.listener.root
+            || s.connect_tls
+            || enabled.is_some()
+        {
+            return Err(
+                "--control owns peers, upstreams, credentials, mesh TLS, revocations and kixel.enabled".to_owned(),
+            );
+        }
+        if s.stats || s.tier {
+            return Err("--control owns stats and cluster.tier".to_owned());
+        }
+    }
+    Ok(Plan {
+        control: s.control,
+        enabled,
+        allow_non_loopback: s.cli_allow.unwrap_or(s.file_allow),
+    })
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Endpoint {
+    pub url: bool,
+    pub dial: bool,
+    pub accept: bool,
+    pub push: bool,
+    pub listen: bool,
+}
+
+impl Endpoint {
+    fn routes(self) -> bool {
+        self.dial || self.accept || self.push || self.listen
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Routing {
+    pub enabled: bool,
+    pub inbound: bool,
+    pub outbound: bool,
+}
+
+pub fn routing(
+    enabled: Option<bool>,
+    client_limits: bool,
+    peer_limits: bool,
+    expose: usize,
+    dial: usize,
+    upstreams: Vec<Endpoint>,
+    peers: Vec<Endpoint>,
+) -> Result<Routing, String> {
+    let mut needed = client_limits || peer_limits || expose != 0 || dial != 0;
+    let mut inbound = false;
+    let mut outbound = false;
+    for upstream in upstreams {
+        needed |= upstream.routes();
+    }
+    for peer in peers {
+        needed |= peer.routes();
+        inbound |= !peer.url;
+        outbound |= peer.url;
+    }
+    let enabled = enabled.unwrap_or(needed);
+    if needed && !enabled {
+        return Err(
+            "kixel.enabled=true is required for dial/accept/push/listen routing, TCP/UDP proxies or kixel limits".to_owned(),
+        );
+    }
+    Ok(Routing {
+        enabled,
+        inbound,
+        outbound,
+    })
+}
+
+pub fn validate_tls(
+    control: bool,
+    routing: Routing,
+    cert: bool,
+    key: bool,
+    generate: bool,
+    client: Tls,
+    bind: bool,
+    server: Tls,
+) -> Result<(), String> {
+    if !(cert && key) && !generate {
+        return Err(
+            "public listener needs [listen.tls] cert/key, [listen.tls] generate, or --listen-cert and --listen-key".to_owned(),
+        );
+    }
+    if routing.outbound && !client.complete() {
+        return Err(
+            "local peers need --mesh-ca, --peer-cert, and --peer-key for [connect.tls] mTLS".to_owned(),
+        );
+    }
+    if routing.inbound && !bind {
+        return Err("inbound-only peers need --cluster-listen".to_owned());
+    }
+    if !control && bind && !server.complete() {
+        return Err("--cluster-listen needs --mesh-ca, --peer-cert, and --peer-key".to_owned());
+    }
+    Ok(())
+}
+
+/// Hashes arrive normalized by kixel_hash, sorted and unique within a peer.
+#[derive(Drop)]
+pub struct Peers {
+    ids: BTreeSet<String>,
+    hashes: BTreeSet<String>,
+    revoked: BTreeSet<String>,
+}
+
+#[derive(Drop)]
+pub enum Pins {
+    Unpinned,
+    Revoked,
+    Require(Vec<String>),
+}
+
+impl Peers {
+    pub fn new(revoked: Vec<String>) -> Self {
+        let mut set = BTreeSet::new();
+        for hash in revoked {
+            set.insert(hash);
+        }
+        Peers {
+            ids: BTreeSet::new(),
+            hashes: BTreeSet::new(),
+            revoked: set,
+        }
+    }
+
+    pub fn register(&mut self, hashes: Vec<String>) -> Result<Pins, String> {
+        if hashes.is_empty() {
+            return Ok(Pins::Unpinned);
+        }
+        let mut pins = Vec::new();
+        for hash in hashes {
+            if !self.hashes.insert(hash.clone()) {
+                return Err(hash);
+            }
+            if !self.revoked.contains(&hash) {
+                pins.push(hash);
+            }
+        }
+        if pins.is_empty() {
+            Ok(Pins::Revoked)
+        } else {
+            Ok(Pins::Require(pins))
+        }
+    }
+
+    pub fn identify(
+        &mut self,
+        id: Option<String>,
+        url: Option<String>,
+        first: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let Some(id) = id.or(url).or(first) else {
+            return Ok(None);
+        };
+        if !self.ids.insert(id.clone()) {
+            return Err(id);
+        }
+        Ok(Some(id))
+    }
+}
+
+pub fn peer_url(url: Option<&str>, hashes: usize) -> Result<Option<&str>, String> {
+    match url {
+        Some("") => Err("peer URL cannot be empty".to_owned()),
+        None if hashes == 0 => Err(
+            "inbound-only peers need at least one cert_hashes entry".to_owned(),
+        ),
+        _ => Ok(url),
+    }
+}
+
+pub fn upstream_url(url: Option<&str>) -> Result<&str, String> {
+    match url {
+        None | Some("") => Err("upstream URL cannot be empty".to_owned()),
+        Some(value) => Ok(value),
+    }
+}
+
+pub fn peer_credentials(token: bool) -> Result<(), String> {
+    if token {
+        Err("local peers use [connect.tls] mTLS and cannot use a JWT token".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+/// Preserve the hash core's error distinction after Unicode whitespace trimming.
+pub fn normalize_hash(hash: &str) -> Result<Vec<u8>, String> {
+    match kixel_hash::normalize_hash(hash.trim().as_bytes()) {
+        Ok(bytes) => Ok(bytes),
+        Err(kixel_hash::HashError::Separators) => Err(
+            "certificate hash separators must delimit hexadecimal bytes".to_owned(),
+        ),
+        Err(kixel_hash::HashError::Digest) => Err(
+            "certificate hash must be 64 hexadecimal SHA-256 characters".to_owned(),
+        ),
+    }
+}

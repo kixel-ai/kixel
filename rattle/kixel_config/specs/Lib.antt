@@ -1,0 +1,29 @@
+from Rattle.core.specs.Sequences.Search use starts_with
+from Rattle.core.specs.Traits.Cmp use list_eq
+from Rattle.kixel_config.types use cli-CONTROL, cli-TOKEN
+from RattleGenerated.Prelude use Bool, List, [], eqb, false, ℕ, ◌||◌, ◌∷◌
+
+abbrev pub Text : Type 0
+Text = List ℕ
+
+abbrev pub contains : List Text → Text → Bool
+contains [] _ = false
+contains (arg ∷ rest) prefix = starts_with eqb arg prefix || contains rest prefix
+
+abbrev pub token : List Text → Bool
+token args = contains args cli-TOKEN
+
+abbrev pub control : List Text → Bool
+control args = contains args cli-CONTROL
+
+abbrev pub has_jwt : List Text → Bool
+has_jwt [] = false
+has_jwt (name ∷ rest) = list_eq eqb name [ 106, 119, 116 ] || has_jwt rest
+
+abbrev pub tls : Text → Bool
+tls s =
+    list_eq eqb s [ 104, 116, 116, 112, 115 ]
+    || list_eq eqb s [ 109, 111, 113, 116 ]
+    || list_eq eqb s [ 109, 111, 113, 108 ]
+    || list_eq eqb s [ 119, 115, 115 ]
+    || list_eq eqb s [ 116, 108, 115 ]

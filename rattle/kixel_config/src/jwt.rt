@@ -1,0 +1,76 @@
+//! Extract the second JWT segment. Its JSON schema belongs to moq_auth::Claims.
+//! Report byte offsets relative to that segment, as base64's URL_SAFE_NO_PAD does.
+
+#[derive(Clone, Copy)]
+pub enum JwtError {
+    Missing,
+    InvalidByte(usize, u8),
+    Length(usize),
+    Padding,
+    LastSymbol(usize, u8, u8),
+}
+
+fn digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode(payload: &[u8]) -> Result<Vec<u8>, JwtError> {
+    let len = payload.len();
+    // A stray invalid trailing byte takes precedence over an earlier error.
+    if len > 0 && len % 4 == 1 {
+        let last = payload[len - 1];
+        if last != b'=' && digit(last).is_none() {
+            return Err(JwtError::InvalidByte(len - 1, last));
+        }
+    }
+    let mut out = Vec::new();
+    let mut previous = 0u8;
+    for (index, &byte) in payload.iter().enumerate() {
+        let Some(value) = digit(byte) else {
+            if byte == b'='
+                && index % 4 >= 2
+                && (len == index.saturating_add(1)
+                    || (index % 4 == 2
+                        && len == index.saturating_add(2)
+                        && payload.last() == Some(&b'=')))
+            {
+                return Err(JwtError::Padding);
+            }
+            return Err(JwtError::InvalidByte(index, byte));
+        };
+        match index % 4 {
+            1 => out.push((previous << 2) | (value >> 4)),
+            2 => out.push((previous << 4) | (value >> 2)),
+            3 => out.push((previous << 6) | value),
+            _ => {}
+        }
+        previous = value;
+    }
+    if len % 4 == 1 {
+        return Err(JwtError::Length(len));
+    }
+    if len > 0 && ((len % 4 == 2 && previous & 15 != 0) || (len % 4 == 3 && previous & 3 != 0)) {
+        return Err(JwtError::LastSymbol(len - 1, payload[len - 1], previous));
+    }
+    Ok(out)
+}
+
+pub fn token_payload(token: &str) -> Result<Vec<u8>, JwtError> {
+    let (_, rest) = token.split_once('.').ok_or(JwtError::Missing)?;
+    let payload = match rest.split_once('.') {
+        Some((payload, _)) => payload,
+        None => rest,
+    };
+    decode(payload.as_bytes())
+}
+
+pub fn needs_overlap(root: &str, path: &str) -> bool {
+    !root.is_empty() && !path.is_empty()
+}
