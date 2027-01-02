@@ -181,3 +181,55 @@ fn upstream_token_root_is_checked_against_the_url_without_being_doubled() {
         "mismatched roots refuse startup"
     );
 }
+
+#[tokio::test]
+async fn live_node_preserves_each_jwt_cap_and_refuses_conflicting_tokens() {
+    let fixture = super::Fixture::new();
+    let node = super::start_node(crate::test::resolve(fixture.cli("edge"))).await;
+    let claims = Claims::default()
+        .with_root("tenant")
+        .with_publish([Prefix::all()])
+        .with_subscribe([Prefix::all()])
+        .with_push([Prefix::all()])
+        .with_listen([Prefix::all()]);
+    let request = |claims: &Claims| {
+        let mut request = node.auth.request(Transport::Embedded, "/tenant");
+        let jwt = fixture.signing.sign(claims).unwrap();
+        request.token = Some(Token::new(Token::OUT_OF_BAND, jwt));
+        request
+    };
+
+    // This embedded transport has no pacer. Only the capped credentials
+    // should reach the relay's specific "cannot enforce" refusal.
+    let lease = node.auth.admit(request(&claims)).await.unwrap();
+    let grant = lease.granted();
+    assert_eq!(grant.link, None);
+    assert!(grant.dial.is_empty() && grant.accept.is_empty());
+    assert!(grant.push.is_empty() && grant.listen.is_empty());
+    drop(lease);
+    for capped in [
+        claims
+            .clone()
+            .with_publish_rate(moq_auth::Rate::from_bps(8000).unwrap()),
+        claims
+            .clone()
+            .with_subscribe_rate(moq_auth::Rate::from_bps(16000).unwrap()),
+    ] {
+        assert!(matches!(
+            node.auth.admit(request(&capped)).await,
+            Err(moq_relay::auth::Error::Unenforced { .. })
+        ));
+    }
+
+    let other = fixture
+        .signing
+        .sign(&claims.clone().with_root("tenant/cam"))
+        .unwrap();
+    let mut conflict = request(&claims);
+    conflict.query = Some(format!("%6awt={other}"));
+    assert!(matches!(
+        node.auth.admit(conflict).await,
+        Err(moq_relay::auth::Error::Refused(_))
+    ));
+    super::stop_node(node).await;
+}

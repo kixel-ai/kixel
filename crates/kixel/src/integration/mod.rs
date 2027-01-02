@@ -220,6 +220,7 @@ impl Fixture {
 }
 
 struct RunningNode {
+    auth: moq_relay::auth::Auth,
     bound: Vec<std::net::SocketAddr>,
     origin: moq_net::origin::Producer,
     public: std::net::SocketAddr,
@@ -237,6 +238,7 @@ async fn start_node(config: crate::NodeConfig) -> RunningNode {
         .await
         .expect("load kixel relay");
     let ready = relay.ready();
+    let auth = relay.auth().clone();
     let origin = relay.cluster().origin.clone();
     let public = relay.quic_addr().expect("public listener");
     let cluster = relay.cluster_addr().expect("cluster listener");
@@ -255,6 +257,7 @@ async fn start_node(config: crate::NodeConfig) -> RunningNode {
     let relay_task = tokio::spawn(crate::run_node(relay, config.policy, proxies));
     ready.wait().await.expect("relay ready");
     RunningNode {
+        auth,
         origin,
         public,
         cluster,
@@ -269,6 +272,7 @@ async fn start_node(config: crate::NodeConfig) -> RunningNode {
 }
 
 async fn stop_node(node: RunningNode) {
+    drop(node.auth);
     node.trigger.start();
     node.relay
         .await

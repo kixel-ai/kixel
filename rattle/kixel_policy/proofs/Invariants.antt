@@ -1,0 +1,33 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+use Rattle.kixel_policy.crate.given as given
+from Rattle.kixel_policy.specs use Events, NoJwt, Unrevoked, listed
+from Rattle.kixel_policy.types use engine-Action as Action
+from Rattle.std.specs.Collections.BTree use Each
+from RattleGenerated.Prelude use List, false, ℕ, ◌++◌, ◌≡◌
+
+abbrev pub engine-clear {𝓁} : given.engine-clear-given {𝓁, _}
+engine-clear = record {
+  chain = λ now.
+      let allowed = Unrevoked now.rules.now in
+      Each allowed now.chain-iterator → Each allowed now.cert.now.chain;
+}
+
+abbrev pub engine-action {𝓁} : given.engine-action-given {𝓁, _}
+engine-action = record {
+  peers = λ now. listed now.rules.now.peers now.lease.now ≡ listed now.peers-iterator now.lease.now;
+}
+
+abbrev pub engine-replace_rules {𝓁} : given.engine-replace_rules-given {𝓁, _}
+engine-replace_rules = record {
+  leases = λ now.
+      let All = Events now.rules now.now in
+      (tail : List (ℕ × Action))
+      → All now.leases-iterator tail
+      → All now.args.engine.old.active (now.events ++ tail);
+}
+
+abbrev pub client-query_jwts {𝓁} : given.client-query_jwts-given {𝓁, _}
+client-query_jwts = record {
+  fields = λ now. now.query.present ≡ false → NoJwt now.fields-iterator → NoJwt now.args.fields;
+}
