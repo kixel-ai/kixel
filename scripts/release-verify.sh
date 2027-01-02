@@ -11,6 +11,23 @@ die() {
     exit 1
 }
 
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum -- "$1"
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 -- "$1"
+    else
+        die "neither sha256sum nor shasum is available"
+    fi
+}
+
+is_sha256_hex() {
+    case "$1" in
+        *[!0123456789abcdef]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 64 ]
+}
+
 [ "$#" -eq 2 ] || die "usage: $0 DIST PUBLIC_KEYS_PEM"
 
 dist=$1
@@ -21,10 +38,14 @@ public_keys=$2
 [ -s "$public_keys" ] || die "public key file is missing or empty: $public_keys"
 
 temporary_key=$(mktemp)
+listed_files=$(mktemp)
 cleanup() {
-    rm -f "$temporary_key"
+    rm -f "$temporary_key" "$listed_files"
 }
 trap cleanup EXIT HUP INT TERM
+
+cr=$(printf '\r')
+tab=$(printf '\t')
 
 # Every listed key must be usable, so a typo in one cannot hide behind a match
 # on another.
@@ -32,6 +53,7 @@ count=0
 inside=
 verified=
 while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%"$cr"}
     case $line in
         '-----BEGIN PUBLIC KEY-----')
             [ -z "$inside" ] || die "public key $count has no END line"
@@ -62,4 +84,44 @@ done < "$public_keys"
 [ -z "$inside" ] || die "public key $count is truncated"
 [ "$count" -gt 0 ] || die "no public key in $public_keys"
 [ -n "$verified" ] || die "SHA256SUMS is not signed by any of the $count key(s) in $public_keys"
-echo "release verification: SHA256SUMS is signed by key $verified of $count in $public_keys"
+
+verified_files=0
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        *'  '*)
+            digest=${line%%'  '*}
+            filename=${line#*'  '}
+            ;;
+        *)
+            die "malformed SHA256SUMS line: $line"
+            ;;
+    esac
+    case "$filename" in
+        ''|.|..|*/*|*' '*|*"$tab"*|*"$cr"*)
+            die "invalid filename in SHA256SUMS: $filename"
+            ;;
+    esac
+    is_sha256_hex "$digest" || die "invalid SHA-256 digest in SHA256SUMS for $filename"
+    if grep -qxF -- "$filename" "$listed_files"; then
+        die "duplicate entry in SHA256SUMS: $filename"
+    fi
+    printf '%s\n' "$filename" >> "$listed_files"
+
+    [ -f "$dist/$filename" ] || die "listed archive is missing: $filename"
+    actual_line=$(sha256 "$dist/$filename")
+    actual=${actual_line%% *}
+    is_sha256_hex "$actual" || die "invalid SHA-256 output for $filename"
+    [ "$actual" = "$digest" ] || die "checksum mismatch for $filename"
+    verified_files=$((verified_files + 1))
+done < "$dist/SHA256SUMS"
+
+[ "$verified_files" -gt 0 ] || die "SHA256SUMS contains no entries"
+
+for path in "$dist"/*.tar.gz; do
+    [ -e "$path" ] || [ -L "$path" ] || continue
+    [ -f "$path" ] || die "release archive is not a regular file: $(basename -- "$path")"
+    name=$(basename -- "$path")
+    grep -qxF -- "$name" "$listed_files" || die "unlisted release archive in $dist: $name"
+done
+
+echo "release verification: SHA256SUMS is signed by key $verified of $count in $public_keys ($verified_files archive(s) verified)"

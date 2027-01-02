@@ -10,33 +10,68 @@ let
   # Match anywhere, so that an alias such as //nix/store is caught too.
   outsideStore = path: !lib.hasInfix "${builtins.storeDir}/" path;
 
-  # `settings` is rendered into the world-readable store, so its secrets must
-  # stay in files that are not. `auth_key` may be symmetric, which can also sign.
-  # `tokens` holds credentials inline: no value fits.
-  secretNames = [ "auth_key" "key" "peer_key" "secret" "token" "token_file" "tokens" ];
+  # `settings` is rendered into the world-readable store, so path-valued secrets
+  # must stay in files outside it, and inline credential fields (`token`,
+  # `tokens`) are never allowed there.
+  pathSecretNames = [ "auth_key" "key" "peer_key" "secret" "token_file" ];
+  neverInlineNames = [ "token" "tokens" ];
+
   exposedSecrets = path: value:
-    if lib.isList value then lib.concatMap (exposedSecrets path) value
+    if path != [ ] && lib.elem (lib.last path) neverInlineNames then [ ]
+    else if lib.isList value then lib.concatMap (exposedSecrets path) value
     else if lib.isAttrs value && !lib.isDerivation value then
       lib.concatLists (lib.mapAttrsToList (name: exposedSecrets (path ++ [ name ])) value)
     else
       lib.optional
-        (lib.elem (lib.last path) secretNames
+        (path != [ ]
+          && lib.elem (lib.last path) pathSecretNames
           && !(lib.isString value && lib.hasPrefix "/" value && outsideStore value))
         (lib.concatStringsSep "." path);
   exposed = lib.unique (exposedSecrets [ ] cfg.settings);
 
+  inlineSecrets = path: value:
+    if path != [ ] && lib.elem (lib.last path) neverInlineNames then
+      [ (lib.concatStringsSep "." path) ]
+    else if lib.isList value then lib.concatMap (inlineSecrets path) value
+    else if lib.isAttrs value && !lib.isDerivation value then
+      lib.concatLists (lib.mapAttrsToList (name: inlineSecrets (path ++ [ name ])) value)
+    else [ ];
+  inline = lib.unique (inlineSecrets [ ] cfg.settings);
+
+  # Reject URLs carrying userinfo (`://...@`) or a `jwt` query parameter
+  # (including percent-encoded forms like `%6Awt`) before they reach the
+  # world-readable store or systemd unit.
+  hasUrlUserinfo = value:
+    builtins.match ".*[A-Za-z][A-Za-z0-9+.-]*://[^/?# \t\r\n]*@.*" value != null;
+  hasUrlJwt = value:
+    builtins.match ".*[A-Za-z][A-Za-z0-9+.-]*://[^#]*\\?([^#]*&)?([jJ]|%[46][aA])([wW]|%[57]7)([tT]|%[57]4)([=&#, \t\r\n].*)?" value != null;
+  hasUrlCredentials = value:
+    lib.isString value && (hasUrlUserinfo value || hasUrlJwt value);
+
+  credentialUrls = path: value:
+    if lib.isList value then lib.concatMap (credentialUrls path) value
+    else if lib.isAttrs value && !lib.isDerivation value then
+      lib.concatLists (lib.mapAttrsToList (name: credentialUrls (path ++ [ name ])) value)
+    else
+      lib.optional (hasUrlCredentials value) (lib.concatStringsSep "." path);
+  urlCredentials = lib.unique (credentialUrls [ ] cfg.settings);
+
   configFile =
     if cfg.settings != { } then toml.generate "kixel.toml" cfg.settings else cfg.configFile;
 
-  command = utils.escapeSystemdExecArgs (
-    [ "${cfg.package}/bin/kixel" ]
-    ++ lib.optionals (configFile != null) [ "--config" configFile ]
-    ++ lib.optionals (cfg.control != null) [ "--control" cfg.control ]
+  # Escape user and Nix values for systemd while leaving the `%d` credentials
+  # directory specifier unescaped for systemd to expand at runtime.
+  command = lib.concatStringsSep " " (
+    map utils.escapeSystemdExecArg (
+      [ "${cfg.package}/bin/kixel" ]
+      ++ lib.optionals (configFile != null) [ "--config" configFile ]
+      ++ lib.optionals (cfg.control != null) [ "--control" cfg.control ]
+    )
     ++ lib.optionals (cfg.controlTokenFile != null) [
       "--control-token-file"
-      "/run/credentials/kixel.service/control-token"
+      "%d/control-token"
     ]
-    ++ cfg.extraArgs
+    ++ map utils.escapeSystemdExecArg cfg.extraArgs
   );
 
   # These are strings on purpose. Nix path values are copied into the store.
@@ -116,8 +151,12 @@ in
     ]) [ "configFile" "controlTokenFile" "environmentFile" ] ++ [
       { assertion = cfg.configFile == null || cfg.settings == { }; message = "services.kixel.configFile and services.kixel.settings are mutually exclusive"; }
       { assertion = cfg.controlTokenFile == null || cfg.control != null; message = "services.kixel.controlTokenFile requires services.kixel.control"; }
+      { assertion = cfg.control == null || !hasUrlCredentials cfg.control; message = "services.kixel.control must not contain URL credentials (userinfo or jwt query parameter)"; }
       { assertion = lib.all outsideStore cfg.extraArgs; message = "services.kixel.extraArgs must not name files in the world-readable Nix store"; }
+      { assertion = lib.all (arg: !hasUrlCredentials arg) cfg.extraArgs; message = "services.kixel.extraArgs must not contain URL credentials (userinfo or jwt query parameter)"; }
       { assertion = exposed == [ ]; message = "services.kixel.settings must name secrets by absolute path outside the Nix store: ${lib.concatStringsSep ", " exposed}"; }
+      { assertion = inline == [ ]; message = "services.kixel.settings must not set inline credential fields: ${lib.concatStringsSep ", " inline}"; }
+      { assertion = urlCredentials == [ ]; message = "services.kixel.settings must not contain URL credentials (userinfo or jwt query parameter): ${lib.concatStringsSep ", " urlCredentials}"; }
     ];
 
     users.groups.kixel = {};

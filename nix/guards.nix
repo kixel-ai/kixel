@@ -31,7 +31,7 @@ let
   files = [ "configFile" "controlTokenFile" "environmentFile" ];
   each = names: case: lib.listToAttrs (map case names);
 
-  # Every place the configuration names a secret, or `tokens`, holds one.
+  # Every place the configuration names a path-valued secret.
   secrets = {
     "auth_key" = value: { auth_key = value; };
     "peer_key" = value: { peer_key = value; };
@@ -40,7 +40,6 @@ let
     "listen.lb.forward.key" = value: { listen.lb.forward.key = value; };
     "listen.reset.secret" = value: { listen.reset.secret = value; };
     "cluster.listen.key" = value: { cluster.listen.key = value; };
-    "cluster.token" = value: { cluster.token = value; };
     "connect.tls.key" = value: { connect.tls.key = value; };
     "upstream.token_file" = value: { upstream = [ { url = "https://a"; } { token_file = value; } ]; };
     "peer.token_file" = value: { peer = [ { token_file = value; } ]; };
@@ -53,16 +52,52 @@ let
     inline = "-----BEGIN PRIVATE KEY-----";
   };
 
+  # Inline token fields are rejected even when they look like absolute paths.
+  inlineFields = {
+    "token" = value: { token = value; };
+    "cluster.token" = value: { cluster.token = value; };
+    "connect.tokens" = value: { connect.tokens = [ value ]; };
+  };
+  inlineValues = {
+    inline = "header.payload.signature";
+    leading-slash = "/secret";
+    secret-path = secret;
+  };
+
+  badUrls = {
+    userinfo = "https://user:pass@relay.example/root";
+    userinfo-user-only = "moqt://user@relay.example/root";
+    userinfo-password-only = "https://:pass@relay.example/root";
+    jwt-query = "https://relay.example/root?jwt=dummy-token";
+    jwt-second-param = "https://relay.example/root?a=1&jwt=dummy-token";
+    jwt-empty = "https://relay.example/root?a=1&jwt";
+    jwt-encoded-upper = "https://relay.example/root?%6Awt=dummy-token";
+    jwt-encoded-all = "https://relay.example/root?a=1&%6a%77%74=dummy-token";
+    jwt-encoded-mid = "https://relay.example/root?j%77t=dummy-token";
+    jwt-encoded-end = "https://relay.example/root?jw%74=dummy-token";
+  };
+
   cases = {
     valid-settings = {
       settings = {
-        inherit control;
+        control = "https://control.example.com/v1/projects/a%20project/sites/s/nodes/n";
         controlTokenFile = secret;
         environmentFile = secret;
-        # Certificates are public and may live in the store.
-        settings = lib.foldl' lib.recursiveUpdate { listen.tls.cert = stored; }
-          (map (set: set secret) (lib.attrValues secrets));
-        extraArgs = [ "--allow-non-loopback" ];
+        # Certificates are public and may live in the store. Non-credential `@`
+        # in paths/queries and non-`jwt` parameter names remain accepted.
+        settings = lib.foldl' lib.recursiveUpdate {
+          listen.tls.cert = stored;
+          upstream = [
+            "https://relay.example/users/alice@example.com?x=jwt&jwt2=1&%256Awt=1&%6awt%3D=1"
+          ];
+          peer = [
+            { url = "moql://peer.example/path?email=a@b#jwt=ignored"; }
+          ];
+        } (map (set: set secret) (lib.attrValues secrets));
+        extraArgs = [
+          "--allow-non-loopback"
+          "--peer=https://peer.example/a%20b?x=jwt&jwt2=1,cert=00"
+        ];
       };
       expected = [ ];
     };
@@ -82,10 +117,6 @@ let
       settings = { extraArgs = [ "--peer-key=${stored}" ]; };
       expected = [ "services.kixel.extraArgs must not name files in the world-readable Nix store" ];
     };
-    inline-tokens = {
-      settings = { settings.connect.tokens = [ "header.payload.signature" ]; };
-      expected = [ "services.kixel.settings must name secrets by absolute path outside the Nix store: connect.tokens" ];
-    };
   } // each files (name: lib.nameValuePair "relative-${name}" {
     settings = { inherit control; ${name} = "secret"; };
     expected = [ "services.kixel.${name} must be an absolute path" ];
@@ -98,12 +129,37 @@ let
   }) // lib.concatMapAttrs (name: set: lib.mapAttrs' (kind: value: lib.nameValuePair "${kind}-${name}" {
     settings = { settings = set value; };
     expected = [ "services.kixel.settings must name secrets by absolute path outside the Nix store: ${name}" ];
-  }) exposures) secrets;
+  }) exposures) secrets
+  // lib.concatMapAttrs (name: set: lib.mapAttrs' (kind: value: lib.nameValuePair "inline-${kind}-${name}" {
+    settings = { settings = set value; };
+    expected = [ "services.kixel.settings must not set inline credential fields: ${name}" ];
+  }) inlineValues) inlineFields
+  // lib.mapAttrs' (kind: url: lib.nameValuePair "control-url-${kind}" {
+    settings = { control = url; };
+    expected = [ "services.kixel.control must not contain URL credentials (userinfo or jwt query parameter)" ];
+  }) badUrls
+  // lib.mapAttrs' (kind: url: lib.nameValuePair "extraArgs-url-${kind}" {
+    settings = { extraArgs = [ "--peer=${url},cert=00" ]; };
+    expected = [ "services.kixel.extraArgs must not contain URL credentials (userinfo or jwt query parameter)" ];
+  }) badUrls
+  // lib.mapAttrs' (kind: url: lib.nameValuePair "settings-list-url-${kind}" {
+    settings = { settings.upstream = [ url ]; };
+    expected = [ "services.kixel.settings must not contain URL credentials (userinfo or jwt query parameter): upstream" ];
+  }) badUrls
+  // lib.mapAttrs' (kind: url: lib.nameValuePair "settings-attr-url-${kind}" {
+    settings = { settings.peer = [ { inherit url; } ]; };
+    expected = [ "services.kixel.settings must not contain URL credentials (userinfo or jwt query parameter): peer.url" ];
+  }) badUrls;
 
   mismatches = lib.filterAttrs (_: case: case.actual != case.expected)
     (lib.mapAttrs (_: case: { inherit (case) expected; actual = failures case.settings; }) cases);
 
   valid = (evaluate cases.valid-settings.settings).systemd.services.kixel.serviceConfig;
+  withoutControl = (evaluate cases.valid-file.settings).systemd.services.kixel.serviceConfig;
+  escapedCredential = (evaluate {
+    inherit control;
+    controlTokenFile = "/run/secrets/a%20b%token";
+  }).systemd.services.kixel.serviceConfig;
   builds = settings: (builtins.tryEval (nixpkgs.lib.nixosSystem {
     modules = [
       module
@@ -124,6 +180,17 @@ assert lib.assertMsg (lib.all (name: !(builtins.tryEval (failures { inherit cont
   "services.kixel file options must refuse Nix path values";
 assert lib.assertMsg (valid.LoadCredential == [ "control-token:${secret}" ] && !builtins.hasContext (toString valid.LoadCredential))
   "services.kixel.controlTokenFile must reach systemd as a bare path";
+assert lib.assertMsg (escapedCredential.LoadCredential == [ "control-token:/run/secrets/a%%20b%%token" ])
+  "services.kixel.controlTokenFile must escape % as %% in LoadCredential";
+assert lib.assertMsg (lib.hasInfix "--control-token-file %d/control-token" valid.ExecStart
+  && !lib.hasInfix "/run/credentials/" valid.ExecStart
+  && lib.hasInfix "a%%20project" valid.ExecStart
+  && lib.hasInfix "a%%20b" valid.ExecStart)
+  "services.kixel ExecStart must use unescaped %d/control-token while escaping % in user arguments";
+assert lib.assertMsg (lib.elem "AF_NETLINK" valid.RestrictAddressFamilies)
+  "services.kixel must include AF_NETLINK when control is configured";
+assert lib.assertMsg (!(lib.elem "AF_NETLINK" withoutControl.RestrictAddressFamilies))
+  "services.kixel must exclude AF_NETLINK when control is not configured";
 assert lib.assertMsg (builds { controlTokenFile = secret; } && !builds { controlTokenFile = stored; })
   "a failed services.kixel guard must stop the system build";
 

@@ -51,9 +51,7 @@ jobs:
       - name: Check binary version against release tag
         run: |
           binary="target/${{ matrix.target }}/release/kixel"
-          version="${RELEASE_TAG#v}"
-          version="${version%%-*}"
-          test "$("$binary" --version)" = "kixel ${version}"
+          test "$("$binary" --version)" = "kixel ${RELEASE_TAG#v}"
       - name: Package binary
         run: |
           mkdir -p package
@@ -85,6 +83,26 @@ jobs:
           pattern: kixel-*
           merge-multiple: true
           path: dist
+      - name: Verify all target archives are present
+        run: |
+          expected=$(printf 'kixel-%s-%s.tar.gz\n' \
+            "${RELEASE_TAG}" linux-aarch64 \
+            "${RELEASE_TAG}" linux-x86_64 \
+            "${RELEASE_TAG}" macos-aarch64)
+          actual=$(
+            for path in dist/*.tar.gz; do
+              test -s "$path" || {
+                echo "missing or empty release archive: $path" >&2
+                exit 1
+              }
+              basename -- "$path"
+            done | LC_ALL=C sort
+          )
+          test "$actual" = "$expected" || {
+            echo "unexpected release archives in dist/:" >&2
+            printf 'expected:\n%s\nactual:\n%s\n' "$expected" "$actual" >&2
+            exit 1
+          }
       - name: Generate and sign release checksums
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
@@ -104,44 +122,55 @@ jobs:
           mkdir -p image/amd64 image/arm64
           tar -xzf "dist/kixel-${RELEASE_TAG}-linux-x86_64.tar.gz" -C image/amd64
           tar -xzf "dist/kixel-${RELEASE_TAG}-linux-aarch64.tar.gz" -C image/arm64
-          version="${RELEASE_TAG#v}"
-          version="${version%%-*}"
-          test "$(image/amd64/kixel --version)" = "kixel ${version}"
-          cat > Dockerfile <<'EOF'
+          test "$(image/amd64/kixel --version)" = "kixel ${RELEASE_TAG#v}"
+          cat > image/Dockerfile <<'EOF'
           FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
           ARG TARGETARCH
-          COPY image/${TARGETARCH}/kixel /kixel
+          COPY ${TARGETARCH}/kixel /kixel
+          COPY ${TARGETARCH}/LICENSE-MIT ${TARGETARCH}/LICENSE-APACHE /usr/share/licenses/kixel/
           ENTRYPOINT ["/kixel"]
           EOF
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - name: Smoke-test OCI image
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --file image/Dockerfile \
+            --tag "kixel-smoke:${RELEASE_TAG}" \
+            --load image
+          test "$(docker run --rm --platform linux/amd64 "kixel-smoke:${RELEASE_TAG}" --version)" = "kixel ${RELEASE_TAG#v}"
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          options=(--draft)
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "${RELEASE_TAG}" dist/*.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig \
+            --repo "$GITHUB_REPOSITORY" \
+            --generate-notes \
+            "${options[@]}"
       - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and publish OCI image
+      - name: Publish OCI image
         run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --tag "kixel-smoke:${RELEASE_TAG}" \
-            --load .
-          version="${RELEASE_TAG#v}"
-          version="${version%%-*}"
-          test "$(docker run --rm --platform linux/amd64 "kixel-smoke:${RELEASE_TAG}" --version)" = "kixel ${version}"
           tags=(--tag "ghcr.io/kixel-ai/kixel:${RELEASE_TAG}")
           if [[ "${RELEASE_TAG}" != *-* ]]; then
             tags+=(--tag ghcr.io/kixel-ai/kixel:latest)
           fi
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
+            --file image/Dockerfile \
             "${tags[@]}" \
-            --push .
-      - name: Create GitHub release
+            --push image
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          options=()
-          if [[ "${RELEASE_TAG}" == *-* ]]; then
-            options+=(--prerelease)
-          fi
-          gh release create "${RELEASE_TAG}" dist/*.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig --repo "$GITHUB_REPOSITORY" --generate-notes "${options[@]}"
+          gh release edit "${RELEASE_TAG}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft=false

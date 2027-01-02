@@ -8,12 +8,19 @@ die() {
 
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1"
+        sha256sum -- "$1"
     elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1"
+        shasum -a 256 -- "$1"
     else
         die "neither sha256sum nor shasum is available"
     fi
+}
+
+is_sha256_hex() {
+    case "$1" in
+        *[!0123456789abcdef]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 64 ]
 }
 
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
@@ -29,14 +36,14 @@ public_key=${3-}
 
 # Keep the key type explicit so a misconfigured secret cannot silently produce
 # a release signed by a different algorithm.
-if ! openssl ec -in "$key" -text -noout 2>/dev/null | grep -q 'ASN1 OID: prime256v1'; then
+if ! openssl pkey -in "$key" -text -noout 2>/dev/null | grep -q 'ASN1 OID: prime256v1'; then
     die "release signing key is not a P-256 EC key"
 fi
 
 files=$(
     for path in "$dist"/*.tar.gz; do
         [ -f "$path" ] || continue
-        basename "$path"
+        basename -- "$path"
     done | LC_ALL=C sort
 )
 [ -n "$files" ] || die "no .tar.gz release assets found in $dist"
@@ -46,9 +53,7 @@ signature="$dist/SHA256SUMS.sig"
 printf '%s\n' "$files" | while IFS= read -r filename; do
     hash_line=$(sha256 "$dist/$filename")
     digest=${hash_line%% *}
-    case "$digest" in
-        ''|*[!0123456789abcdefABCDEF]*) die "invalid SHA-256 output for $filename" ;;
-    esac
+    is_sha256_hex "$digest" || die "invalid SHA-256 output for $filename"
     printf '%s  %s\n' "$digest" "$filename"
 done > "$sums"
 

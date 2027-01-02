@@ -8,24 +8,8 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-sha256() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1"
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1"
-    else
-        echo "release signing: neither sha256sum nor shasum is available" >&2
-        exit 1
-    fi
-}
-
-verify_checksums() {
-    while IFS='  ' read -r expected filename; do
-        actual_line=$(sha256 "$dist/$filename")
-        actual=${actual_line%% *}
-        [ "$actual" = "$expected" ] || return 1
-    done < "$dist/SHA256SUMS"
-}
+sign="$root/scripts/release-sign.sh"
+verify="$root/scripts/release-verify.sh"
 
 dist="$tmp/dist"
 mkdir -p "$dist"
@@ -34,7 +18,7 @@ printf '%s\n' second > "$dist/kixel-v0.0.0-linux-x86_64.tar.gz"
 printf '%s\n' third > "$dist/kixel-v0.0.0-macos-aarch64.tar.gz"
 
 openssl ecparam -name prime256v1 -genkey -noout -out "$tmp/key.pem"
-"$root/scripts/release-sign.sh" "$dist" "$tmp/key.pem" "$tmp/public.pem"
+"$sign" "$dist" "$tmp/key.pem" "$tmp/public.pem"
 
 expected=$(cat <<'EOF'
 kixel-v0.0.0-linux-aarch64.tar.gz
@@ -42,18 +26,37 @@ kixel-v0.0.0-linux-x86_64.tar.gz
 kixel-v0.0.0-macos-aarch64.tar.gz
 EOF
 )
-actual=$(awk '{ print $2 }' "$dist/SHA256SUMS")
+actual=$(
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            *'  '*)
+                digest=${line%%'  '*}
+                filename=${line#*'  '}
+                ;;
+            *)
+                echo "release signing: unexpected SHA256SUMS line format: $line" >&2
+                exit 1
+                ;;
+        esac
+        case "$digest" in
+            *[!0123456789abcdef]*)
+                echo "release signing: non-lowercase-hex digest in SHA256SUMS: $digest" >&2
+                exit 1
+                ;;
+        esac
+        [ "${#digest}" -eq 64 ] || {
+            echo "release signing: digest length is not 64: $digest" >&2
+            exit 1
+        }
+        printf '%s\n' "$filename"
+    done < "$dist/SHA256SUMS"
+)
 [ "$actual" = "$expected" ] || {
     echo "release signing: checksum asset order is not deterministic" >&2
     exit 1
 }
 
-openssl dgst -sha256 -verify "$tmp/public.pem" \
-    -signature "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS" >/dev/null
-verify_checksums
-
 keys="$tmp/keys.pem"
-verify="$root/scripts/release-verify.sh"
 
 # refuse NAME DIAGNOSTIC [DIST [PUBLIC_KEYS]]
 refuse() {
@@ -61,10 +64,30 @@ refuse() {
         echo "release signing: $1 unexpectedly verified" >&2
         exit 1
     fi
-    grep -q "$2" "$tmp/refusal" || {
+    grep -qF "$2" "$tmp/refusal" || {
         echo "release signing: $1 was refused for another reason: $(cat "$tmp/refusal")" >&2
         exit 1
     }
+}
+
+# refuse_sign NAME DIAGNOSTIC DIST KEY
+refuse_sign() {
+    if "$sign" "$3" "$4" >/dev/null 2>"$tmp/refusal"; then
+        echo "release signing: $1 unexpectedly signed" >&2
+        exit 1
+    fi
+    grep -qF "$2" "$tmp/refusal" || {
+        echo "release signing: $1 was refused for another reason: $(cat "$tmp/refusal")" >&2
+        exit 1
+    }
+}
+
+# sign_custom_sums TARGET_DIR SUMS_CONTENT
+sign_custom_sums() {
+    mkdir -p "$1"
+    cp "$dist"/*.tar.gz "$1/"
+    printf '%s\n' "$2" > "$1/SHA256SUMS"
+    openssl dgst -sha256 -sign "$tmp/key.pem" -out "$1/SHA256SUMS.sig" "$1/SHA256SUMS"
 }
 
 release="$tmp/public.pem"
@@ -83,7 +106,19 @@ cat "$other" "$release" > "$keys"
 "$verify" "$dist" "$keys" >/dev/null
 printf '%s' "$(cat "$release")" > "$keys"
 "$verify" "$dist" "$keys" >/dev/null
+# CRLF-formatted public key PEM files must still parse cleanly.
+awk '{ printf "%s\r\n", $0 }' "$release" > "$keys"
+"$verify" "$dist" "$keys" >/dev/null
 
+# release-sign.sh refusals
+mkdir "$tmp/empty-dist"
+refuse_sign "a P-384 signing key" "not a P-256 EC key" "$dist" "$tmp/p384.pem"
+refuse_sign "a public key passed as signing key" "not a P-256 EC key" "$dist" "$release"
+refuse_sign "an empty dist directory" "no .tar.gz release assets found" "$tmp/empty-dist" "$tmp/key.pem"
+refuse_sign "a missing dist directory" "distribution directory does not exist" "$tmp/no-such-dist" "$tmp/key.pem"
+refuse_sign "a missing signing key" "release signing key is missing or empty" "$dist" "$tmp/no-such-key.pem"
+
+# release-verify.sh key and signature refusals
 refuse "a different key" "not signed by any of the 1 key" "$dist" "$other"
 # Only a file whose every block is a P-256 key gets as far as this refusal.
 refuse "a throwaway key against the committed keys" "not signed by any of the" \
@@ -112,26 +147,56 @@ refuse "a release without checksums" "SHA256SUMS is missing or empty" "$tmp/unsi
 cp "$dist/SHA256SUMS" "$tmp/unsigned/SHA256SUMS"
 refuse "a release without a signature" "SHA256SUMS.sig is missing or empty" "$tmp/unsigned" "$release"
 
-printf '%s\n' tampered >> "$dist/kixel-v0.0.0-linux-x86_64.tar.gz"
-if verify_checksums; then
-    echo "release signing: tampered tarball unexpectedly passed checksum verification" >&2
-    exit 1
-fi
+# release-verify.sh archive and tamper refusals
+cp -R "$dist" "$tmp/tampered-tar"
+printf '%s\n' tampered >> "$tmp/tampered-tar/kixel-v0.0.0-linux-x86_64.tar.gz"
+refuse "a tampered tarball" "checksum mismatch for kixel-v0.0.0-linux-x86_64.tar.gz" \
+    "$tmp/tampered-tar" "$release"
 
-cp "$dist/SHA256SUMS" "$tmp/SHA256SUMS.valid"
-printf '%s\n' tampered >> "$dist/SHA256SUMS"
-if openssl dgst -sha256 -verify "$tmp/public.pem" \
-    -signature "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS" >/dev/null 2>&1; then
-    echo "release signing: tampered checksum file unexpectedly verified" >&2
-    exit 1
-fi
-cp "$tmp/SHA256SUMS.valid" "$dist/SHA256SUMS"
+cp -R "$dist" "$tmp/missing-tar"
+rm "$tmp/missing-tar/kixel-v0.0.0-macos-aarch64.tar.gz"
+refuse "a missing listed tarball" "listed archive is missing: kixel-v0.0.0-macos-aarch64.tar.gz" \
+    "$tmp/missing-tar" "$release"
 
-printf '\000' | dd of="$dist/SHA256SUMS.sig" bs=1 count=1 conv=notrunc 2>/dev/null
-if openssl dgst -sha256 -verify "$tmp/public.pem" \
-    -signature "$dist/SHA256SUMS.sig" "$dist/SHA256SUMS" >/dev/null 2>&1; then
-    echo "release signing: tampered signature unexpectedly verified" >&2
-    exit 1
-fi
+cp -R "$dist" "$tmp/unlisted-tar"
+printf '%s\n' extra > "$tmp/unlisted-tar/kixel-v0.0.0-extra.tar.gz"
+refuse "an unlisted tarball" "unlisted release archive in" \
+    "$tmp/unlisted-tar" "$release"
+
+cp -R "$dist" "$tmp/tampered-sums"
+printf '%s\n' tampered >> "$tmp/tampered-sums/SHA256SUMS"
+refuse "a tampered checksum file" "not signed by any of the 1 key" \
+    "$tmp/tampered-sums" "$release"
+
+cp -R "$dist" "$tmp/tampered-sig"
+printf '\000' | dd of="$tmp/tampered-sig/SHA256SUMS.sig" bs=1 count=1 conv=notrunc 2>/dev/null
+refuse "a tampered signature" "not signed by any of the 1 key" \
+    "$tmp/tampered-sig" "$release"
+
+# Signed SHA256SUMS format refusals
+first_line=$(head -n 1 "$dist/SHA256SUMS")
+first_digest=${first_line%%'  '*}
+first_file=${first_line#*'  '}
+upper_digest=$(printf '%s' "$first_digest" | tr 'abcdef' 'ABCDEF')
+
+sign_custom_sums "$tmp/bad-hex-len" "deadbeef  $first_file"
+refuse "a signed truncated digest" "invalid SHA-256 digest in SHA256SUMS" \
+    "$tmp/bad-hex-len" "$release"
+
+sign_custom_sums "$tmp/bad-hex-upper" "$upper_digest  $first_file"
+refuse "a signed uppercase digest" "invalid SHA-256 digest in SHA256SUMS" \
+    "$tmp/bad-hex-upper" "$release"
+
+sign_custom_sums "$tmp/bad-sep" "$first_digest $first_file"
+refuse "a signed single-space separator" "malformed SHA256SUMS line" \
+    "$tmp/bad-sep" "$release"
+
+sign_custom_sums "$tmp/bad-path" "$first_digest  ../$first_file"
+refuse "a signed path traversal filename" "invalid filename in SHA256SUMS" \
+    "$tmp/bad-path" "$release"
+
+sign_custom_sums "$tmp/dup-entry" "$(printf '%s\n%s' "$first_line" "$first_line")"
+refuse "a signed duplicate checksum entry" "duplicate entry in SHA256SUMS" \
+    "$tmp/dup-entry" "$release"
 
 echo "release signing smoke test passed"
