@@ -106,10 +106,6 @@ Tests: `just prove`, `just rattle`, `just ci`, and ≥ 5 alternating A/B
 
 - linux - proves `rattle/kixel_proxy` and runs `swole` A/B benchmarks
 
-## Required
-
-- [Add swole physics-limit benchmark suite for kixel proxy and relay hot paths](/quest/m2/swole-data-plane-benchmarks.md) - provides the frozen `swole` TCP benchmark and raw loopback ceiling
-
 ## Related
 
 - [Push 1:1 UDP proxy to hardware limits with direct flow dispatch and batched I/O](/quest/m2/direct-batched-udp-proxy-hot-path.md) - sibling hot-path optimization touching `rattle/kixel_proxy/src/udp.rt` and `crates/kixel/src/udp.rs`

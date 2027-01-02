@@ -361,7 +361,6 @@ pub(crate) async fn spawn_dial(
             .with_context(|| format!("bind UDP dial listener {bind}"))?,
     );
     let path = mapping.path;
-    #[cfg(test)]
     proxies.bound.push(socket.local_addr()?);
     proxies.tasks.spawn(serve(shutdown, async move |workers| {
         run_dial(socket, path, flows, workers).await

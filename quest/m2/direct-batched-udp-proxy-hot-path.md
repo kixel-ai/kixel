@@ -120,10 +120,6 @@ Tests: `just prove`, `just rattle`, `just ci`, and ≥ 5 alternating A/B
 - linux - proves `rattle/kixel_proxy` and exercises `recvmmsg`/`sendmmsg`/GRO/GSO + `swole` A/B benchmarks
 - macos - verifies macOS UDP proxy parity and fallback path selected at setup time
 
-## Required
-
-- [Add swole physics-limit benchmark suite for kixel proxy and relay hot paths](/quest/m2/swole-data-plane-benchmarks.md) - provides the frozen `swole` UDP benchmark and raw loopback ceiling
-
 ## Related
 
 - [Push 1:1 TCP proxy to hardware limits and remove hardcoded 128-connection cap](/quest/m2/zero-copy-tcp-proxy-hot-path.md) - sibling hot-path optimization touching `rattle/kixel_proxy/src/tcp.rt` and `crates/kixel/src/proxy.rs`

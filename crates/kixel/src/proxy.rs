@@ -14,29 +14,29 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{net::TcpStream, task::JoinSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ProxyProtocol {
+pub enum ProxyProtocol {
     Tcp,
     Udp,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ExposeMapping {
-    pub(crate) protocol: ProxyProtocol,
-    pub(crate) path: moq_net::Path,
-    pub(crate) target: String,
+pub struct ExposeMapping {
+    pub protocol: ProxyProtocol,
+    pub path: moq_net::Path,
+    pub target: String,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct DialMapping {
-    pub(crate) protocol: ProxyProtocol,
-    pub(crate) path: moq_net::Path,
-    pub(crate) bind: std::net::SocketAddr,
+pub struct DialMapping {
+    pub protocol: ProxyProtocol,
+    pub path: moq_net::Path,
+    pub bind: std::net::SocketAddr,
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ProxyConfig {
-    pub(crate) expose: Vec<ExposeMapping>,
-    pub(crate) dial: Vec<DialMapping>,
+pub struct ProxyConfig {
+    pub expose: Vec<ExposeMapping>,
+    pub dial: Vec<DialMapping>,
 }
 
 // Independent limits for the node tests (including the control fixtures).
@@ -530,51 +530,61 @@ pub(crate) async fn serve(
 }
 
 #[derive(Default)]
-pub(crate) struct Proxies {
+pub struct Proxies {
     pub(crate) tasks: JoinSet<Result<()>>,
-    #[cfg(test)]
-    pub(crate) bound: Vec<std::net::SocketAddr>,
+    pub bound: Vec<std::net::SocketAddr>,
 }
 
 pub(crate) async fn spawn_proxies(
     proxy: &ProxyConfig,
     relay: &moq_relay::Relay,
 ) -> Result<Proxies> {
-    let mut proxies = Proxies::default();
-    if proxy.expose.is_empty() && proxy.dial.is_empty() {
-        return Ok(proxies);
-    }
-    let kixel = relay
-        .cluster()
-        .kixel()
-        .context("kixel proxies are not enabled")?;
-    for mapping in proxy.expose.clone() {
-        let shutdown = relay.shutdown().clone();
-        if mapping.protocol == ProxyProtocol::Udp {
-            crate::udp::spawn_expose(mapping, kixel.flows(), shutdown, &mut proxies)?;
-        } else {
-            let runtime = prepare_expose(mapping, kixel.tunnels())?;
-            proxies.tasks.spawn(serve(shutdown, async move |workers| {
-                run_expose(runtime, workers).await
-            }));
+    proxy
+        .spawn(relay.cluster(), &relay.config().kixel, relay.shutdown())
+        .await
+}
+
+impl ProxyConfig {
+    /// Start both sides on an embedded relay and report the actual dial addresses.
+    /// `config` is the tunnel configuration the cluster was built with.
+    pub async fn spawn(
+        &self,
+        cluster: &moq_relay::cluster::Cluster,
+        config: &moq_relay::kixel::Config,
+        shutdown: &shutdown::Observer,
+    ) -> Result<Proxies> {
+        let mut proxies = Proxies::default();
+        if self.expose.is_empty() && self.dial.is_empty() {
+            return Ok(proxies);
         }
-    }
-    for mapping in proxy.dial.clone() {
-        let shutdown = relay.shutdown().clone();
-        if mapping.protocol == ProxyProtocol::Udp {
-            crate::udp::spawn_dial(mapping, kixel.flows(), shutdown, &mut proxies).await?;
-        } else {
-            let runtime = prepare_dial(mapping).await?;
-            #[cfg(test)]
-            proxies.bound.push(runtime.listener.local_addr()?);
-            let tunnels = kixel.tunnels();
-            let early_budget = early_data_budget(&relay.config().kixel);
-            proxies.tasks.spawn(serve(shutdown, async move |workers| {
-                run_dial(runtime, tunnels, early_budget, workers).await
-            }));
+        let kixel = cluster.kixel().context("kixel proxies are not enabled")?;
+        for mapping in self.expose.clone() {
+            let shutdown = shutdown.clone();
+            if mapping.protocol == ProxyProtocol::Udp {
+                crate::udp::spawn_expose(mapping, kixel.flows(), shutdown, &mut proxies)?;
+            } else {
+                let runtime = prepare_expose(mapping, kixel.tunnels())?;
+                proxies.tasks.spawn(serve(shutdown, async move |workers| {
+                    run_expose(runtime, workers).await
+                }));
+            }
         }
+        for mapping in self.dial.clone() {
+            let shutdown = shutdown.clone();
+            if mapping.protocol == ProxyProtocol::Udp {
+                crate::udp::spawn_dial(mapping, kixel.flows(), shutdown, &mut proxies).await?;
+            } else {
+                let runtime = prepare_dial(mapping).await?;
+                proxies.bound.push(runtime.listener.local_addr()?);
+                let tunnels = kixel.tunnels();
+                let early_budget = early_data_budget(config);
+                proxies.tasks.spawn(serve(shutdown, async move |workers| {
+                    run_dial(runtime, tunnels, early_budget, workers).await
+                }));
+            }
+        }
+        Ok(proxies)
     }
-    Ok(proxies)
 }
 
 #[cfg(test)]

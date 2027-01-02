@@ -1,5 +1,6 @@
 [package]
 name = "kixel"
+publish = false
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -39,6 +40,7 @@ moq-stats = { git = "https://github.com/moq-dev/moq.git", branch = "main" }
 moq-tokio = { git = "https://github.com/moq-dev/moq.git", branch = "main", default-features = false, features = ["_kixel"] }
 
 [dev-dependencies]
+swole = "=0.6.2"
 proptest = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["test-util"] }
 futures-util = "0.3"
@@ -51,8 +53,15 @@ pem = "3"
 [lints]
 workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["process"] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
+[[bench]]
+name = "data_plane"
+harness = false
