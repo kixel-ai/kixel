@@ -757,7 +757,11 @@ async fn live_mtls_withdrawal_and_issuer_revocation_during_rotation() {
     expect_revoked(old).await;
     assert!(current.poll_closed(&kio::Waiter::noop()).is_pending());
 
-    rules.revoked.insert(fixture.mesh.intermediate_hash.clone());
+    // Exercise the engine boundary directly, bypassing config normalization.
+    rules.revoked.insert(format!(
+        "SHA256:{}",
+        fixture.mesh.intermediate_hash.to_uppercase()
+    ));
     policy.replace(rules);
     expect_revoked(current).await;
     assert!(connect(successor).await.is_err());

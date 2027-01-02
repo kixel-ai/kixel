@@ -1,12 +1,15 @@
 from Rattle.core.specs.Traits.Cmp use list_cmp, nat_cmp, text_eq
+from Rattle.kixel_hash.specs use Normalized, body, digest
 from Rattle.kixel_policy.types use
-    client-Claims as Claims, client-Segment as Segment, engine-Action as Action,
-    engine-Certificate as Certificate, engine-Directions as Directions, engine-Grant as Grant,
-    engine-Lease as Lease, engine-Peer as Peer, engine-Rules as Rules
-from Rattle.std.specs.Collections.BTree use Each, has
+    client-Claims as Claims, client-Hidden as Hidden, client-Segment as Segment,
+    engine-Action as Action, engine-Certificate as Certificate, engine-Configured as Configured,
+    engine-Directions as Directions, engine-Grant as Grant, engine-Lease as Lease,
+    engine-Peer as Peer, engine-Rules as Rules
+from Rattle.std.specs.Collections.BTree use Each, altered, has
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, eqb, false, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌,
-    ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, drop, eqb, false, leb, length, ltb, max, min, not,
+    take, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌+◌, ◌||◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+pub from std.List use reverse
 
 -- Segment-boundary state machine matching exact ASCII ".kixel" segments.
 -- '/' is 47, '\' is 92, '.' is 46, 'k' is 107, 'i' is 105, 'x' is 120, 'e' is 101, 'l' is 108.
@@ -40,18 +43,118 @@ abbrev pub RootHasKixel : Option (List ℕ) → List ℕ → Bool
 RootHasKixel None path = has_kixel path
 RootHasKixel (Some root) _ = has_kixel root
 
+abbrev pub filter_kixel : List (List ℕ) → List (List ℕ)
+filter_kixel [] = []
+filter_kixel (p ∷ rest) = cond (has_kixel p) (filter_kixel rest) (p ∷ filter_kixel rest)
+
+abbrev pub effective_subscribe : Option (List ℕ) → List ℕ → List (List ℕ) → List (List ℕ)
+effective_subscribe root path subs = cond (RootHasKixel root path) [] (filter_kixel subs)
+
 abbrev pub NoKixelSubscribe : List (List ℕ) → Type 0
 NoKixelSubscribe = Each λ (path : List ℕ). has_kixel path ≡ false
 
 abbrev pub PeerSubscribeSafe : List ℕ → Grant → Type 0
-PeerSubscribeSafe path g = NoKixelSubscribe g.subscribe × (RootHasKixel g.root path ≡ true → g.subscribe ≡ [])
+PeerSubscribeSafe path g =
+    NoKixelSubscribe g.subscribe × (RootHasKixel g.root path ≡ true → g.subscribe ≡ [])
 
 abbrev pub Disabled : Directions → Type 0
 Disabled d = (d.dial ≡ []) × (d.accept ≡ []) × (d.push ≡ []) × (d.listen ≡ [])
 
+abbrev pub EffectiveDirections : Bool → Directions → Directions → Type 0
+EffectiveDirections true peer_dirs g_dirs = g_dirs ≡ peer_dirs
+EffectiveDirections false _ g_dirs = Disabled g_dirs
+
+-- The suffix begins at an unescaped segment boundary, including the
+-- special cases of a global prefix and a request at the prefix itself.
+abbrev pub odd : List ℕ → Bool
+odd [] = false
+odd (b ∷ rest) = eqb b 92 && not (odd rest)
+
+abbrev pub below : List ℕ → List ℕ → Option (List ℕ)
+below path prefix =
+    let n = length prefix in
+    let rest = drop n path in
+    cond (eqb n 0) (Some path) (
+      cond (text_eq (take n path) prefix)
+        (cond (eqb (length rest) 0) (Some []) (
+          cond (not (odd (reverse prefix)) && text_eq (take 1 rest) [ 47 ]) (Some (drop 1 rest))
+            None))
+        None)
+
+abbrev pub scan_root : Bool → ℕ → List ℕ → Bool
+scan_root escape _ [] = not escape
+scan_root true n (b ∷ rest) = (eqb b 92 || eqb b 47) && scan_root false n rest
+scan_root false n (b ∷ rest) = cond (eqb b 92) (scan_root true n rest) (
+    cond (eqb b 42) false
+      (cond (eqb b 47) (ltb n 32 && scan_root false (n + 1) rest) (scan_root false n rest)))
+
+abbrev pub valid : List ℕ → Bool
+valid path = leb (length path) 4096 && scan_root false 1 path
+
+abbrev pub hidden_step : Hidden → ℕ → Hidden
+hidden_step Hidden.Escape _ = Hidden.Other
+hidden_step _ b = cond (eqb b 92) Hidden.Escape (cond (eqb b 47) Hidden.Start Hidden.Other)
+
+abbrev pub hidden : Hidden → List ℕ → Bool
+hidden _ [] = false
+hidden state (b ∷ rest) =
+    (eqb b 46 && elim state [ Hidden.Start ↦ true | _ ↦ false ])
+    || hidden (hidden_step state b) rest
+
+abbrev pub has_hidden : List ℕ → Bool
+has_hidden = hidden Hidden.Start
+
+abbrev rooted : List ℕ → List ℕ → List ℕ
+rooted root path = cond (eqb (length path) 0) root (root ++ [ 47 ] ++ path)
+
+-- Each scope is the intersection of the claim with the request subtree,
+-- expressed relative to the request. Only an ancestor may become global.
+abbrev pub project_paths : List ℕ → List ℕ → Bool → List (List ℕ) → List (List ℕ)
+project_paths _ _ _ [] = []
+project_paths suffix root allow (p ∷ ps) =
+    let rest = project_paths suffix root allow ps in
+    cond (eqb (length root) 0)
+      (elim (below p suffix) [
+        | Some sub ↦ sub ∷ rest
+        | None ↦ elim (below suffix p) [
+          | Some extra ↦ cond (allow || not (hidden Hidden.Start extra)) ([] ∷ rest) rest
+          | None ↦ rest
+        ]
+      ])
+      (rooted root p ∷ rest)
+
+abbrev pub Fits : List ℕ → List (List ℕ) → Type 0
+Fits _ [] = ⊤
+Fits root (p ∷ ps) = (eqb (length root) 0 ≡ false → valid (rooted root p) ≡ true) × Fits root ps
+
+abbrev pub Within : List ℕ → List (List ℕ) → Type 0
+Within root paths =
+    Fits root paths
+    × (eqb (length root) 0 ≡ false → eqb (length paths) 0 ≡ false → valid root ≡ true)
+
+abbrev pub Projected : Bool → Claims → List ℕ → Grant → List ℕ → List ℕ → Type 0
+Projected kixel c path g suffix root =
+    let scope = project_paths suffix root in
+    Within root c.publish
+    × Within root c.subscribe
+    × Within root c.push
+    × Within root c.listen
+    × (g.publish ≡ scope false c.publish)
+    × (g.subscribe ≡ cond (has_kixel c.root || has_kixel path) []
+          (filter_kixel (scope true c.subscribe)))
+    × (g.directions.push ≡ cond kixel (scope true c.push) [])
+    × (g.directions.listen ≡ cond kixel (scope true c.listen) [])
+
+abbrev pub Contained : Bool → Claims → List ℕ → Grant → Type 0
+Contained kixel c path g = elim (below path c.root) [
+  | Some suffix ↦ Projected kixel c path g suffix []
+  | None ↦ elim (below c.root path) [ Some root ↦ Projected kixel c path g [] root | None ↦ ⊥ ]
+]
+
 abbrev pub Client : Bool → Claims → List ℕ → Grant → Type 0
 Client kixel claims path g =
-    (g.peer ≡ false)
+    Contained kixel claims path g
+    × (g.peer ≡ false)
     × (g.root ≡ None)
     × (g.tier ≡ None)
     × (g.publish_rate ≡ claims.publish_rate)
@@ -67,10 +170,9 @@ abbrev pub Bounded : Option ℕ → Type 0
 Bounded None = ⊤
 Bounded (Some end) = end ≤ 9223372036854775807
 
--- The certificate checked at admission is the one that will be rechecked.
-abbrev pub Registered : List Lease → List Lease → ℕ → Certificate → Type 0
-Registered old new id cert =
-    (lease : Lease) × (new ≡ old ++ [ lease ]) × (lease.id ≡ id) × (lease.cert ≡ cert)
+abbrev pub BoundedSome : Option ℕ → Type 0
+BoundedSome None = ⊥
+BoundedSome (Some end) = end ≤ 9223372036854775807
 
 -- Membership is the standard library's BTreeSet lookup on canonical hash bytes.
 abbrev pub Unrevoked : Rules → List ℕ → Type 0
@@ -81,32 +183,161 @@ Clear rules cert = Unrevoked rules cert.leaf × Each (Unrevoked rules) cert.chai
 
 -- First peer with the lease's original identity. A missing peer or leaf
 -- does not match, even if another peer has the same leaf.
-abbrev pub listed : List Peer → Lease → Bool
-listed [] _ = false
-listed (peer ∷ rest) lease =
-    cond (text_eq peer.id lease.peer) (has (list_cmp nat_cmp lease.cert.leaf) peer.hashes)
-      (listed rest lease)
+abbrev pub find_peer : List Peer → List ℕ → Option Peer
+find_peer [] _ = None
+find_peer (peer ∷ rest) id = cond (text_eq peer.id id) (Some peer) (find_peer rest id)
 
 abbrev pub Expired : Option ℕ → ℕ → Type 0
 Expired None _ = ⊥
 Expired (Some expiry) now = expiry ≤ now
 
--- Revoke is the only possible event for any revoked certificate, or
--- for an unlisted leaf whose original TLS lifetime has not elapsed.
+abbrev pub expiry : Option ℕ → Option ℕ → Option ℕ
+expiry (Some end) _ = Some (min end 9223372036854775807)
+expiry None (Some end) = Some (min end 9223372036854775807)
+expiry None None = None
+
+abbrev pub EffectiveGrant : Rules → List ℕ → Peer → Option ℕ → Grant → Type 0
+EffectiveGrant rules path peer fallback g =
+    (g.peer ≡ true)
+    × (g.root ≡ peer.root)
+    × (g.tier ≡ rules.tier)
+    × (g.publish ≡ peer.publish)
+    × (g.subscribe ≡ effective_subscribe peer.root path peer.subscribe)
+    × EffectiveDirections rules.kixel peer.directions g.directions
+    × PeerSubscribeSafe path g
+    × Bounded g.expires
+    × (g.publish_rate ≡ None)
+    × (g.subscribe_rate ≡ None)
+    × (g.expires ≡ expiry peer.deadline fallback)
+
+-- Admission chooses the first configured peer pinning this leaf.
+abbrev pub by_leaf : List Peer → List ℕ → Option Peer
+by_leaf [] _ = None
+by_leaf (p ∷ ps) h = cond (has (list_cmp nat_cmp h) p.hashes) (Some p) (by_leaf ps h)
+
+abbrev pub Admitted : Rules → Certificate → List ℕ → Grant → Lease → Option Peer → Type 0
+Admitted _ _ _ _ _ None = ⊥
+Admitted r c path g lease (Some p) =
+    EffectiveGrant r path p c.expires g
+    × (lease.peer ≡ p.id)
+    × (lease.cert ≡ c)
+    × (lease.path ≡ path)
+    × (lease.root ≡ g.root)
+    × (lease.directions ≡ g.directions)
+
+abbrev pub Registered : Rules → List Lease → List Lease → ℕ → Certificate → List ℕ → Grant → Type 0
+Registered r old new id cert path g =
+    (lease : Lease) × (new ≡ old ++ [ lease ])
+    × (lease.id ≡ id)
+    × Admitted r cert path g lease (by_leaf r.peers cert.leaf)
+
+abbrev pub Matched : Rules → ℕ → Lease → Grant → Option Peer → Type 0
+Matched _ _ _ _ None = ⊥
+Matched rules now lease g (Some peer) =
+    (peer.root ≡ lease.root)
+    × ((has (list_cmp nat_cmp lease.cert.leaf) peer.hashes ≡ true) ⊎ Expired lease.cert.expires now)
+    × EffectiveGrant rules lease.path peer None g
+    × BoundedSome g.expires
+    × elim peer.deadline [ None ↦ ⊥ | Some end ↦ g.expires ≡ Some (min end 9223372036854775807) ]
+
+-- Revoke is the only possible event for any revoked certificate, an unlisted
+-- leaf whose original TLS lifetime has not elapsed, a changed peer root, or
+-- disabling kixel while the lease holds active tunnel or push directions.
 abbrev pub Sound : Rules → ℕ → Lease → Action → Type 0
 Sound _ _ _ Action.Revoke = ⊤
-Sound rules now lease (Action.Renew end) =
-    Bounded (Some end)
-    × Clear rules lease.cert
-    × ((listed rules.peers lease ≡ true) ⊎ Expired lease.cert.expires now)
+Sound rules now lease (Action.Update g) =
+    Clear rules lease.cert
+    × (rules.kixel ≡ false → Disabled lease.directions × Disabled g.directions)
+    × Matched rules now lease g (find_peer rules.peers lease.peer)
 
--- One event per tracked lease, with the same ID, in admission order.
-abbrev pub Events : Rules → ℕ → List Lease → List (ℕ × Action) → Type 0
-Events _ _ [] [] = ⊤
-Events rules now (lease ∷ rest) (event ∷ more) =
-    (event.0 ≡ lease.id) × Sound rules now lease event.1 × Events rules now rest more
-Events _ _ _ _ = ⊥
+-- Every old lease has exactly one event and one successor in the same
+-- position. Revocations are removed by release after delivery.
+abbrev pub Tracked : Lease → Action → Lease → Type 0
+Tracked l Action.Revoke next = next ≡ l
+Tracked l (Action.Update g) next =
+    (next.id ≡ l.id)
+    × (next.peer ≡ l.peer)
+    × (next.cert ≡ l.cert)
+    × (next.path ≡ l.path)
+    × (next.root ≡ l.root)
+    × (next.directions ≡ g.directions)
+
+abbrev pub Events : Rules → ℕ → List Lease → List (ℕ × Action) → List Lease → Type 0
+Events _ _ [] [] [] = ⊤
+Events rules now (lease ∷ rest) (event ∷ more) (next ∷ kept) =
+    (event.0 ≡ lease.id)
+    × Sound rules now lease event.1
+    × Tracked lease event.1 next
+    × Events rules now rest more kept
+Events _ _ _ _ _ = ⊥
 
 -- ASCII "jwt" in the decoded form fields, even with an empty value.
 abbrev pub NoJwt : List (List ℕ × List ℕ) → Type 0
 NoJwt = Each λ (field : List ℕ × List ℕ). text_eq field.0 [ 106, 119, 116 ] ≡ false
+
+abbrev pub Hash : Type 0
+Hash = List ℕ
+
+abbrev pub Hashes : Type 0
+Hashes = List (Hash × Unit {0})
+
+abbrev insert_hash : Hash → Hashes → Hashes
+insert_hash h set = altered (list_cmp nat_cmp h) (Some (h, tt)) (Some tt) set
+
+-- Fold every source hash into the standard library's ordered set, with
+-- duplicates coalesced only after normalization.
+abbrev pub Blocked : List Hash → Hashes → Hashes → Type 0
+Blocked [] set out = set ≡ out
+Blocked (raw ∷ rest) set out =
+    let h = digest (body raw) in Normalized raw h × Blocked rest (insert_hash h set) out
+
+abbrev later : Option ℕ → Option ℕ → Option ℕ
+later None b = b
+later a None = a
+later (Some a) (Some b) = Some (max a b)
+
+abbrev pub Pins : List (Hash × Option ℕ) → Hashes → Option ℕ → Hashes → Option ℕ → Type 0
+Pins [] set end out deadline = (set ≡ out) × (end ≡ deadline)
+Pins (pin ∷ rest) set end out deadline =
+    let h = digest (body pin.0) in
+    Normalized pin.0 h × Pins rest (insert_hash h set) (later end pin.1) out deadline
+
+abbrev pub Compiled : Configured → Peer → Type 0
+Compiled c p =
+    (p.id ≡ c.id)
+    × (p.root ≡ c.root)
+    × (p.publish ≡ c.publish)
+    × (p.subscribe ≡ c.subscribe)
+    × (p.directions ≡ c.directions)
+    × Pins c.certificates [] None p.hashes p.deadline
+
+abbrev pub Entries : List Configured → List Peer → Type 0
+Entries [] [] = ⊤
+Entries (c ∷ cs) (p ∷ ps) = Compiled c p × Entries cs ps
+Entries _ _ = ⊥
+
+abbrev pub Chain : List Hash → List Hash → Type 0
+Chain [] [] = ⊤
+Chain (raw ∷ rest) (h ∷ hs) = Normalized raw h × Chain rest hs
+Chain _ _ = ⊥
+
+abbrev pub ValidCertificate : Hash → List Hash → Option ℕ → Certificate → Type 0
+ValidCertificate leaf chain expires c =
+    Normalized leaf c.leaf
+    × Chain chain c.chain
+    × (c.expires ≡ expires)
+    × elim c.chain [ [] ↦ ⊤ | first ∷ _ ↦ first ≡ c.leaf ]
+
+abbrev pub requested : List ℕ → ℕ → Bool
+requested [] _ = false
+requested (x ∷ xs) id = eqb x id || requested xs id
+
+abbrev pub remaining : List ℕ → List Lease → List Lease
+remaining _ [] = []
+remaining ids (l ∷ rest) = cond (requested ids l.id) (remaining ids rest) (l ∷ remaining ids rest)
+
+abbrev pub IdSet : Type 0
+IdSet = List (ℕ × Unit {0})
+
+abbrev pub includes : IdSet → ℕ → Bool
+includes set id = has (nat_cmp id) set
