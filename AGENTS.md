@@ -2,7 +2,7 @@
 
 ## Upstreams & Downstreams
 
-- **Upstreams:** `moq-dev/moq` (`moq-relay`, `moq-tokio`, `moq-auth`, `moq-crypto`, `moq-json`, `moq-net`, `moq-stats`, `kixel-net`, `kio` via Cargo git deps); `kixel-ai/snek` and `kixel-ai/rattle` (pinned via `flake.lock` for proven Rattle cores in `rattle/`). Read pinned crate source before wrapping APIs (and check upstream before adding features, e.g. `moq-cli` `capture`).
+- **Upstreams:** `moq-dev/moq` (`moq-relay`, `moq-tokio`, `moq-auth`, `moq-crypto`, `moq-json`, `moq-net`, `moq-stats`, `kixel-net`, `kio`, `kuic-sock` via Cargo git deps); `kixel-ai/snek` and `kixel-ai/rattle` (pinned via `flake.lock` for proven Rattle cores in `rattle/`). Read pinned crate source before wrapping APIs (and check upstream before adding features, e.g. `moq-cli` `capture`).
 - **Siblings / Downstreams:** `moq-dev/robots` (ROS 2, MAVLink, LeRobot bridges — out of scope); `moq-dev/moq.pro` (private — `kixel.ai` control panel, Mesh dashboard, `kixel.ai/install`; never cite its internal paths here).
 
 ## Required

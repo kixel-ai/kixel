@@ -907,6 +907,8 @@ pub(crate) async fn serve(
 
 #[derive(Default)]
 pub struct Proxies {
+    #[cfg(test)]
+    pub(crate) udp_sessions: Vec<crate::udp::Sessions>,
     pub(crate) tasks: JoinSet<Result<()>>,
     pub bound: Vec<std::net::SocketAddr>,
 }
