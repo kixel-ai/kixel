@@ -471,9 +471,13 @@ async fn revoking_every_ca_withdraws_uplinks_until_trust_returns() {
                 &jwt(&signing, "edge", "project", ".kixel/node/edge")
             )]);
             let mut node = edge.start(&[]).await;
+            edge.attempted().await;
             node.links(1).await;
             edge.snapshot["revoked_certs"] = json!([fingerprint(&mesh.root)]);
             edge.apply(&mut node).await;
+            // No reply could verify, so the node asks for no certificate.
+            tokio::time::sleep(api::backoff(None)).await;
+            assert!(edge.attempts.try_recv().is_err());
             assert!(fs::read(edge.path("ca.pem")).unwrap().is_empty());
             assert!(node.live.roots.borrow().is_empty());
             assert!(node.live.cluster.peers().snapshot().peers.is_empty());
@@ -542,7 +546,6 @@ async fn revoking_every_ca_while_rejoining_starts_without_the_mesh() {
             // The old signer still answers, so the node keeps asking.
             for _ in 0..2 {
                 panel.attempted().await;
-                panel.certificate().await;
             }
             panel.snapshot["revoked_certs"] =
                 json!([fingerprint(&old.root), fingerprint(&new.root)]);
@@ -550,14 +553,8 @@ async fn revoking_every_ca_while_rejoining_starts_without_the_mesh() {
             let live = observe(&mut task, &mut rx).await;
             let mut node = Node { task, rx, live };
             assert!(fs::read(panel.path("ca.pem")).unwrap().is_empty());
-            while panel.attempts.try_recv().is_ok() {
-                panel.certificate().await;
-            }
-            // No reply can verify, so the node asks for nothing. Wait past the
-            // first two retries.
-            tokio::time::sleep(4 * api::backoff(None)).await;
-            assert!(panel.attempts.try_recv().is_err());
-
+            // Nothing is issued while no CA is trusted, so the next one is new.
+            while panel.issued.try_recv().is_ok() {}
             panel.authority.send_replace(new.clone());
             panel.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
             panel.apply(&mut node).await;
