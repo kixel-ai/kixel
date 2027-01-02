@@ -306,3 +306,66 @@ fn drop_tail(queue: Queue) -> Queue {
     });
     queue
 }
+
+// Isolate the switch and its byte-budgeted queue from both kernel hops.
+// Use owned, exact-sized packets just as a socket receiver does.
+struct Switch {
+    pairs: Vec<(kixel_net::datagram::Flow, kixel_net::datagram::Flow)>,
+    payloads: Vec<Vec<u8>>,
+    rt: Runtime,
+}
+
+fn switch(case: Case) -> Switch {
+    let rt = runtime(1);
+    let pairs = rt.block_on(async {
+        let cluster = super::cluster();
+        let flows = cluster.kixel().unwrap().flows();
+        let path = moq_net::Path::new("bench/local").unwrap();
+        let acceptor = flows
+            .accept(kixel_net::stream::Claim::new(path.clone()))
+            .unwrap();
+        let mut pairs = Vec::new();
+        for _ in 0..case.flows {
+            let dial = kixel_net::stream::Dial::new(path.clone()).with_protocol("udp");
+            let mut dialing = flows.dial(dial, None).await.unwrap();
+            let peer = acceptor.accept().await.accept();
+            let local = kio::wait(|w| dialing.poll_accepted(w)).await.unwrap();
+            pairs.push((local, peer));
+        }
+        pairs
+    });
+    let payloads = (0..case.flows.max(BURST))
+        .map(|i| vec![i as u8; case.size])
+        .collect();
+    Switch {
+        pairs,
+        payloads,
+        rt,
+    }
+}
+
+#[bench(args = cases(), setup = switch, items = |c: Case| c.flows.max(BURST))]
+fn flow(s: &mut Switch) {
+    let mut sum = 0;
+    let flows = s.pairs.len();
+    s.rt.block_on(async {
+        for (batch, payloads) in s.payloads.chunks_mut(BURST).enumerate() {
+            for (i, packet) in payloads.iter_mut().enumerate() {
+                packet[1] = packet[1].wrapping_add(1);
+                s.pairs[(batch * BURST + i) % flows]
+                    .0
+                    .send(packet.clone())
+                    .unwrap();
+            }
+            for (i, packet) in payloads.iter().enumerate() {
+                let peer = &s.pairs[(batch * BURST + i) % flows].1;
+                let received = kio::wait(|w| peer.poll_recv(w)).await.unwrap().unwrap();
+                assert_eq!(received.as_ref(), packet);
+                sum += u64::from(received[0]) + u64::from(received[1]);
+            }
+        }
+    });
+    PACKETS.add(s.payloads.len() as u64);
+    FLOWS.add(flows as u64);
+    delivered(s.payloads.len() * s.payloads[0].len(), sum, 0);
+}
