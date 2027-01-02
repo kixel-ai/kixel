@@ -48,22 +48,24 @@ impl Api {
             .path_segments()
             .context("missing control URL path")?
             .collect();
-        let [.., "v1", "projects", project, "sites", site, "nodes", node] = parts.as_slice() else {
-            bail!("--control must end in /v1/projects/<project>/sites/<site>/nodes/<node>");
-        };
+        ensure!(
+            parts.len() >= 7,
+            "--control must end in /v1/projects/<project>/sites/<site>/nodes/<node>"
+        );
+        let offset = parts.len() - 7;
         ensure!(
             kixel_control::valid_control_parts(
-                parts.get(parts.len() - 7) == Some(&"v1"),
-                parts.get(parts.len() - 6) == Some(&"projects"),
-                !project.is_empty(),
-                parts.get(parts.len() - 4) == Some(&"sites"),
-                !site.is_empty(),
-                parts.get(parts.len() - 2) == Some(&"nodes"),
-                !node.is_empty(),
+                parts.get(offset) == Some(&"v1"),
+                parts.get(offset + 1) == Some(&"projects"),
+                parts.get(offset + 2).is_some_and(|part| !part.is_empty()),
+                parts.get(offset + 3) == Some(&"sites"),
+                parts.get(offset + 4).is_some_and(|part| !part.is_empty()),
+                parts.get(offset + 5) == Some(&"nodes"),
+                parts.get(offset + 6).is_some_and(|part| !part.is_empty()),
             ),
-            "empty control URL identifier"
+            "--control must end in /v1/projects/<project>/sites/<site>/nodes/<node>"
         );
-        let id = node.to_string();
+        let id = parts[offset + 6].to_string();
         ensure!(
             kixel_control::valid_token(token.as_bytes())
                 && header::HeaderValue::from_str(&token).is_ok(),

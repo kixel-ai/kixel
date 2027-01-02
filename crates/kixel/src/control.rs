@@ -354,15 +354,17 @@ async fn serve(
                 if *roots.borrow() != incoming.mesh_ca {
                     roots.send_replace(incoming.mesh_ca.clone());
                 }
+                let withdrawn = rebuild.is_some()
+                    && cluster.peers().snapshot().peers.is_empty();
                 let transition = kixel_control::generation_transition(
                     incoming.kixel != enabled,
                     rebuild.is_some(),
-                    false,
+                    withdrawn,
                 );
                 if transition != 1 {
                     state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
                     node.policy.replace(next_plan.draining_rules());
-                    if rebuild.is_none() {
+                    if transition == 2 {
                         // The relay freezes its dial set at GOAWAY. Wait
                         // for mesh to process the dial withdrawals first.
                         dials = Dials::default();
@@ -372,6 +374,8 @@ async fn serve(
                                 break;
                             }
                         }
+                        trigger.start();
+                    } else if transition == 4 {
                         trigger.start();
                     }
                     // Continue consuming complete snapshots during drain.

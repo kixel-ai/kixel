@@ -3,6 +3,33 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use proptest::prelude::*;
 
+#[tokio::test]
+async fn oversized_sse_lines_and_data_are_refused_by_a_live_node() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
+            let mut panel = Panel::new(Mesh::direct(), "node", false).await;
+            let node = panel.start(&[]).await;
+            panel.stream_started().await;
+
+            // A single data field makes the serialized SSE line exceed the
+            // raw-line bound before JSON decoding can allocate it.
+            panel
+                .events
+                .send_replace(serde_json::Value::String("x".repeat(MAX_DOCUMENT)));
+            panel.stream_started().await;
+
+            // Several individually bounded fields still exceed the event's
+            // accumulated data bound and must be refused as one document.
+            let data = format!("{}\n{}\n{}", "x".repeat(MAX_DOCUMENT / 2),
+                "y".repeat(MAX_DOCUMENT / 2), "z");
+            panel.events.send_replace(serde_json::Value::String(data));
+            panel.stream_started().await;
+            node.stop().await;
+        })
+        .await;
+}
+
 #[test]
 fn retry_refuses_credentials_in_both_phases() {
     for startup in [true, false] {

@@ -68,14 +68,32 @@ impl Link {
     fn peer(&self, enabled: bool, urls: &mut BTreeSet<String>) -> Result<Peer> {
         ensure_secure_url(&self.url)?;
         let mut url = url::Url::parse(&self.url)?;
+        let secure = kixel_config::ensure_secure_url(
+            url.scheme().as_bytes(),
+            url.query().unwrap_or_default().as_bytes(),
+            !url.username().is_empty(),
+            url.password().is_some(),
+        )
+        .is_ok();
+        let authority = url.has_host() && self.url.contains("://");
         ensure!(
-            url.has_host() && self.url.contains("://"),
+            authority,
             "missing control peer authority"
         );
         // Match the relay's dial identity before checking duplicates and
         // looking up the live connection that owns retained pins.
         let path = format!("/{}", moq_auth::path::normalize(url.path()));
-        ensure!(!Cluster::is_lan_path(&path), "reserved LAN discovery path");
+        let no_lan_path = !Cluster::is_lan_path(&path);
+        ensure!(
+            kixel_control::valid_peer_parts(
+                secure,
+                authority,
+                url.query().is_none() && url.fragment().is_none(),
+                no_lan_path,
+            ),
+            "invalid control peer URL"
+        );
+        ensure!(no_lan_path, "reserved LAN discovery path");
         url.set_path(&path);
         if let Some(url::Host::Domain(host)) = url.host() {
             url.set_host(Some(&host.to_ascii_lowercase()))?;
@@ -165,10 +183,8 @@ impl Snapshot {
         }
         let now = Wall::now();
         for local in &self.peers {
-            ensure!(
-                !local.id.is_empty() && local.id != self.id && ids.insert(&local.id),
-                "invalid or repeated peer id"
-            );
+            let peer_id_valid = !local.id.is_empty() && local.id != self.id;
+            let unique = peer_id_valid && ids.insert(&local.id);
             let link = &local.link;
             let target = link.peer(self.kixel, &mut urls)?.with_cost(LOCAL_COST);
             let url = url::Url::parse(&link.url)?;
@@ -177,7 +193,11 @@ impl Snapshot {
                 .context("missing local peer host")?
                 .trim_matches(['[', ']'])
                 .parse()?;
-            ensure!(identity::private(ip), "local peer needs a private IP");
+            let private_peer = identity::private(ip);
+            ensure!(
+                peer_id_valid && unique && private_peer,
+                "invalid local peer identity or address"
+            );
             let mut cert_hashes = BTreeSet::new();
             for cert in &local.cert_hashes {
                 let hash = normalize_hash(&cert.hash)?;
@@ -199,6 +219,16 @@ impl Snapshot {
             if cert_hashes.is_empty() {
                 continue;
             }
+            ensure!(
+                kixel_control::admission_gate(
+                    self.id == id,
+                    peer_id_valid,
+                    private_peer,
+                    true,
+                    unique,
+                ),
+                "invalid or inactive local peer"
+            );
             dials.push((
                 target.with_fingerprints(&cert_hashes),
                 Some(local.id.clone()),
@@ -322,13 +352,6 @@ impl Dials {
                 let eligible: BTreeSet<_> = allowed
                     .iter()
                     .filter(|(hash, pin)| {
-                        let history_revoked = old
-                            .as_ref()
-                            .filter(|entry| entry.id == id)
-                            .and_then(|entry| entry.allowed.get(*hash))
-                            .is_some_and(|previous| {
-                                !previous.authorities.is_disjoint(&rules.revoked)
-                            });
                         kixel_control::pin_transition(
                             true,
                             false,
@@ -337,7 +360,7 @@ impl Dials {
                                 .as_secs(),
                             now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                             rules.revoked.contains(*hash),
-                            history_revoked || pin.authorities.is_empty(),
+                            pin.authorities.is_empty(),
                         ) != 0
                     })
                     .map(|(hash, _)| hash.clone())
@@ -392,7 +415,7 @@ impl Dials {
                                 .as_secs(),
                             now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                             rules.revoked.contains(hash),
-                            !pin.authorities.is_disjoint(&rules.revoked),
+                                pin.authorities.is_empty(),
                         ) != 0
                     });
                     pins.extend(candidates.keys().cloned());

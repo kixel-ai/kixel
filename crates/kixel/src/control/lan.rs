@@ -55,7 +55,10 @@ impl Detector for System {
 
 pub(super) fn advertised(bind: SocketAddr, detector: &dyn Detector) -> Result<IpAddr> {
     ensure!(
-        kixel_control::valid_bind(bind.port(), true),
+        kixel_control::valid_bind(
+            bind.port(),
+            bind.ip().is_unspecified() || private(bind.ip()),
+        ),
         "--control requires a nonzero --cluster-listen port"
     );
     let family = bind.ip();

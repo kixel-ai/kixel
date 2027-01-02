@@ -9,8 +9,29 @@ pub fn valid_control_parts(
     site: bool,
     nodes: bool,
     node: bool,
-) -> bool {
+) -> bool
+    ensures {
+        result ≡ true → (v1 ≡ true) × (projects ≡ true) × (project ≡ true)
+            × (sites ≡ true) × (site ≡ true) × (nodes ≡ true) × (node ≡ true)
+    }
+{
     v1 && projects && project && sites && site && nodes && node
+}
+
+/// A peer URL is safe to normalize only after its authority and path have
+/// passed the same host-independent checks as the control endpoint.
+pub fn valid_peer_parts(
+    secure: bool,
+    authority: bool,
+    no_parameters: bool,
+    no_lan_path: bool,
+) -> bool
+    ensures {
+        result ≡ true → (secure ≡ true) × (authority ≡ true)
+            × (no_parameters ≡ true) × (no_lan_path ≡ true)
+    }
+{
+    secure && authority && no_parameters && no_lan_path
 }
 /// A bearer token may be sent in a single HTTP header value.
 pub fn valid_token(token: &[u8]) -> bool {

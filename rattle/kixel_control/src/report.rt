@@ -18,11 +18,15 @@ pub fn valid_component(value: &[u8]) -> bool {
 
 /// Compute a report timestamp from the wall-clock origin and steady elapsed
 /// milliseconds without allowing arithmetic to wrap.
-pub fn timestamp_millis(origin: u64, elapsed: u64) -> u64 {
+pub fn timestamp_millis(origin: u64, elapsed: u64) -> u64
+    ensures { result ≥ origin × result ≥ elapsed }
+{
     origin.saturating_add(elapsed)
 }
 
 /// Keep aggregation keyed by tier and role, never by a path or session label.
-pub fn role_slot(publisher: bool) -> u8 {
+pub fn role_slot(publisher: bool) -> u8
+    ensures { result ≡ 0 ⊎ result ≡ 1 }
+{
     if publisher { 0 } else { 1 }
 }

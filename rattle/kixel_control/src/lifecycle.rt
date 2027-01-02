@@ -14,7 +14,9 @@ pub fn startup_transition(
     cached_snapshot: bool,
     cached_identity: bool,
     ca_matches: bool,
-) -> u8 {
+) -> u8
+    ensures { result ≡ 1 → (enrolled ≡ true) × (stream_valid ≡ true) }
+{
     if enrolled && stream_valid && ca_matches {
         1
     } else if enrolled && stream_valid {
@@ -39,7 +41,9 @@ pub fn generation_change(kixel_changed: bool, draining: bool) -> u8 {
 }
 
 /// Generation transitions are stable, begin-drain, draining, or handoff.
-pub fn generation_transition(kixel_changed: bool, draining: bool, withdrawn: bool) -> u8 {
+pub fn generation_transition(kixel_changed: bool, draining: bool, withdrawn: bool) -> u8
+    ensures { result ≡ 4 → (draining ≡ true) × (withdrawn ≡ true) }
+{
     if draining && withdrawn {
         4
     } else if draining {
