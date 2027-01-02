@@ -28,7 +28,6 @@ impl Pair {
             payload,
             received,
         } = self;
-        payload[0] = payload[0].wrapping_add(1);
         let (writes, reads) = tokio::join!(
             async {
                 let (mut sent, mut calls) = (0, 0);
@@ -64,6 +63,7 @@ impl Pair {
 }
 
 struct Tcp {
+    round: u32,
     pairs: Vec<Pair>,
     proxy: Option<Proxy>,
     rt: Runtime,
@@ -102,7 +102,12 @@ fn setup(count: usize, size: usize, proxy: bool, workers: usize) -> Tcp {
         }
         (pairs, proxy)
     });
-    Tcp { pairs, proxy, rt }
+    Tcp {
+        round: 0,
+        pairs,
+        proxy,
+        rt,
+    }
 }
 
 impl Drop for Tcp {
@@ -116,6 +121,17 @@ impl Drop for Tcp {
                 assert_eq!(pair.client.read(&mut [0]).await.unwrap(), 0);
             }
         });
+    }
+}
+
+// Stamp every tunnel chunk before timing. The low three bytes of each
+// word hold its position and the high byte identifies the stream.
+fn stamp(tcp: &mut Tcp) {
+    tcp.round = tcp.round.wrapping_add(1);
+    for pair in &mut tcp.pairs {
+        for chunk in pair.payload.chunks_mut(16 * 1024) {
+            chunk[3..7].copy_from_slice(&tcp.round.to_le_bytes());
+        }
     }
 }
 
@@ -153,39 +169,39 @@ fn size(n: usize) -> usize {
     if n == 1 { 1024 * 1024 } else { 64 * 1024 }
 }
 
-#[bench(args = [1,16,256], setup = |n| setup(n, size(n), false, 1), after = verify, bytes = |n| n * size(n))]
+#[bench(args = [1,16,256], setup = |n| setup(n, size(n), false, 1), before = stamp, after = verify, bytes = |n| n * size(n))]
 fn raw(tcp: &mut Tcp) {
     transfer(tcp, false);
 }
 
-#[bench(args = [1,16,256], setup = |n| setup(n, size(n), true, 1), after = verify, bytes = |n| n * size(n))]
+#[bench(args = [1,16,256], setup = |n| setup(n, size(n), true, 1), before = stamp, after = verify, bytes = |n| n * size(n))]
 fn proxy(tcp: &mut Tcp) {
     transfer(tcp, false);
 }
 
-#[bench(args = [2,4], setup = |w| setup(16, size(16), false, w), after = verify, bytes = 16 * size(16))]
+#[bench(args = [2,4], setup = |w| setup(16, size(16), false, w), before = stamp, after = verify, bytes = 16 * size(16))]
 fn raw_workers(tcp: &mut Tcp) {
     transfer(tcp, false);
 }
 
-#[bench(args = [2,4], setup = |w| setup(16, size(16), true, w), after = verify, bytes = 16 * size(16))]
+#[bench(args = [2,4], setup = |w| setup(16, size(16), true, w), before = stamp, after = verify, bytes = 16 * size(16))]
 fn proxy_workers(tcp: &mut Tcp) {
     transfer(tcp, false);
 }
 
-#[bench(setup = || setup(1, 64, false, 1), after = verify)]
+#[bench(setup = || setup(1, 64, false, 1), before = stamp, after = verify)]
 fn raw_rpc(tcp: &mut Tcp) {
     transfer(tcp, true);
 }
 
-#[bench(setup = || setup(1, 64, true, 1), after = verify)]
+#[bench(setup = || setup(1, 64, true, 1), before = stamp, after = verify)]
 fn proxy_rpc(tcp: &mut Tcp) {
     transfer(tcp, true);
 }
 
 // Probe the full expose mapping directly. Each refusal must come from the
 // permit check, never a connect failure, a reset or an unanswered dial.
-#[bench(setup = || setup(PER_MAPPING, 64, true, 1), after = verify)]
+#[bench(setup = || setup(PER_MAPPING, 64, true, 1), before = stamp, after = verify)]
 fn capacity(tcp: &mut Tcp) {
     let tunnels = tcp
         .proxy

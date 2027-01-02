@@ -24,7 +24,8 @@ and check work counters before comparing costs.
 
 - TCP bulk sends 1 MiB on one stream or 64 KiB each on 16 or 256
   concurrent streams. Setup tags each eight-byte word with its stream
-  and position so a repeated chunk cannot mask a lost one.
+  and position. Before each timed call, stamp every 16 KiB chunk with
+  the round number to catch stale data at the same offset too.
   `endpoint_io_calls` counts successful payload
   reads and writes at the two test endpoints, excluding would-block,
   readiness and internal proxy syscalls. RPC measures one 64-byte
