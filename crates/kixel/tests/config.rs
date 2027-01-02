@@ -17,6 +17,7 @@ fn refuse(args: &[&str]) -> String {
     assert!(output.stdout.is_empty());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(!error.contains(SECRET), "{error}");
+    assert!(!error.starts_with("Error: error:"), "{error}");
     error
 }
 
@@ -27,9 +28,35 @@ fn inline_tokens_preempt_other_diagnostics_and_help() {
         for first in ["--", "--listen", "unexpected", "--help", "--version"] {
             assert_eq!(
                 refuse(&[first, &token]),
-                format!("Error: error: unrecognized argument: {flag}\n")
+                format!("Error: unrecognized argument: {flag}\n")
             );
         }
+    }
+}
+
+#[test]
+fn help_and_version_reject_attached_values_without_echoing_secrets() {
+    for flag in ["--help", "--version"] {
+        for attached in [format!("{flag}={SECRET}"), format!("{flag}=")] {
+            assert_eq!(
+                refuse(&[&attached]),
+                format!("Error: unexpected value for {flag}\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_diagnostics_never_double_prefix_error() {
+    for args in [
+        &["--unknown"][..],
+        &["--listen"],
+        &["unexpected"],
+        &["--listen=127.0.0.1:0", "--listen=127.0.0.1:1"],
+        &["--kixel=maybe"],
+    ] {
+        let error = refuse(args);
+        assert!(error.starts_with("Error: "), "{args:?}: {error}");
     }
 }
 
@@ -97,5 +124,83 @@ fn wildcard_and_mapped_dial_binds_need_explicit_permission() {
     for bind in ["0.0.0.0:0", "udp://[::]:0", "[::ffff:127.0.0.1]:1234"] {
         let error = refuse(&[&format!("--dial={bind}=test")]);
         assert!(error.contains("is not loopback"), "{error}");
+    }
+}
+
+#[test]
+fn malformed_urls_and_missing_tokens_do_not_expose_credentials() {
+    let url = format!("https://user:{SECRET}@bad host/?jwt={SECRET}");
+    assert!(refuse(&["--", &url]).contains("unexpected positional argument"));
+    for flag in ["--peer", "--upstream"] {
+        let error = refuse(&[
+            "--listen-cert=cert",
+            "--listen-key=key",
+            "--mesh-ca=ca",
+            "--peer-cert=mesh",
+            "--peer-key=key",
+            flag,
+            &url,
+        ]);
+        assert!(error.contains("invalid peer URL"), "{error}");
+    }
+    let error = refuse(&[
+        "--listen-cert=cert",
+        "--listen-key=key",
+        &format!("--upstream=https://relay.example/?token={SECRET}"),
+    ]);
+    assert!(error.contains("needs token_file"), "{error}");
+}
+
+#[test]
+fn config_and_key_errors_do_not_quote_file_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("input");
+    for (flag, body, why) in [
+        (
+            "--config",
+            format!("# settings\npeer = ['https://relay/?jwt={SECRET}'"),
+            "at line 2",
+        ),
+        (
+            "--config",
+            format!("[kixel]\nenabled = '{SECRET}'"),
+            "invalid relay configuration at kixel.enabled",
+        ),
+        (
+            "--auth-key",
+            format!(r#"{{"kty":"oct","alg":"{SECRET}"}}"#),
+            "failed to load --auth-key",
+        ),
+    ] {
+        std::fs::write(&file, body).unwrap();
+        let error = refuse(&[flag, file.to_str().unwrap()]);
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[test]
+fn invalid_upstream_tokens_do_not_disclose_claims() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    for (claims, why) in [
+        (format!(r#"{{"{SECRET}":true}}"#), "not a MoQ claims object"),
+        (format!(r#"{{"root":"{SECRET}/*"}}"#), "invalid token root"),
+        (
+            format!(r#"{{"root":"{SECRET}"}}"#),
+            "does not overlap URL root",
+        ),
+    ] {
+        let token = format!("header.{}.{SECRET}", URL_SAFE_NO_PAD.encode(claims));
+        std::fs::write(&file, token).unwrap();
+        let error = refuse(&[
+            "--listen-cert=cert",
+            "--listen-key=key",
+            "--upstream=https://relay.example/tenant",
+            "--token-file",
+            file.to_str().unwrap(),
+        ]);
+        assert!(error.contains(why), "{error}");
     }
 }

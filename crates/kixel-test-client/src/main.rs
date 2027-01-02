@@ -71,15 +71,25 @@ async fn publish_and_subscribe(token_path: PathBuf, ca: PathBuf) -> Result<()> {
         .connect(url)
         .await
         .context("connect subscriber")?;
-    let broadcast = subscriber.consume().request("cam", None).await?;
-    let mut track = broadcast.track("video")?.subscribe(None).await?;
+    let broadcast = tokio::time::timeout(
+        Duration::from_secs(10),
+        subscriber.consume().request("cam", None),
+    )
+    .await
+    .context("subscriber broadcast request timed out")??;
+    let mut track = tokio::time::timeout(
+        Duration::from_secs(10),
+        broadcast.track("video")?.subscribe(None),
+    )
+    .await
+    .context("subscriber track subscribe timed out")??;
     let mut group = tokio::time::timeout(Duration::from_secs(10), track.recv_group())
         .await
         .context("subscriber receive timed out")??
         .context("publisher did not send a group")?;
-    let frame = group
-        .read_frame()
-        .await?
+    let frame = tokio::time::timeout(Duration::from_secs(10), group.read_frame())
+        .await
+        .context("subscriber frame read timed out")??
         .context("publisher sent no frame")?;
     if frame.payload.as_ref() != b"nixos-service-check" {
         bail!("subscriber received an unexpected frame");

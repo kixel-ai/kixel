@@ -25,11 +25,8 @@ use crate::config::normalize_hash;
 
 pub(super) fn private(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            kixel_hash::is_private_ipv4(a, b)
-        }
-        IpAddr::V6(ip) => kixel_hash::is_private_ipv6(ip.octets()[0]),
+        IpAddr::V4(ip) => ip.is_private() || matches!(ip.octets(), [100, 64..=127, _, _]),
+        IpAddr::V6(ip) => ip.is_unique_local(),
     }
 }
 
