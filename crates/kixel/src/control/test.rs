@@ -2107,11 +2107,20 @@ async fn failed_persistence_withdraws_the_revoked_tunnel_before_drain() {
         client.apply(&mut dialing).await;
         dialing.links(1).await;
         let mut tcp = traffic(&dialing, dialing.live.bound[0]).await;
+        let inbound = server.connect(client.addr).await.unwrap();
+        // Keep the retiring relay observable. A stopped relay would also
+        // close TCP if the revocation had never taken effect.
+        let mut shutdown = dialing.live.shutdown.clone();
+        let guard = shutdown.serve();
         fs::remove_file(client.path("snapshot.json")).unwrap();
         fs::create_dir(client.path("snapshot.json")).unwrap();
         client.snapshot["revoked_certs"] = json!([leaf["hash"]]);
         client.events.send(client.snapshot.clone()).unwrap();
+        timeout(WAIT, shutdown.started()).await.unwrap();
+        assert!(dialing.live.cluster.peers().snapshot().peers.is_empty());
+        let _ = timeout(WAIT, inbound.closed()).await.expect("old lease survived failed write");
         assert!(!matches!(timeout(WAIT, tcp.read(&mut [0])).await.expect("revoked tunnel survived failed write"), Ok(n) if n > 0));
+        drop(guard);
         let err = timeout(WAIT, dialing.task).await.unwrap().unwrap().unwrap_err();
         assert!(err.is::<tempfile::PersistError>(), "{err:#}");
         serving.stop().await;
@@ -2131,8 +2140,8 @@ async fn undialable_update_preserves_the_offline_snapshot() {
         panel.snapshot["upstreams"] = json!([{"url":"wss://localhost/project", "root":"project", "token": token(&signing, "edge")}]);
         panel.events.send(panel.snapshot.clone()).unwrap();
         let err = timeout(WAIT, node.task).await.unwrap().unwrap().unwrap_err();
-        assert!(matches!(err.downcast_ref::<moq_tokio::Error>(), Some(moq_tokio::Error::Undialable { .. })), "{err:#}");
         assert_eq!(fs::read(panel.path("snapshot.json")).unwrap(), saved);
+        assert!(matches!(err.downcast_ref::<moq_tokio::Error>(), Some(moq_tokio::Error::Undialable { .. })), "{err:#}");
         panel.status.set([503]);
         panel.stream_status.set([503]);
         panel.start(&[]).await.stop().await;
