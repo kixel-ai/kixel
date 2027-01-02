@@ -412,7 +412,7 @@ impl Dials {
                                 .as_secs(),
                             now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                             rules.revoked.contains(hash),
-                            pin.authorities.is_empty(),
+                            !pin.authorities.is_disjoint(&rules.revoked),
                         ) != 0
                     });
                     pins.extend(candidates.keys().cloned());
