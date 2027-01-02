@@ -996,3 +996,89 @@ fn structured_admission_refusal_reasons_map_to_session_errors() {
         SessionError::Unauthorized,
     );
 }
+
+#[test]
+fn compiled_rules_normalize_both_pins_and_revocations() {
+    let leaf = "ab".repeat(32);
+    let issuer = "cd".repeat(32);
+    let formatted = |byte: &str| format!("SHA256:{}", format!("{byte}:").repeat(32));
+    let request = tls_request(&leaf, &[&leaf, &issuer]);
+    let policy = Policy::new(
+        None,
+        vec![peer_admission(&leaf)],
+        [formatted("CD")].into(),
+        true,
+    );
+    assert!(
+        policy.admit(&request).is_err(),
+        "noncanonical issuer revocation was ignored"
+    );
+
+    let pinned = Policy::new(
+        None,
+        vec![peer_admission(&formatted("AB"))],
+        BTreeSet::new(),
+        true,
+    );
+    let lease = pinned.admit(&request).unwrap();
+    let mut rules = pinned.rules();
+    rules.deadlines.insert(formatted("AB"), wall(100));
+    rules.revoked.insert(formatted("AB"));
+    pinned.replace(rules);
+    assert_eq!(closed(&lease), std::task::Poll::Ready(Reason::Forbidden));
+}
+
+#[test]
+fn malformed_rule_entries_abort_compilation_and_release_filters_exact_ids() {
+    let leaf = "ab".repeat(32);
+    let pin = leaf.as_bytes().to_vec();
+    let malformed = b"ab:cd::".to_vec();
+    let peer = engine::Configured {
+        id: "edge".into(),
+        root: None,
+        certificates: vec![(pin.clone(), Some(10)), (pin.clone(), Some(7))],
+        publish: vec!["cam".into()],
+        subscribe: vec![],
+        directions: engine::Directions {
+            dial: vec![],
+            accept: vec![],
+            push: vec![],
+            listen: vec![],
+        },
+    };
+    let mut invalid = peer.clone();
+    invalid.certificates.push((malformed.clone(), None));
+    assert_eq!(
+        engine::new_rules(vec![peer.clone(), invalid], vec![], true, None).unwrap_err(),
+        engine::HashError::Separators
+    );
+    assert_eq!(
+        engine::new_rules(vec![peer.clone()], vec![pin, malformed], true, None).unwrap_err(),
+        engine::HashError::Separators
+    );
+
+    let rules =
+        || engine::new_rules(vec![peer.clone()], vec![], true, Some("edge".into())).unwrap();
+    let mut state = engine::new_engine(rules());
+    let admit = |state: &mut engine::PolicyEngine, hash: &str| {
+        let cert = engine::certificate(hash.as_bytes(), vec![], Some(5)).unwrap();
+        engine::admit_peer(state, cert, false, false, vec![], "")
+    };
+    assert_eq!(
+        admit(&mut state, &"cd".repeat(32)),
+        Err(Refusal::UnknownPeer)
+    );
+    for id in 0..4 {
+        let (actual, grant) = admit(&mut state, &leaf).unwrap();
+        assert_eq!(actual, id);
+        assert_eq!(grant.expires, Some(10));
+        assert_eq!(grant.tier.as_deref(), Some("edge"));
+    }
+    engine::release(&mut state, vec![3, 1, 1, 99]);
+    let (id, grant) = admit(&mut state, &leaf).unwrap();
+    assert_eq!(id, 4);
+    assert_eq!(
+        engine::replace_rules(&mut state, rules(), 0),
+        [0, 2, 4].map(|id| (id, Action::Update(grant.clone())))
+    );
+}

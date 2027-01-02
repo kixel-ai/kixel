@@ -1242,3 +1242,49 @@ async fn client_and_peer_refusals_report_structured_session_errors_on_real_node(
 
     super::stop_node(node).await;
 }
+
+#[tokio::test]
+async fn signed_client_scopes_stay_inside_the_requested_subtree() {
+    let fixture = super::Fixture::new();
+    let mut cli = fixture.cli("edge");
+    cli.kixel = Some(true);
+    let node = super::start_node(crate::test::resolve(cli)).await;
+    let claims = Claims::default()
+        .with_root("tenant")
+        .with_publish(prefixes(&["cam/upload", "camera"]))
+        .with_subscribe(prefixes(&["cam/view", "camera"]))
+        .with_push(prefixes(&["cam/send", "camera"]))
+        .with_listen(prefixes(&["cam/receive", "camera"]));
+    let jwt = fixture.signing.sign(&claims).unwrap();
+    let request = |path: &str, kind| {
+        let mut req = node.auth.request(Transport::Embedded, path);
+        req.token = Some(Token::new(kind, jwt.clone()));
+        req
+    };
+    for (path, kind) in [
+        ("/tenant/cam", 1),
+        ("/tenant/c", Token::OUT_OF_BAND),
+        ("/tenant/camx", Token::OUT_OF_BAND),
+        ("/tenants/cam", Token::OUT_OF_BAND),
+    ] {
+        assert!(
+            matches!(
+                node.auth.admit(request(path, kind)).await,
+                Err(moq_relay::auth::Error::Refused(_))
+            ),
+            "{path}, kind {kind}"
+        );
+    }
+    let lease = node
+        .auth
+        .admit(request("/tenant/cam", Token::OUT_OF_BAND))
+        .await
+        .unwrap();
+    let grant = lease.granted();
+    assert_eq!(grant.publish.path, prefixes(&["upload"]));
+    assert_eq!(grant.subscribe.path, prefixes(&["view"]));
+    assert_eq!(grant.push, prefixes(&["send"]));
+    assert_eq!(grant.listen, prefixes(&["receive"]));
+    drop(lease);
+    super::stop_node(node).await;
+}

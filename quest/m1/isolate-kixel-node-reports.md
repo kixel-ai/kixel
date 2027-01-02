@@ -108,4 +108,3 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 ## Related
 
 - [Adopt totals-only moq_stats::Producer and single mounted report broadcast](/quest/m2/adopt-moq-stats-producer.md) - relies on this `.kixel/` isolation for its `.kixel/self/node/<id>` internal report path
-- [Close remaining kixel_policy and kixel_hash AnTT proof gaps](/quest/m3/harden-kixel-policy-proofs.md) - extends `kixel_policy`'s remaining AnTT theorems

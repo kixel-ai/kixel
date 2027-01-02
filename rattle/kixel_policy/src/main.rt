@@ -11,15 +11,16 @@ use engine::{
 };
 
 fn main() -> u8 {
-    let mut engine = new_engine(new_rules(Vec::new(), Vec::new(), false, None));
+    let Ok(initial) = new_rules(Vec::new(), Vec::new(), false, None) else {
+        return 1;
+    };
+    let mut engine = new_engine(initial);
     if let Ok(cert) = certificate(b"00", Vec::new(), None) {
         let _ = admit_peer(&mut engine, cert, false, false, Vec::new(), "");
     }
-    let _ = replace_rules(
-        &mut engine,
-        new_rules(Vec::new(), Vec::new(), true, None),
-        0,
-    );
+    if let Ok(rules) = new_rules(Vec::new(), Vec::new(), true, None) {
+        let _ = replace_rules(&mut engine, rules, 0);
+    }
     release(&mut engine, Vec::new());
     let _ = client_token(false, false, None, query_jwts(Vec::new()));
     let claims = Claims {

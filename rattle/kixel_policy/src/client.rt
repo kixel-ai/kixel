@@ -47,13 +47,15 @@ pub(crate) fn has_kixel(path: &[u8]) -> bool
 }
 
 #[derive(Clone, Copy)]
-enum Hidden {
+pub(crate) enum Hidden {
     Start,
     Other,
     Escape,
 }
 
-fn step_hidden(state: Hidden, byte: u8) -> Hidden {
+fn step_hidden(state: Hidden, byte: u8) -> Hidden
+    ensures { result ≡ specs.hidden_step state byte }
+{
     use Hidden::*;
     match (state, byte) {
         (Escape, _) => Other,
@@ -63,9 +65,11 @@ fn step_hidden(state: Hidden, byte: u8) -> Hidden {
     }
 }
 
-fn has_hidden(path: &[u8]) -> bool {
+fn has_hidden(path: &[u8]) -> bool
+    ensures { result ≡ specs.has_hidden path.now }
+{
     let mut state = Hidden::Start;
-    for &byte in path {
+    'bytes: for &byte in path {
         if byte == b'.' && matches!(state, Hidden::Start) {
             return true;
         }
@@ -124,6 +128,11 @@ pub fn client_token(
         | Ok token ↦ (configured ≡ true)
             × (attached ≡ false → length query.values ≤ 1)
             × (attached ≡ true → setup ≡ Some (0, token))
+            × (attached ≡ false →
+                elim setup [
+                  | None ↦ query.values ≡ [ token ]
+                  | Some pair ↦ (pair ≡ (0, token)) × ((query.values ≡ []) ⊎ (query.values ≡ [ token ]))
+                ])
         | Err _ ↦ ⊤
         ]
     }
@@ -172,9 +181,31 @@ pub struct Claims {
     pub expires: Option<u64>,
 }
 
+fn odd_backslashes(prefix: &[u8]) -> bool
+    ensures { result ≡ specs.odd (specs.reverse prefix.now) }
+{
+    let mut bytes = prefix;
+    let mut odd = false;
+    'slashes: while let Some((&last, rest)) = bytes.split_last() {
+        if last != b'\\' {
+            return odd;
+        }
+        odd = !odd;
+        bytes = rest;
+    }
+    odd
+}
+
 // Both arguments are normalized. A trailing odd backslash would escape
 // the slash after the prefix and end the match inside a segment.
-fn below<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+fn below<'a>(path: &'a str, prefix: &str) -> Option<&'a str>
+    ensures {
+        elim result [
+        | Some rest ↦ specs.below path.now prefix.now ≡ Some rest.now
+        | None ↦ specs.below path.now prefix.now ≡ None
+        ]
+    }
+{
     if prefix.is_empty() {
         return Some(path);
     }
@@ -182,22 +213,24 @@ fn below<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
     if rest.is_empty() {
         return Some("");
     }
-    if prefix.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1 {
+    if odd_backslashes(prefix.as_bytes()) {
         return None;
     }
-    rest.strip_prefix('/')
+    rest.strip_prefix("/")
 }
 
 // Prefix::rooted validates the joined text even for push/listen when
 // kixel is off. Enforce Path::MAX_BYTES and Path::MAX_PARTS before
 // dropping any of those grants. Both inputs are already normalized.
-fn valid_rooted(path: &str) -> bool {
+fn valid_rooted(path: &str) -> bool
+    ensures { result ≡ specs.valid path.now }
+{
     if path.len() > 4096 {
         return false;
     }
-    let mut parts = 1;
+    let mut parts = 1u8;
     let mut escape = false;
-    for byte in path.bytes() {
+    'bytes: for &byte in path.as_bytes() {
         if escape {
             if byte != b'\\' && byte != b'/' {
                 return false;
@@ -222,12 +255,20 @@ fn scope(
     suffix: &str,
     root: &str,
     allow_hidden_extra: bool,
-) -> Result<Prefixes, Refusal> {
+) -> Result<Prefixes, Refusal>
+    ensures {
+        elim result [
+        | Ok out ↦ (out ≡ specs.project_paths suffix.now root.now allow_hidden_extra paths)
+            × specs.Within root.now paths
+        | Err _ ↦ ⊤
+        ]
+    }
+{
     let mut result = Vec::new();
     if !root.is_empty() && !paths.is_empty() && !valid_rooted(root) {
         return Err(Refusal::Path);
     }
-    for path in paths {
+    'paths: for path in paths {
         if !root.is_empty() {
             let mut full = root.to_string();
             if !path.is_empty() {

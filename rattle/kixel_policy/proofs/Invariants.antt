@@ -2,10 +2,15 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.kixel_policy.crate.given as given
 from Rattle.kixel_policy.specs use
-    Events, NoJwt, NoKixelSubscribe, Unrevoked, filter_kixel, find_peer, has_kixel, scan_kixel
-from Rattle.kixel_policy.types use engine-Action as Action
+    Blocked, Chain, Entries, Events, Fits, Hash, Hashes, NoJwt, NoKixelSubscribe, Pins, Unrevoked,
+    by_leaf, filter_kixel, find_peer, has_kixel, hidden, includes, odd, project_paths, requested,
+    scan_kixel, scan_root
+from Rattle.kixel_policy.types use
+    client-Hidden as Hidden, engine-Action as Action, engine-Lease as Lease, engine-Peer as Peer
 from Rattle.std.specs.Collections.BTree use Each
-from RattleGenerated.Prelude use List, false, ℕ, ◌++◌, ◌≡◌
+from RattleGenerated.Prelude use
+    List, None, Option, [], cond, false, length, not, true, ℕ, ◌++◌, ◌+◌, ◌||◌, ◌≡◌
+from std.List use reverse
 
 abbrev pub client-has_kixel {𝓁} : given.client-has_kixel-given {𝓁, _}
 client-has_kixel = record {
@@ -26,22 +31,92 @@ engine-clear = record {
       Each allowed now.chain-iterator → Each allowed now.cert.now.chain;
 }
 
+abbrev pub engine-admit_peer {𝓁} : given.engine-admit_peer-given {𝓁, _}
+engine-admit_peer = record {
+  peers = λ now.
+      by_leaf now.args.engine.old.rules.peers now.args.cert.leaf
+      ≡ by_leaf now.peers-iterator now.args.cert.leaf;
+}
+
 abbrev pub engine-action {𝓁} : given.engine-action-given {𝓁, _}
 engine-action = record {
   peers = λ now.
-      find_peer now.rules.now.peers now.lease.now.peer ≡ find_peer now.peers-iterator now.lease.now.peer;
+      find_peer now.rules.now.peers now.lease.now.peer
+      ≡ find_peer now.peers-iterator now.lease.now.peer;
 }
 
 abbrev pub engine-replace_rules {𝓁} : given.engine-replace_rules-given {𝓁, _}
 engine-replace_rules = record {
   leases = λ now.
       let All = Events now.rules now.now in
-      (tail : List (ℕ × Action))
-      → All now.leases-iterator tail
-      → All now.args.engine.old.active (now.events ++ tail);
+      (tail : List (ℕ × Action)) (rest : List Lease)
+      → All now.leases-iterator tail rest
+      → All now.args.engine.old.active (now.events ++ tail) (now.kept ++ rest);
 }
 
 abbrev pub client-query_jwts {𝓁} : given.client-query_jwts-given {𝓁, _}
 client-query_jwts = record {
   fields = λ now. now.query.present ≡ false → NoJwt now.fields-iterator → NoJwt now.args.fields;
+}
+
+abbrev pub engine-compile_peer {𝓁} : given.engine-compile_peer-given {𝓁, _}
+engine-compile_peer = record {
+  pins = λ now.
+      (out : Hashes) (end : Option ℕ)
+      → Pins now.pins-iterator now.hashes now.deadline out end
+      → Pins now.args.peer.certificates [] None out end;
+}
+
+abbrev pub engine-new_rules {𝓁} : given.engine-new_rules-given {𝓁, _}
+engine-new_rules = record {
+  entries = λ now.
+      (tail : List Peer)
+      → Entries now.entries-iterator tail
+      → Entries now.args.peers (now.entries ++ tail);
+  blocked = λ now.
+      (out : Hashes)
+      → Blocked now.blocked-iterator now.blocked out
+      → Blocked now.args.revoked [] out;
+}
+
+abbrev pub engine-certificate {𝓁} : given.engine-certificate-given {𝓁, _}
+engine-certificate = record {
+  chain = λ now.
+      (tail : List Hash)
+      → Chain now.chain-iterator tail
+      → Chain now.args.chain (now.normalized ++ tail);
+}
+
+abbrev pub engine-release {𝓁} : given.engine-release-given {𝓁, _}
+engine-release = record {
+  ids = λ now.
+      (id : ℕ)
+      → requested now.args.ids id ≡ (includes now.gone id || requested now.ids-iterator id);
+}
+
+abbrev pub client-has_hidden {𝓁} : given.client-has_hidden-given {𝓁, _}
+client-has_hidden = record {
+  bytes = λ now. hidden Hidden.Start now.args.path.now ≡ hidden now.state now.bytes-iterator;
+}
+
+abbrev pub client-odd_backslashes {𝓁} : given.client-odd_backslashes-given {𝓁, _}
+client-odd_backslashes = record {
+  slashes = λ now.
+      odd (reverse now.args.prefix.now)
+      ≡ cond now.odd (not (odd (reverse now.bytes.now))) (odd (reverse now.bytes.now));
+  slashes-measure = λ now. length now.bytes;
+}
+
+abbrev pub client-valid_rooted {𝓁} : given.client-valid_rooted-given {𝓁, _}
+client-valid_rooted = record {
+  bytes = λ now.
+      scan_root false 1 now.args.path.now ≡ scan_root now.escape now.parts now.bytes-iterator;
+}
+
+abbrev pub client-scope {𝓁} : given.client-scope-given {𝓁, _}
+client-scope = record {
+  paths = λ now.
+      let f = project_paths now.args.suffix.now now.args.root.now now.args.allow_hidden_extra in
+      (now.result ++ f now.paths-iterator ≡ f now.args.paths)
+      × (Fits now.args.root.now now.paths-iterator → Fits now.args.root.now now.args.paths);
 }
