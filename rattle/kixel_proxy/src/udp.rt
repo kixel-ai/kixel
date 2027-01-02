@@ -1,0 +1,169 @@
+//! Sessions are indexed by the socket adapter's sender table. Only the
+//! listener inserts or replaces entries. The receiver can close at any time.
+
+use crate::tcp::SocketError;
+use std::collections::HashSet;
+
+/// Result of looking up the client and atomically reserving a channel slot.
+#[derive(Clone, Copy)]
+pub enum Delivery {
+    Reserved,
+    Full,
+    Closed,
+    Missing,
+    Reaped,
+}
+
+#[derive(Clone, Copy)]
+pub enum Dispatch {
+    Forward,
+    DropFull,
+    Reap,
+    Reject,
+    Start(usize),
+}
+
+/// Start supplies the capacity of the new queue. The first packet bypasses
+/// it. Reap asks for one sweep of dead senders before deciding at the limit.
+#[inline]
+pub fn dispatch(entries: usize, delivery: Delivery) -> Dispatch
+    ensures { specs.Bounded entries delivery result }
+{
+    match delivery {
+        Delivery::Reserved => Dispatch::Forward,
+        Delivery::Full => Dispatch::DropFull,
+        Delivery::Closed => Dispatch::Start(64),
+        Delivery::Missing if entries >= 128 => Dispatch::Reap,
+        _ if entries >= 128 => Dispatch::Reject,
+        _ => Dispatch::Start(64),
+    }
+}
+
+pub fn supports_udp(protocol: &[u8]) -> bool
+    ensures { result ≡ true ↔ protocol.now ≡ [ 117, 100, 112 ] }
+{
+    protocol == b"udp"
+}
+
+pub fn idle_seconds() -> u64
+    ensures { result ≡ 60 }
+{
+    60
+}
+
+const MAX_PACKET: usize = 65_507;
+
+pub fn max_packet() -> usize
+    ensures { result ≡ 65507 }
+{
+    MAX_PACKET
+}
+
+/// The tunnel may allow a larger datagram than the local UDP socket.
+#[inline]
+pub fn fits_packet(size: usize) -> bool
+    ensures { result ≡ true ↔ size ≤ 65507 }
+{
+    size <= MAX_PACKET
+}
+
+#[derive(Clone, Copy)]
+pub enum PacketAction {
+    Retry(Address),
+    Drop,
+    End,
+}
+
+pub fn transient(kind: SocketError, oversized: bool) -> bool {
+    match kind {
+        SocketError::Interrupted
+        | SocketError::WouldBlock
+        | SocketError::HostUnreachable
+        | SocketError::NetworkUnreachable
+        | SocketError::Reset
+        | SocketError::Refused => true,
+        _ => oversized,
+    }
+}
+
+/// All components of SocketAddr, including the address family and IPv6 zone.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Address {
+    pub ip: u128,
+    pub port: u16,
+    pub flow: u32,
+    pub scope: u32,
+    pub family: u8,
+}
+
+/// DNS results come from the mapping's configured target. Each attempt
+/// consumes an address, even if the subsequent bind or connect fails.
+#[derive(Drop)]
+pub struct Targets {
+    pending: Vec<Address>,
+    seen: HashSet<Address>,
+    replied: bool,
+}
+
+impl Targets {
+    pub fn new(mut addresses: Vec<Address>) -> Targets
+        ensures { (length result.pending ≡ length addresses) × (result.seen ≡ []) × (result.replied ≡ false) }
+    {
+        addresses.reverse();
+        Targets {
+            pending: addresses,
+            seen: HashSet::new(),
+            replied: false,
+        }
+    }
+
+    pub fn next_target(&mut self) -> Option<Address>
+        ensures { specs.Advances self.old result self.new }
+        ensures reply { self.new.replied ≡ self.old.replied }
+    {
+        'search: while let Some(address) = self.pending.pop() {
+            if self.seen.insert(address) {
+                return Some(address);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn awaiting_reply(&self) -> bool
+        ensures { result ≡ true ↔ self.now.replied ≡ false }
+    {
+        !self.replied
+    }
+
+    #[inline]
+    pub fn reply(&mut self)
+        ensures { self.new ≡ record self.old { replied = true } }
+    {
+        self.replied = true;
+    }
+
+    /// Connected sockets report ICMP errors on both send and receive.
+    /// None propagates a fatal socket error to the caller.
+    pub fn packet_error(&mut self, kind: SocketError, oversized: bool) -> Option<PacketAction>
+        ensures {
+            elim result [
+            | Some (types.udp-PacketAction.Retry a) ↦ (self.old.replied ≡ false) × specs.Advances self.old (Some a) self.new
+            | Some types.udp-PacketAction.End ↦ (self.old.replied ≡ false) × specs.Advances self.old None self.new
+            | _ ↦ self.new ≡ self.old
+            ]
+        }
+    {
+        if !self.replied && matches!(kind, SocketError::Reset | SocketError::Refused) {
+            return Some(match self.next_target() {
+                Some(address) => PacketAction::Retry(address),
+                None => PacketAction::End,
+            });
+        }
+        if transient(kind, oversized) {
+            Some(PacketAction::Drop)
+        } else {
+            None
+        }
+    }
+}

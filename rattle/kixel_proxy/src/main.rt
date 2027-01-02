@@ -1,0 +1,27 @@
+//! Reach the exported cores from a program so mir2rs retains their MIR.
+
+#![never_panics]
+#![total]
+
+pub mod tcp;
+pub mod udp;
+
+fn main() -> u8 {
+    let mut permits = tcp::Permits::new();
+    let _ = permits.acquire();
+    permits.release();
+    let _ = tcp::needs_zero_linger_rst(false, false);
+    let _ = tcp::timeouts();
+    let _ = tcp::accept_error(tcp::SocketError::Other, true);
+    let _ = udp::dispatch(0, udp::Delivery::Missing);
+    let _ = udp::supports_udp(b"udp");
+    let _ = udp::idle_seconds();
+    let _ = udp::fits_packet(1);
+    let _ = udp::max_packet();
+    let mut targets = udp::Targets::new(Vec::new());
+    let _ = targets.next_target();
+    let _ = targets.packet_error(tcp::SocketError::Reset, false);
+    let _ = targets.awaiting_reply();
+    targets.reply();
+    0
+}

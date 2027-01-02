@@ -10,17 +10,46 @@ use tokio::{
 };
 
 use crate::proxy::{
-    DialMapping, ExposeMapping, PROXY_DIAL_TIMEOUT, Proxies, TARGET_TIMEOUT, Workers, serve,
+    DialMapping, ExposeMapping, Pool, Proxies, Workers, dial_timeout, serve, socket_error,
+    target_timeout,
 };
 use kixel_net::stream::RefuseCode;
+use kixel_proxy::{Address, PacketAction, Targets, fits_packet, max_packet};
 use moq_relay::shutdown;
 
+#[cfg(test)]
 pub(crate) const UDP_MAX_SESSIONS: usize = 128;
-const UDP_SESSION_QUEUE: usize = 64;
-const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-// IPv4/IPv6 UDP's maximum payload. QUIC datagram paths are commonly smaller,
-// and kixel-net applies the current path limit when it drains each flow.
-const UDP_MAX_PACKET: usize = 65_507;
+
+fn idle_timeout() -> Duration {
+    Duration::from_secs(kixel_proxy::idle_seconds())
+}
+
+fn encode(address: SocketAddr) -> Address {
+    match address {
+        SocketAddr::V4(a) => Address {
+            ip: u32::from(*a.ip()).into(),
+            port: a.port(),
+            family: 4,
+            scope: 0,
+            flow: 0,
+        },
+        SocketAddr::V6(a) => Address {
+            ip: u128::from(*a.ip()),
+            port: a.port(),
+            family: 6,
+            scope: a.scope_id(),
+            flow: a.flowinfo(),
+        },
+    }
+}
+
+fn decode(a: Address) -> SocketAddr {
+    match a.family {
+        4 => SocketAddr::from(((a.ip as u32).to_be_bytes(), a.port)),
+        6 => std::net::SocketAddrV6::new(a.ip.into(), a.port, a.flow, a.scope).into(),
+        _ => unreachable!("only encoded socket addresses are returned"),
+    }
+}
 
 #[derive(Default)]
 struct Sessions {
@@ -32,90 +61,90 @@ impl Sessions {
         self.entries.retain(|_, send| !send.is_closed());
     }
 
-    /// Returns a new session only when this packet must start a flow.
+    /// Only this listener can insert. A reservation holds one free slot
+    /// across the decision, even if the worker is draining concurrently.
     fn dispatch(
         &mut self,
         client: SocketAddr,
-        mut packet: Vec<u8>,
+        packet: Vec<u8>,
     ) -> Option<(Vec<u8>, mpsc::Receiver<Vec<u8>>)> {
+        use kixel_proxy::{Delivery, Dispatch, dispatch};
         use mpsc::error::TrySendError;
-        if let Some(send) = self.entries.get(&client) {
-            match send.try_send(packet) {
-                Ok(()) => return None,
-                Err(TrySendError::Full(_)) => {
-                    tracing::warn!(%client, "dropping UDP packet for a full proxy session queue");
-                    return None;
-                }
-                Err(TrySendError::Closed(unsent)) => {
-                    self.entries.remove(&client);
-                    packet = unsent;
-                }
-            }
-        }
-        if self.entries.len() >= UDP_MAX_SESSIONS {
-            self.retain_open();
-            if self.entries.len() >= UDP_MAX_SESSIONS {
-                tracing::warn!(%client, limit = UDP_MAX_SESSIONS, "dropping UDP packet at session limit");
+
+        let action = {
+            let (delivery, slot) = match self.entries.get(&client).map(|send| send.try_reserve()) {
+                Some(Ok(slot)) => (Delivery::Reserved, Some(slot)),
+                Some(Err(TrySendError::Full(()))) => (Delivery::Full, None),
+                Some(Err(TrySendError::Closed(()))) => (Delivery::Closed, None),
+                None => (Delivery::Missing, None),
+            };
+            let action = dispatch(self.entries.len(), delivery);
+            if let Dispatch::Forward = action {
+                slot.expect("forward requires a reservation").send(packet);
                 return None;
             }
+            action
+        };
+        let action = if let Dispatch::Reap = action {
+            self.retain_open();
+            dispatch(self.entries.len(), Delivery::Reaped)
+        } else {
+            action
+        };
+        match action {
+            Dispatch::Start(capacity) => {
+                let (send, receive) = mpsc::channel(capacity);
+                self.entries.insert(client, send);
+                Some((packet, receive))
+            }
+            Dispatch::DropFull => {
+                tracing::warn!(%client, "dropping UDP packet for a full proxy session queue");
+                None
+            }
+            Dispatch::Reject => {
+                tracing::warn!(%client, limit = self.entries.len(), "dropping UDP packet at session limit");
+                None
+            }
+            Dispatch::Forward | Dispatch::Reap => unreachable!("dispatch already handled"),
         }
-        let (send, receive) = mpsc::channel(UDP_SESSION_QUEUE);
-        self.entries.insert(client, send);
-        Some((packet, receive))
+    }
+}
+
+// EMSGSIZE has no portable stable ErrorKind.
+fn message_too_large(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    return error.raw_os_error() == Some(libc::EMSGSIZE);
+    #[cfg(windows)]
+    return error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE);
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
     }
 }
 
 fn transient_packet(error: &io::Error) -> bool {
-    // EMSGSIZE has no portable stable ErrorKind.
-    #[cfg(unix)]
-    if error.raw_os_error() == Some(libc::EMSGSIZE) {
-        return true;
-    }
-    #[cfg(windows)]
-    if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) {
-        return true;
-    }
-    matches!(
-        error.kind(),
-        io::ErrorKind::Interrupted
-            | io::ErrorKind::WouldBlock
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionRefused
-    )
+    kixel_proxy::transient(socket_error(error), message_too_large(error))
 }
 
 struct TargetSocket {
     socket: UdpSocket,
-    remaining: std::vec::IntoIter<SocketAddr>,
-    replied: bool,
-}
-
-enum PacketAction {
-    Retry,
-    Drop,
-    End,
+    targets: Targets,
 }
 
 impl TargetSocket {
     async fn connect(addresses: impl Iterator<Item = SocketAddr>) -> Result<Self> {
-        let mut seen = std::collections::HashSet::new();
-        let mut remaining = addresses
-            .filter(|addr| seen.insert(*addr))
-            .collect::<Vec<_>>()
-            .into_iter();
-        let socket = Self::next_socket(&mut remaining).await?;
-        Ok(Self {
-            socket,
-            remaining,
-            replied: false,
-        })
+        let mut targets = Targets::new(addresses.map(encode).collect());
+        let first = targets.next_target().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "no UDP target addresses")
+        })?;
+        let socket = Self::next_socket(&mut targets, first).await?;
+        Ok(Self { socket, targets })
     }
 
-    async fn next_socket(remaining: &mut std::vec::IntoIter<SocketAddr>) -> Result<UdpSocket> {
-        let mut last_error = None;
-        for address in remaining {
+    async fn next_socket(targets: &mut Targets, mut next: Address) -> Result<UdpSocket> {
+        loop {
+            let address = decode(next);
             let bind = if address.is_ipv6() {
                 "[::]:0"
             } else {
@@ -128,41 +157,36 @@ impl TargetSocket {
             };
             match connect.await {
                 Ok(socket) => return Ok(socket),
-                Err(error) => last_error = Some(error),
+                Err(error) => match targets.next_target() {
+                    Some(address) => next = address,
+                    None => return Err(error.into()),
+                },
             }
         }
-        Err(last_error
-            .unwrap_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "no UDP target addresses")
-            })
-            .into())
     }
 
     async fn on_error(&mut self, error: io::Error) -> Result<PacketAction> {
-        if !self.replied
-            && matches!(
-                error.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
-            )
-        {
-            if self.remaining.len() == 0 {
-                return Ok(PacketAction::End);
+        let Some(action) = self
+            .targets
+            .packet_error(socket_error(&error), message_too_large(&error))
+        else {
+            return Err(error.into());
+        };
+        match action {
+            PacketAction::Retry(address) => {
+                self.socket = Self::next_socket(&mut self.targets, address).await?
             }
-            self.socket = Self::next_socket(&mut self.remaining).await?;
-            return Ok(PacketAction::Retry);
+            PacketAction::Drop => tracing::debug!(%error, "dropping UDP target packet"),
+            PacketAction::End => (),
         }
-        if transient_packet(&error) {
-            tracing::debug!(%error, "dropping UDP target packet");
-            return Ok(PacketAction::Drop);
-        }
-        Err(error.into())
+        Ok(action)
     }
 
     // Both initial sends and ICMP-triggered replays use the same error path.
     async fn send(&mut self, packet: &[u8]) -> Result<bool> {
         while let Err(error) = self.socket.send(packet).await {
             match self.on_error(error).await? {
-                PacketAction::Retry => continue,
+                PacketAction::Retry(_) => continue,
                 PacketAction::End => return Ok(false),
                 PacketAction::Drop => break,
             }
@@ -189,16 +213,16 @@ pub(crate) fn spawn_expose(
     let acceptor = flows
         .accept(kixel_net::stream::Claim::new(path))
         .context("claim exposed UDP path")?;
-    let permits = Arc::new(tokio::sync::Semaphore::new(UDP_MAX_SESSIONS));
+    let permits = Pool::new();
     proxies.tasks.spawn(serve(shutdown, async move |workers| {
         loop {
             tokio::task::consume_budget().await;
             let incoming = acceptor.accept().await;
-            if incoming.protocol() != "udp" {
+            if !kixel_proxy::supports_udp(incoming.protocol().as_bytes()) {
                 incoming.refuse(RefuseCode::UNSUPPORTED_PROTOCOL);
                 continue;
             }
-            let Ok(permit) = permits.clone().try_acquire_owned() else {
+            let Some(permit) = permits.acquire() else {
                 incoming.refuse(RefuseCode::NO_CAPACITY);
                 continue;
             };
@@ -218,7 +242,7 @@ async fn expose_udp(
     incoming: kixel_net::datagram::Incoming,
     connect: impl Future<Output = Result<TargetSocket>>,
 ) -> Result<()> {
-    match time::timeout(TARGET_TIMEOUT, connect)
+    match time::timeout(target_timeout(), connect)
         .await
         .context("UDP target setup timed out")
         .and_then(|result| result)
@@ -232,27 +256,27 @@ async fn expose_udp(
 }
 
 async fn run_expose_flow(flow: kixel_net::datagram::Flow, mut target: TargetSocket) -> Result<()> {
-    let mut packet = vec![0; UDP_MAX_PACKET];
-    let mut idle = std::pin::pin!(time::sleep(UDP_IDLE_TIMEOUT));
+    let mut packet = vec![0; max_packet()];
+    let mut idle = std::pin::pin!(time::sleep(idle_timeout()));
     let mut pending = None;
     loop {
         tokio::select! {
             received = kio::wait(|waiter| flow.poll_recv(waiter)) => {
                 let Some(received) = received.context("receive kixel UDP datagram")? else { return Ok(()); };
-                if received.len() > UDP_MAX_PACKET {
-                    tracing::warn!(size = received.len(), max = UDP_MAX_PACKET, "dropping oversized UDP datagram from kixel");
+                if !fits_packet(received.len()) {
+                    tracing::warn!(size = received.len(), max = max_packet(), "dropping oversized UDP datagram from kixel");
                     continue;
                 }
                 if !target.send(&received).await? { return Ok(()); }
-                if !target.replied { pending = Some(received); }
-                idle.as_mut().reset(Instant::now() + UDP_IDLE_TIMEOUT);
+                if target.targets.awaiting_reply() { pending = Some(received); }
+                idle.as_mut().reset(Instant::now() + idle_timeout());
             }
             received = target.socket.recv(&mut packet) => {
                 let size = match received {
                     Ok(size) => size,
                     Err(error) => {
                         match target.on_error(error).await? {
-                            PacketAction::Retry => {
+                            PacketAction::Retry(_) => {
                                 if let Some(packet) = &pending && !target.send(packet).await? {
                                     return Ok(());
                                 }
@@ -263,7 +287,7 @@ async fn run_expose_flow(flow: kixel_net::datagram::Flow, mut target: TargetSock
                         continue;
                     }
                 };
-                target.replied = true;
+                target.targets.reply();
                 let max = flow.max_datagram_size();
                 if size > max {
                     tracing::warn!(size, max, "UDP packet exceeds opening datagram limit; kixel-net will apply the current path limit");
@@ -272,7 +296,7 @@ async fn run_expose_flow(flow: kixel_net::datagram::Flow, mut target: TargetSock
                     .map_err(|error| anyhow::anyhow!(error))
                     .context("send target UDP packet to kixel")?;
                 pending = None;
-                idle.as_mut().reset(Instant::now() + UDP_IDLE_TIMEOUT);
+                idle.as_mut().reset(Instant::now() + idle_timeout());
             }
             _ = &mut idle => return Ok(()),
         }
@@ -309,8 +333,8 @@ async fn run_dial(
     workers: &mut Workers,
 ) -> Result<()> {
     let mut sessions = Sessions::default();
-    let mut cleanup = time::interval(UDP_IDLE_TIMEOUT / 2);
-    let mut packet = vec![0; UDP_MAX_PACKET];
+    let mut cleanup = time::interval(idle_timeout() / 2);
+    let mut packet = vec![0; max_packet()];
     loop {
         tokio::select! {
             received = socket.recv_from(&mut packet) => {
@@ -349,19 +373,19 @@ async fn run_dial_session(
     local: mpsc::Receiver<Vec<u8>>,
 ) -> Result<()> {
     let dial = kixel_net::stream::Dial::new(path).with_protocol("udp");
-    let mut dialing = tokio::time::timeout(PROXY_DIAL_TIMEOUT, flows.dial(dial, None))
+    let mut dialing = tokio::time::timeout(dial_timeout(), flows.dial(dial, None))
         .await
         .context("UDP flow dial timed out")?
         .context("UDP flow dial failed")?;
     let flow = tokio::time::timeout(
-        PROXY_DIAL_TIMEOUT,
+        dial_timeout(),
         kio::wait(|waiter| dialing.poll_accepted(waiter)),
     )
     .await
     .context("UDP flow accept timed out")?
     .context("UDP flow refused")?;
     send_to_flow(&flow, &first, client)?;
-    bridge_flow_socket(flow, socket, client, local, UDP_IDLE_TIMEOUT).await
+    bridge_flow_socket(flow, socket, client, local, idle_timeout()).await
 }
 
 fn send_to_flow(flow: &kixel_net::datagram::Flow, packet: &[u8], client: SocketAddr) -> Result<()> {
@@ -386,8 +410,8 @@ async fn bridge_flow_socket(
         tokio::select! {
             received = kio::wait(|waiter| flow.poll_recv(waiter)) => {
                 let Some(received) = received.context("receive kixel UDP datagram")? else { return Ok(()); };
-                if received.len() > UDP_MAX_PACKET {
-                    tracing::warn!(size = received.len(), max = UDP_MAX_PACKET, "dropping oversized UDP datagram from kixel");
+                if !fits_packet(received.len()) {
+                    tracing::warn!(size = received.len(), max = max_packet(), "dropping oversized UDP datagram from kixel");
                     continue;
                 }
                 if let Err(error) = socket.send_to(&received, client).await && !transient_packet(&error) {

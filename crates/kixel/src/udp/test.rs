@@ -1,4 +1,17 @@
 use super::*;
+use crate::proxy::PROXY_DIAL_TIMEOUT;
+
+const UDP_SESSION_QUEUE: usize = 64;
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UDP_MAX_PACKET: usize = 65_507;
+
+#[test]
+fn udp_budgets_match_the_socket_contract() {
+    assert_eq!(idle_timeout(), UDP_IDLE_TIMEOUT);
+    assert_eq!(max_packet(), UDP_MAX_PACKET);
+    assert!(fits_packet(UDP_MAX_PACKET));
+    assert!(!fits_packet(UDP_MAX_PACKET + 1));
+}
 
 #[tokio::test]
 async fn oversized_packets_are_dropped_before_flow_send() {
@@ -186,7 +199,7 @@ async fn target_never_revisits_a_refused_address_or_switches_after_a_reply() {
     let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
     assert!(matches!(
         target.on_error(refused()).await.unwrap(),
-        PacketAction::Retry
+        PacketAction::Retry(_)
     ));
     assert_eq!(target.socket.peer_addr().unwrap(), second);
     assert!(target.send(b"next").await.unwrap());
@@ -197,7 +210,7 @@ async fn target_never_revisits_a_refused_address_or_switches_after_a_reply() {
     let mut target = TargetSocket::connect([first, second].into_iter())
         .await
         .unwrap();
-    target.replied = true;
+    target.targets.reply();
     for kind in [
         io::ErrorKind::Interrupted,
         io::ErrorKind::WouldBlock,
@@ -271,5 +284,51 @@ async fn dual_stack_exhaustion_ends_flow_and_next_flow_replays_to_live_service()
         .unwrap();
         drop(flow);
         task.await.unwrap().unwrap();
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn packet_bound_and_protocol_match(
+        bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..8),
+        size in 0..=2*UDP_MAX_PACKET
+    ) {
+        proptest::prop_assert_eq!(kixel_proxy::fits_packet(size), size <= UDP_MAX_PACKET);
+        proptest::prop_assert_eq!(kixel_proxy::supports_udp(&bytes), bytes == b"udp");
+    }
+
+    #[test]
+    fn failover_follows_first_occurrences(
+        ip in proptest::num::u128::ANY,
+        peers in proptest::collection::vec((0..2u8,0..3u16,0..2u32,0..2u32), 0..128),
+        reply in 0..16usize,
+    ) {
+        use kixel_proxy::{PacketAction as Action, SocketError};
+        let addresses: Vec<_> = peers.into_iter().map(|(family, port, flow, scope)| {
+            if family == 0 {
+                SocketAddr::from(((ip as u32).to_be_bytes(), port))
+            } else {
+                std::net::SocketAddrV6::new(ip.into(), port, flow, scope).into()
+            }
+        }).collect();
+        let mut actual = Targets::new(addresses.iter().copied().map(encode).collect());
+        let mut seen = std::collections::HashSet::new();
+        let mut expected = addresses.into_iter().filter(|addr| seen.insert(*addr));
+        proptest::prop_assert_eq!(actual.next_target().map(decode), expected.next());
+        for i in 0..=reply {
+            proptest::prop_assert!(actual.awaiting_reply());
+            let kind = if i % 2 == 0 {SocketError::Refused} else {SocketError::Reset};
+            let action = actual.packet_error(kind, false).unwrap();
+            match expected.next() {
+                Some(addr) => proptest::prop_assert_eq!(action, Action::Retry(encode(addr))),
+                None => proptest::prop_assert_eq!(action, Action::End),
+            }
+        }
+        actual.reply();
+        proptest::prop_assert!(!actual.awaiting_reply());
+        for kind in [SocketError::Refused, SocketError::Reset] {
+            proptest::prop_assert_eq!(actual.packet_error(kind, false), Some(Action::Drop));
+        }
+        proptest::prop_assert_eq!(actual.next_target().map(decode), expected.next());
     }
 }

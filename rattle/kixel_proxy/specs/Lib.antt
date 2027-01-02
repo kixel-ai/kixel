@@ -1,0 +1,43 @@
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.kixel_proxy.types use
+    udp-Address as Address, udp-Delivery as Delivery, udp-Dispatch as Dispatch,
+    udp-Targets as Targets
+from Rattle.std.specs.Collections.Hashed use Set, has
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, false, length, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+-- A closed sender is replaced in place. Only a missing client grows the table.
+-- A reservation witnesses a free slot in the queue created by Start.
+-- The host must deliver exactly once through that reservation.
+abbrev pub CanSend : ℕ → Delivery → Type 0
+CanSend queued event = event ≡ Delivery.Reserved → queued < 64
+
+abbrev pub Bounded : ℕ → Delivery → Dispatch → Type 0
+Bounded entries delivery action = elim action [
+  | Dispatch.Start capacity ↦
+      (capacity ≡ 64)
+      × (entries ≤ 128 → elim delivery [ Delivery.Closed ↦ entries ≤ 128 | _ ↦ entries + 1 ≤ 128 ])
+  | Dispatch.Forward ↦
+      (delivery ≡ Delivery.Reserved) × ((queued : ℕ) → CanSend queued delivery → queued + 1 ≤ 64)
+  | _ ↦ ⊤
+]
+
+abbrev pub same : Address → Address → Bool
+same a b =
+    is_eq (nat_cmp a.ip b.ip)
+    && (is_eq (nat_cmp a.port b.port)
+        && (is_eq (nat_cmp a.flow b.flow)
+            && (is_eq (nat_cmp a.scope b.scope) && (is_eq (nat_cmp a.family b.family) && true))))
+
+abbrev pub visited : Set Address → Address → Bool
+visited seen a = has seen (same a)
+
+abbrev pub Advances : Targets → Option Address → Targets → Type 0
+Advances old result new =
+    ((a : Address) → visited old.seen a ≡ true → visited new.seen a ≡ true) × elim result [
+      | Some a ↦
+          (visited old.seen a ≡ false)
+          × (visited new.seen a ≡ true)
+          × (length new.pending < length old.pending)
+      | None ↦ length new.pending ≡ 0
+    ]

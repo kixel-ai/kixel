@@ -1,0 +1,16 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+from Rattle.kixel_proxy.crate.given use udp-impl-Targets-next_target-given
+from Rattle.kixel_proxy.specs use visited
+from Rattle.kixel_proxy.types use udp-Address as Address
+from RattleGenerated.Prelude use length, true, ◌≡◌, ◌≤◌
+
+abbrev pub udp-impl-Targets-next_target {𝓁} : udp-impl-Targets-next_target-given {𝓁, _}
+udp-impl-Targets-next_target = record {
+  search = λ now.
+      (length now.self.old.pending ≤ length now.args.self.old.pending)
+      × ((a : Address)
+          → visited now.args.self.old.seen a ≡ true
+          → visited now.self.old.seen a ≡ true);
+  search-measure = λ now. length now.self.pending;
+}

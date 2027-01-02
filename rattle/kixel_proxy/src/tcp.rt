@@ -1,0 +1,91 @@
+//! A listener's permits, accept errors and the two ends of a TCP bridge.
+
+/// A pool belongs to one mapping. The Rust owner serializes changes, and
+/// transfers each successful acquisition to exactly one worker's drop guard.
+#[derive(Drop)]
+pub struct Permits {
+    active: usize,
+    ghost bounded: { active ≤ 128 },
+}
+
+impl Permits {
+    pub fn new() -> Permits
+        ensures { result.active ≡ 0 }
+    {
+        Permits { active: 0 }
+    }
+
+    pub fn acquire(&mut self) -> bool
+        ensures { (result ≡ true ↔ self.old.active < 128) × (self.new.active ≤ 128) }
+        ensures count { self.new.active ≡ self.old.active + cond result 1 0 }
+    {
+        if self.active == 128 {
+            return false;
+        }
+        self.active += 1;
+        true
+    }
+
+    pub fn release(&mut self)
+        ensures { (self.new.active ≡ self.old.active - 1) × (self.new.active ≤ 128) }
+    {
+        self.active = self.active.saturating_sub(1);
+    }
+}
+
+/// A half is clean only after EOF and successful finish/shutdown at its sink.
+pub fn needs_zero_linger_rst(tcp_eof: bool, tunnel_eof: bool) -> bool
+    ensures { result ≡ false ↔ (tcp_eof ≡ true × tunnel_eof ≡ true) }
+{
+    !tcp_eof || !tunnel_eof
+}
+
+#[derive(Clone, Copy)]
+pub struct Timeouts {
+    pub dial: u64,
+    pub target: u64,
+}
+
+/// Seconds. Leave half of the answer budget for a refusal to travel back.
+pub fn timeouts() -> Timeouts
+    ensures { (result.dial ≡ 10) × (2 * result.target ≡ result.dial) }
+{
+    let dial = 10;
+    Timeouts {
+        dial,
+        target: dial / 2,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum SocketError {
+    Aborted,
+    Interrupted,
+    Reset,
+    WouldBlock,
+    Refused,
+    HostUnreachable,
+    NetworkUnreachable,
+    Other,
+}
+
+#[derive(Clone, Copy)]
+pub enum AcceptAction {
+    Transient,
+    ResourceExhausted(u64),
+    Fatal,
+}
+
+/// The adapter supplies the platform-specific errno predicate.
+pub fn accept_error(kind: SocketError, exhausted: bool) -> AcceptAction
+    ensures { elim result [ types.tcp-AcceptAction.ResourceExhausted ms ↦ ms ≡ 100 | _ ↦ ⊤ ] }
+{
+    match kind {
+        SocketError::Aborted
+        | SocketError::Interrupted
+        | SocketError::Reset
+        | SocketError::WouldBlock => AcceptAction::Transient,
+        _ if exhausted => AcceptAction::ResourceExhausted(100),
+        _ => AcceptAction::Fatal,
+    }
+}
