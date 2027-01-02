@@ -59,7 +59,11 @@ Implementation guidance:
      never mutate `exclude_hidden` and trip credential termination in
      `moq-relay/src/auth/refresh.rs:434`), and populate
      `Grant::subscribe.exclude_hidden` for non-hidden client JWT subscribe
-     prefixes.
+     prefixes. Because constant `[""]` withholds all dot-prefixed subscribe
+     paths beneath mTLS peer grants even if explicitly listed in `subscribe`,
+     reject explicit dot-prefixed `subscribe` entries on static peer configs at
+     config load time (with a clear diagnostic) rather than silently granting
+     nothing.
 4. **End-to-end real-node refusal tests (`crates/kixel/src/control/test/reports.rs`,
    `crates/kixel/src/policy/test.rs`):**
    - Test **both** empty uplink root (`.kixel/node/<id>`) and non-empty uplink

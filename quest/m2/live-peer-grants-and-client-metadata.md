@@ -35,7 +35,7 @@ in `moq-relay/src/cluster/dial.rs:55-57` currently redials on scope changes;
 tracked in [moq-dev/moq#15268](https://github.com/moq-dev/moq/issues/15268) and
 [runtime-kixel-toggle.md](/quest/m2/runtime-kixel-toggle.md)); reserving
 `.kixel/` from client/peer `subscribe` grants (owned by
-[control-reliability-and-report-isolation.md](/quest/m1/control-reliability-and-report-isolation.md));
+[isolate-kixel-node-reports.md](/quest/m1/isolate-kixel-node-reports.md));
 adding client JWT `dial`/`accept` claims (owned by
 [client-jwt-tunnels.md](/quest/m2/client-jwt-tunnels.md)); closing unrelated
 `kixel_policy` AnTT proof gaps (owned by
