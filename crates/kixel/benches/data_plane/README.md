@@ -69,10 +69,12 @@ multithreaded simulations as sampled.
 On Unix the 128- and 256-client fixtures raise the process's soft
 descriptor limit as needed within its inherited hard limit. The largest
 TCP case needs 1024 connected sockets plus listeners and runtime fds.
-The 256-wide cases use two mappings to carry all the requested work.
-Separate `capacity` cases hold 128 active clients on one mapping and
-check another 128 TCP tunnel refusals at expose or UDP session drops
-at dial. `drop_tail` holds a UDP dial unanswered and checks the first
+The 256-wide cases use two mappings so UDP stays within its current
+128-session cap while keeping steady-state TCP cases comparable.
+The UDP `capacity` case holds 128 active clients on one mapping and
+checks another 128 session drops at dial (TCP's hardcoded 128-connection
+cap was replaced with dynamic `RLIMIT_NOFILE` headroom, covered by the
+child-process `tests/fd_exhaustion.rs` integration test). `drop_tail` holds a UDP dial unanswered and checks the first
 packet plus 64 queued packets survive, with one drop. A second flow
 synchronizes the listener. Pressure cases include the cost of observing
 refusals and warnings. Update their expectations when changing admission

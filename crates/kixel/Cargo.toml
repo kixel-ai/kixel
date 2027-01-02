@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
+bytes = "1"
 kixel_policy = { path = "../../rattle/kixel_policy" }
 kixel_proxy = { path = "../../rattle/kixel_proxy" }
 if-addrs = "0.15"
@@ -53,11 +54,9 @@ pem = "3"
 [lints]
 workspace = true
 
-[target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1", features = ["process"] }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

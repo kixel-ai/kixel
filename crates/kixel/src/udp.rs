@@ -16,14 +16,14 @@ use tokio::{
 };
 
 use crate::proxy::{
-    DialMapping, ExposeMapping, Pool, Proxies, Workers, dial_timeout, serve, socket_error,
+    DialMapping, ExposeMapping, FdBudget, Proxies, Workers, dial_timeout, serve, socket_error,
     target_timeout,
 };
 use kixel_net::stream::RefuseCode;
 use kixel_proxy::{Address, PacketAction, Targets, fits_packet, max_packet};
 use moq_relay::shutdown;
 
-#[cfg(test)]
+// Temporary per-mapping UDP expose cap until direct-batched-udp-proxy-hot-path removes it.
 pub(crate) const UDP_MAX_SESSIONS: usize = 128;
 
 fn idle_timeout() -> Duration {
@@ -244,6 +244,7 @@ async fn connect_target(target: &str) -> Result<TargetSocket> {
 pub(crate) fn spawn_expose(
     mapping: ExposeMapping,
     flows: moq_relay::kixel::Flows,
+    budget: Arc<FdBudget>,
     shutdown: shutdown::Observer,
     proxies: &mut Proxies,
 ) -> Result<()> {
@@ -252,7 +253,7 @@ pub(crate) fn spawn_expose(
     let acceptor = flows
         .accept(kixel_net::stream::Claim::new(path))
         .context("claim exposed UDP path")?;
-    let permits = Pool::new();
+    let permits = Arc::new(tokio::sync::Semaphore::new(UDP_MAX_SESSIONS));
     proxies.tasks.spawn(serve(shutdown, async move |workers| {
         loop {
             tokio::task::consume_budget().await;
@@ -265,13 +266,18 @@ pub(crate) fn spawn_expose(
                 incoming.refuse(RefuseCode::UNSUPPORTED_PROTOCOL);
                 continue;
             }
-            let Some(permit) = permits.acquire() else {
+            let Ok(permit) = permits.clone().try_acquire_owned() else {
+                incoming.refuse(RefuseCode::NO_CAPACITY);
+                continue;
+            };
+            let Some(fd_guard) = budget.try_acquire() else {
                 incoming.refuse(RefuseCode::NO_CAPACITY);
                 continue;
             };
             let target = target.clone();
             workers.spawn(async move {
                 let _permit = permit;
+                let _fd_guard = fd_guard;
                 if let Err(error) = expose_udp(incoming, connect_target(&target)).await {
                     tracing::warn!(%error, %target, "UDP expose flow stopped");
                 }

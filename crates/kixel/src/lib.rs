@@ -23,7 +23,7 @@ pub(crate) use policy::admit_loop;
 pub(crate) use policy::{PeerAdmission, Policy};
 pub(crate) use proxy::spawn_proxies;
 #[cfg(test)]
-pub(crate) use proxy::{ExposeRuntime, PROXY_MAX_CONNECTIONS, bridge_tcp_tunnel, run_expose};
+pub(crate) use proxy::{ExposeRuntime, FdBudget, bridge_tcp_tunnel, run_expose};
 
 pub use proxy::{DialMapping, ExposeMapping, Proxies, ProxyConfig, ProxyProtocol};
 
@@ -43,6 +43,7 @@ pub async fn run() -> Result<()> {
         .transpose()?;
     let node = cli.resolve()?;
     node.relay.log.init()?;
+    proxy::raise_nofile_limit();
     if let Some(control) = control {
         return control.run(node).await;
     }
