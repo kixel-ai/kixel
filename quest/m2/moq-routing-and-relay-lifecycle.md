@@ -16,11 +16,11 @@ wire, and graceful shutdown drains external listeners ahead of cluster peers:
 2. **Standby failover default (`crates/kixel/src/config.rs`):** enable
    `cluster.standby` by default (`relay.cluster.standby.get_or_insert(true)`)
    while still allowing operators to opt out via `[cluster] standby = false`.
-3. **Wire implementation token (`crates/kixel/src/main.rs`,
+3. **Wire implementation token (`crates/kixel/src/lib.rs`,
    `crates/kixel/src/control.rs`):** pass
    `Builder::with_implementation(format!("kixel/{}", env!("CARGO_PKG_VERSION")))`
    so peers and clients see `kixel/<version>` instead of `moq-relay/...`.
-4. **Two-phase relay shutdown (`crates/kixel/src/main.rs`,
+4. **Two-phase relay shutdown (`crates/kixel/src/lib.rs`,
    `crates/kixel/src/control.rs`):** wire `Builder::with_cluster_shutdown(...)`
    so external public clients stop being admitted and drain ahead of cluster
    peer links, eliminating manual peer-drain ordering hazards.
@@ -62,11 +62,11 @@ Implementation guidance:
    - In `Cli::resolve`, call `relay.cluster.standby.get_or_insert(true)` after
      loading the TOML/relay config so `standby` defaults to `true` when omitted
      but `[cluster] standby = false` is honored verbatim.
-3. **Implementation token and two-phase drain (`crates/kixel/src/main.rs`,
+3. **Implementation token and two-phase drain (`crates/kixel/src/lib.rs`,
    `crates/kixel/src/control.rs`):**
-   - Switch static mode in `main.rs` from `moq_relay::Relay::load(relay)` to
+   - Switch static mode in `lib.rs` from `moq_relay::Relay::load(relay)` to
      `moq_relay::Relay::builder(relay)` and apply `.with_implementation(...)`
-     and `.with_cluster_shutdown(...)` in both `main.rs` and `control.rs`.
+     and `.with_cluster_shutdown(...)` in both `lib.rs` and `control.rs`.
    - Keep the cluster shutdown trigger alive until fired: start the relay
      drain first (refusing new external connections immediately while peers
      keep serving draining external clients), then fire the cluster shutdown

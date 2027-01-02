@@ -257,6 +257,10 @@ pub(crate) fn spawn_expose(
         loop {
             tokio::task::consume_budget().await;
             let incoming = acceptor.accept().await;
+            if incoming.path() != incoming.prefix() {
+                incoming.refuse(RefuseCode::UNROUTABLE);
+                continue;
+            }
             if !kixel_proxy::supports_udp(incoming.protocol().as_bytes()) {
                 incoming.refuse(RefuseCode::UNSUPPORTED_PROTOCOL);
                 continue;
@@ -357,7 +361,6 @@ pub(crate) async fn spawn_dial(
             .with_context(|| format!("bind UDP dial listener {bind}"))?,
     );
     let path = mapping.path;
-    #[cfg(test)]
     proxies.bound.push(socket.local_addr()?);
     proxies.tasks.spawn(serve(shutdown, async move |workers| {
         run_dial(socket, path, flows, workers).await

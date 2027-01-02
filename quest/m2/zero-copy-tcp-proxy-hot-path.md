@@ -64,12 +64,13 @@ Implementation guidance:
      via `just mir`.
 3. **Eliminate hot-path copies and small-chunk syscalls (hillclimb one
    hypothesis per commit, revert non-wins):**
-   - `proxy_tcp_to_tunnel`: read directly into a reusable `BytesMut` slab
+   - `TcpToTunnel::pump` (currently in `crates/kixel/src/proxy.rs`): read directly into a reusable `BytesMut` slab
      (sized for high BDP / QUIC stream windows instead of hardcoded 16 KiB) and
      hand frozen `Bytes` into `kixel_net::stream::SendStream::poll_write_buf`
      (which already accepts `Bytes` zero-copy via `buf.copy_to_bytes` in
      `kixel-net/src/stream/pipe.rs`) instead of passing `&[u8]` and triggering
-     a memcpy + allocation on every 16 KiB read.
+     a memcpy + allocation on every 16 KiB read. Preserve its pre-accept replay
+     budget and any buffered bytes when changing the copy loop.
    - `proxy_tunnel_to_tcp`: request larger chunks from `RecvStream` and drain
      multiple immediately-ready chunks via `AsyncWrite::poll_write_vectored`
      (`writev`) to cut kernel transitions per megabyte.
@@ -105,12 +106,7 @@ Tests: `just prove`, `just rattle`, `just ci`, and ≥ 5 alternating A/B
 
 - linux - proves `rattle/kixel_proxy` and runs `swole` A/B benchmarks
 
-## Required
-
-- [Add swole physics-limit benchmark suite for kixel proxy and relay hot paths](/quest/m2/swole-data-plane-benchmarks.md) - provides the frozen `swole` TCP benchmark and raw loopback ceiling
-
 ## Related
 
-- [Enable TCP proxy 0-RTT early data, exact --expose path matching, and TCP protocol tagging](/quest/m2/proxy-zero-rtt-and-exact-expose.md) - sibling TCP proxy change in `crates/kixel/src/proxy.rs` and `rattle/kixel_proxy`
 - [Push 1:1 UDP proxy to hardware limits with direct flow dispatch and batched I/O](/quest/m2/direct-batched-udp-proxy-hot-path.md) - sibling hot-path optimization touching `rattle/kixel_proxy/src/udp.rt` and `crates/kixel/src/udp.rs`
 - [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - inherits the cap-free `kixel_proxy` TCP contract and `swole` parity bar
