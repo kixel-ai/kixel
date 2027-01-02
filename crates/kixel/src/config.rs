@@ -294,6 +294,7 @@ impl Cli {
         relay.auth = moq_relay::auth::Config::default();
         relay.cluster.connect.clear();
         relay.cluster.token = None;
+        relay.cluster.standby.get_or_insert(true);
         relay.kixel.enabled = Some(kixel);
         ensure!(
             (!relay.listen.config.tls.cert.is_empty() && !relay.listen.config.tls.key.is_empty())
@@ -345,6 +346,7 @@ impl Cli {
             let local_root = endpoint.root.clone().unwrap_or(url_root);
             let mut peer = moq_relay::cluster::Peer::new(url)
                 .with_upstream(true)
+                .with_priority(-1)
                 .with_cost(endpoint.cost.unwrap_or(UPSTREAM_COST));
             if !local_root.is_empty() {
                 peer = peer.with_root(local_root);

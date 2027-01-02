@@ -429,11 +429,17 @@ async fn static_nodes_collect_and_publish_no_stats() {
             let panel = Panel::new(Mesh::new(), "edge").await;
             panel.start(&[]).await.stop().await;
             let config = crate::test::resolve(panel.static_cli("leaf.pem"));
-            let relay = moq_relay::Relay::load(config.relay).await.unwrap();
+            let (builder, cluster_trigger) = crate::build_relay(config.relay);
+            let relay = builder.load().await.unwrap();
             assert!(!relay.cluster().stats.is_enabled());
             let origin = relay.cluster().origin.clone();
             let trigger = relay.shutdown_trigger().clone();
-            let task = tokio::spawn(crate::run_node(relay, config.policy, Default::default()));
+            let task = tokio::spawn(crate::run_node(
+                relay,
+                cluster_trigger,
+                config.policy,
+                Default::default(),
+            ));
             let mut watch = Watch::new(&origin);
             tokio::time::sleep(2 * INTERVAL).await;
             let _last = origin.route("last", Default::default()).unwrap();

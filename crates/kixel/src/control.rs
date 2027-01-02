@@ -464,7 +464,8 @@ async fn serve(
             config.connect.tls.key = None;
         }
         let registry = report::registry();
-        let relay = moq_relay::Relay::builder(config)
+        let (builder, cluster_trigger) = crate::build_relay(config);
+        let relay = builder
             .with_stats(registry.clone())
             .with_connect_reload(state.reload.clone())
             .load()
@@ -493,7 +494,7 @@ async fn serve(
         let plan_now = plan.now;
         node.policy
             .replace_at(dials.apply(&cluster, plan).await?, plan_now);
-        let running = crate::run_node(relay, node.policy.clone(), proxies);
+        let running = crate::run_node(relay, cluster_trigger.clone(), node.policy.clone(), proxies);
         let mut running = std::pin::pin!(async {
             let mut running = std::pin::pin!(running);
             let mut reporting = std::pin::pin!(reporter.clone().run(accepted_left));
@@ -598,9 +599,14 @@ async fn serve(
             // Join listeners before the supervisor can restart on the same
             // address. As in Relay::run, a second signal cuts the drain short.
             trigger.start();
+            if result.is_err() {
+                cluster_trigger.start();
+            }
             tokio::select! {
                 stopped = &mut running => stopped?,
-                () = signals.recv() => (),
+                () = signals.recv() => {
+                    cluster_trigger.start();
+                }
             }
             return result;
         }

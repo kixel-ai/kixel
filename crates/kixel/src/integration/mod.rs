@@ -18,6 +18,7 @@ use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, 
 mod admission;
 mod anycast;
 mod cache;
+mod lifecycle;
 mod proxy;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,7 +56,9 @@ fn mesh_files(dir: &Path) -> MeshFiles {
     std::fs::write(&root, root_cert.pem()).expect("write root");
 
     let mut nodes = HashMap::new();
-    for name in ["local", "upstream", "edge", "unlisted", "revoked"] {
+    for name in [
+        "local", "upstream", "edge", "unlisted", "revoked", "a", "b", "c", "d", "primary", "backup",
+    ] {
         let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
         let mut params = CertificateParams::new(["localhost".to_owned()]).expect("leaf params");
         params.extended_key_usages = vec![
@@ -237,6 +240,7 @@ struct RunningNode {
     public: std::net::SocketAddr,
     cluster: std::net::SocketAddr,
     trigger: moq_relay::shutdown::Trigger,
+    shutdown: moq_relay::shutdown::Observer,
     relay: tokio::task::JoinHandle<anyhow::Result<()>>,
     peers: moq_relay::cluster::Peers,
     tunnels: Option<moq_relay::kixel::Tunnels>,
@@ -245,15 +249,15 @@ struct RunningNode {
 }
 
 async fn start_node(config: crate::NodeConfig) -> RunningNode {
-    let relay = moq_relay::Relay::load(config.relay)
-        .await
-        .expect("load kixel relay");
+    let (builder, cluster_trigger) = crate::build_relay(config.relay);
+    let relay = builder.load().await.expect("load kixel relay");
     let ready = relay.ready();
     let auth = relay.auth().clone();
     let origin = relay.cluster().origin.clone();
     let public = relay.quic_addr().expect("public listener");
     let cluster = relay.cluster_addr().expect("cluster listener");
     let trigger = relay.shutdown_trigger().clone();
+    let shutdown = relay.shutdown().clone();
     let peers = relay.cluster().peers();
     let tunnels = relay
         .cluster()
@@ -267,7 +271,12 @@ async fn start_node(config: crate::NodeConfig) -> RunningNode {
     let udp_sessions = proxies.udp_sessions.clone();
     let bound = proxies.bound.clone();
     let policy = config.policy.clone();
-    let relay_task = tokio::spawn(crate::run_node(relay, config.policy, proxies));
+    let relay_task = tokio::spawn(crate::run_node(
+        relay,
+        cluster_trigger,
+        config.policy,
+        proxies,
+    ));
     ready.wait().await.expect("relay ready");
     RunningNode {
         udp_sessions,
@@ -277,6 +286,7 @@ async fn start_node(config: crate::NodeConfig) -> RunningNode {
         public,
         cluster,
         trigger,
+        shutdown,
         relay: relay_task,
         bound,
         peers,
@@ -297,6 +307,7 @@ async fn stop_node(node: RunningNode) {
 
 fn tenant_client(root: &Path, jwt: &str) -> moq_tokio::Client {
     let mut config = moq_tokio::connect::Config::default();
+    config.bind = Some("127.0.0.1:0".parse().expect("loopback bind"));
     config.version = vec!["moq-lite-07".parse().expect("lite-07")];
     config.tls.root = vec![root.to_owned()];
     config.tls.system_roots = Some(false);
