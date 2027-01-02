@@ -455,7 +455,15 @@ fn linux_and_macos_bridge_classifiers() {
     assert_eq!(lan::classify_linux_sysfs("docker0", sysfs.path()), None);
     assert_eq!(lan::classify_linux_sysfs("../br0", sysfs.path()), None);
 
-    for bridge in ["docker0", "br-1234abcd", "virbr0", "cni0", "podman0"] {
+    for bridge in [
+        "docker0",
+        "br-1234abcd",
+        "br0",
+        "virbr0",
+        "vmbr0",
+        "cni0",
+        "podman0",
+    ] {
         assert!(lan::is_linux_bridge_name(bridge), "{bridge}");
         assert!(lan::classify_linux_interface(
             bridge,
