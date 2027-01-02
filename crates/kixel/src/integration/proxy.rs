@@ -1052,11 +1052,152 @@ async fn proxy_tcp_resets_refused_answers_and_shutdown_clients() {
         .expect("shutdown with live tunnels");
 }
 
+#[tokio::test]
+async fn udp_single_mapping_keeps_260_distinct_clients_across_mtls() {
+    let fixture = Fixture::new();
+    let service = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let nodes = start_chain(
+        &fixture,
+        "many",
+        "udp://",
+        service.local_addr().unwrap(),
+        &[],
+    )
+    .await;
+    let edge = &nodes[1];
+    wait_for_peer(edge).await;
+    wait_for_flow(edge, "many").await;
+    let mut held = Vec::new();
+    let mut sources = std::collections::HashSet::new();
+    for id in 0..260u16 {
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.connect(edge.bound[0]).await.unwrap();
+        client.send(&id.to_be_bytes()).await.unwrap();
+        let mut buf = [0; 3];
+        let (n, source) = within("new client at target", service.recv_from(&mut buf))
+            .await
+            .unwrap();
+        assert_eq!(&buf[..n], &id.to_be_bytes());
+        assert!(sources.insert(source));
+        held.push((client, source, id));
+    }
+    assert_eq!(edge.udp_sessions[0].len(), held.len());
+    for (client, source, id) in held {
+        service.send_to(&id.to_be_bytes(), source).await.unwrap();
+        let mut buf = [0; 3];
+        let n = within("reply to original client", client.recv(&mut buf))
+            .await
+            .unwrap();
+        assert_eq!(&buf[..n], &id.to_be_bytes());
+    }
+    let addr = edge.bound[0];
+    for node in nodes.into_iter().rev() {
+        stop_node(node).await;
+    }
+    tokio::net::UdpSocket::bind(addr)
+        .await
+        .expect("listener released");
+}
+
+#[tokio::test]
+async fn udp_churn_releases_the_only_peer_slot_and_removes_every_registration() {
+    let fixture = Fixture::new();
+    let scope = PrefixInput::Many(vec!["churn".into(), MARKER.into()]);
+    let mut local = fixture.cli("local");
+    local.kixel = Some(true);
+    local.peers.push(inbound(&fixture, "edge", scope.clone()));
+    let mut config = resolve(local);
+    config.relay.kixel.peer.flows = 1;
+    let local = start_node(config).await;
+    let acceptor = local
+        .flows
+        .as_ref()
+        .unwrap()
+        .accept(stream::Claim::new(KixelPath::new("churn").unwrap()))
+        .unwrap();
+    let mut edge = fixture.cli("edge");
+    edge.peers.push(outbound(&fixture, "local", &local, scope));
+    edge.dial.push(dial("churn", "udp://"));
+    let mut config = resolve(edge);
+    config.relay.kixel.peer.flows = 1;
+    let edge = start_node(config).await;
+    wait_for_peer(&edge).await;
+    sync_flows(&local, &edge).await;
+    let sessions = &edge.udp_sessions[0];
+    let mut client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for id in 0..64u8 {
+        if id % 2 == 0 {
+            client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        }
+        client.send_to(&[id], edge.bound[0]).await.unwrap();
+        let incoming = within("reclaimed peer slot", acceptor.accept()).await;
+        assert_eq!(sessions.len(), 1);
+        if id % 4 == 0 {
+            client.send_to(b"stale", edge.bound[0]).await.unwrap();
+            incoming.refuse(stream::RefuseCode::REFUSED);
+        } else {
+            let flow = incoming.accept();
+            let packet = within("fresh client packet", kio::wait(|w| flow.poll_recv(w)))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&packet[..], &[id]);
+        }
+        within("worker removes registration", async {
+            while sessions.len() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+    stop_node(edge).await;
+    stop_node(local).await;
+}
+
+// Stall the local switch reader so received Bytes still own exactly the
+// allocations retained by Half::push. Another client is the FIFO barrier.
+#[tokio::test]
+async fn udp_stalled_flow_does_not_pin_receive_slabs() {
+    let fixture = Fixture::new();
+    let mut cli = fixture.cli("local");
+    cli.dial.push(dial("stall", "udp://"));
+    let node = start_node(resolve(cli)).await;
+    let acceptor = node
+        .flows
+        .as_ref()
+        .unwrap()
+        .accept(stream::Claim::new(KixelPath::new("stall").unwrap()))
+        .unwrap();
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let barrier = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"open", node.bound[0]).await.unwrap();
+    let flow = within("stalled flow", acceptor.accept()).await.accept();
+    let _ = within("open", kio::wait(|w| flow.poll_recv(w)))
+        .await
+        .unwrap()
+        .unwrap();
+    for id in 0..32 {
+        client.send_to(&[id; 64], node.bound[0]).await.unwrap();
+    }
+    barrier.send_to(b"barrier", node.bound[0]).await.unwrap();
+    let _barrier = within("all packets queued", acceptor.accept()).await;
+    for id in 0..32 {
+        let bytes = within("stalled datagram", kio::wait(|w| flow.poll_recv(w)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes[..], &[id; 64]);
+        let allocation = bytes.try_into_mut().expect("independent packet ownership");
+        assert_eq!(allocation.capacity(), 64);
+    }
+    stop_node(node).await;
+}
+
 // The first dial stays unanswered, so its worker can't drain its queue.
 // Accepting the next client's dial synchronizes with the listener after
 // the burst, without waiting for a missing datagram.
 #[tokio::test]
-async fn proxy_udp_dial_bounds_each_queue_and_the_session_table() {
+async fn proxy_udp_dial_buffers_only_during_handshake() {
     let fixture = Fixture::new();
     let mut cli = fixture.cli("local");
     cli.dial.push(dial("held", "udp://"));
@@ -1072,27 +1213,21 @@ async fn proxy_udp_dial_bounds_each_queue_and_the_session_table() {
     let first = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     first.send_to(b"first", bind).await.unwrap();
     let pending = within("pending UDP accept", acceptor.accept()).await;
-    for n in 0..=64 {
+    for n in 0..=1 {
         first.send_to(&[n], bind).await.unwrap();
     }
-    let mut held = Vec::new();
-    for _ in 1..crate::udp::UDP_MAX_SESSIONS {
-        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        client.send_to(b"held", bind).await.unwrap();
-        held.push((
-            client,
-            within("held UDP accept", acceptor.accept()).await.accept(),
-        ));
-    }
-    let warning = warnings.try_recv().expect("packet 65 was not dropped");
+    let barrier = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    barrier.send_to(b"held", bind).await.unwrap();
+    let _held = within("held UDP accept", acceptor.accept()).await.accept();
+    let warning = warnings.try_recv().expect("third packet was not dropped");
     assert!(
-        warning.contains("full proxy session queue")
+        warning.contains("full proxy handshake")
             && warning.contains(&first.local_addr().unwrap().to_string()),
         "{warning}"
     );
     assert!(warnings.try_recv().is_err());
     let first_flow = pending.accept();
-    for n in 0..=64 {
+    for n in 0..=1 {
         let packet = within(
             "queued UDP datagram",
             kio::wait(|w| first_flow.poll_recv(w)),
@@ -1106,23 +1241,11 @@ async fn proxy_udp_dial_bounds_each_queue_and_the_session_table() {
             assert_eq!(&packet[..], &[n - 1]);
         }
     }
-    let extra = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    extra.send_to(b"excess", bind).await.unwrap();
-    within("UDP session limit warning", async {
-        tokio::select! {
-            _ = acceptor.accept() => panic!("over-capacity UDP session opened"),
-            warning = warnings.recv() => {
-                let warning = warning.unwrap();
-                assert!(warning.contains("session limit") && warning.contains(&extra.local_addr().unwrap().to_string()), "{warning}");
-            }
-        }
-    })
-    .await;
     stop_node(node).await;
 }
 
 #[tokio::test]
-async fn proxy_udp_refuses_unsupported_protocol_failed_setup_and_excess_flows() {
+async fn proxy_udp_refuses_unsupported_protocol_failed_setup_and_drains_live_flows() {
     let fixture = Fixture::new();
     let mut cli = fixture.cli("local");
     let service = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1149,7 +1272,7 @@ async fn proxy_udp_refuses_unsupported_protocol_failed_setup_and_excess_flows() 
         stream::Error::Refused(stream::RefuseCode::REFUSED)
     );
     let mut held = Vec::new();
-    for _ in 0..crate::udp::UDP_MAX_SESSIONS {
+    for _ in 0..4 {
         held.push(
             within(
                 "UDP session capacity dial",
@@ -1159,12 +1282,6 @@ async fn proxy_udp_refuses_unsupported_protocol_failed_setup_and_excess_flows() 
             .unwrap(),
         );
     }
-    assert_eq!(
-        within("over-capacity UDP dial", dial_flow(&node, "limit", "udp"))
-            .await
-            .unwrap_err(),
-        stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)
-    );
     stop_node(node).await;
     for flow in held {
         assert!(

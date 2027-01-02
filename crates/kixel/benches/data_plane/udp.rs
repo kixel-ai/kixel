@@ -3,7 +3,7 @@ use std::{net::SocketAddr, time::Duration};
 use swole::{Counter, bench};
 use tokio::{net::UdpSocket, runtime::Runtime, time::timeout};
 
-use super::{LOCAL, PER_MAPPING, Proxy, ProxyProtocol, delivered, runtime};
+use super::{LOCAL, Proxy, ProxyProtocol, delivered, runtime};
 
 #[path = "../../src/test/udp_warnings.rs"]
 mod udp_warnings;
@@ -11,7 +11,7 @@ mod udp_warnings;
 static PACKETS: Counter = Counter::new("packets");
 static FLOWS: Counter = Counter::new("flows");
 
-// Keep one burst below both the 64-entry mailbox and the kernel receive
+// Keep one burst below the kernel receive
 // queue (32 near-MTU packets even with a page per skb on Linux loopback).
 const BURST: usize = 32;
 
@@ -25,7 +25,7 @@ struct Udp {
     sources: Vec<SocketAddr>,
     target: UdpSocket,
     payloads: Vec<Vec<u8>>,
-    proxy: Option<Proxy>,
+    _proxy: Option<Proxy>,
     rt: Runtime,
 }
 
@@ -95,7 +95,7 @@ fn setup(case: Case, proxy: bool, workers: usize) -> Udp {
         sources,
         target,
         payloads,
-        proxy,
+        _proxy: proxy,
         rt,
     }
 }
@@ -193,56 +193,7 @@ fn proxy_workers(udp: &mut Udp) {
     transfer::<false>(udp, 0);
 }
 
-struct Full {
-    udp: Udp,
-    excess: Vec<UdpSocket>,
-}
-
-fn full() -> Full {
-    let udp = setup(
-        Case {
-            flows: PER_MAPPING,
-            size: 64,
-        },
-        true,
-        1,
-    );
-    let addr = udp.proxy.as_ref().unwrap().addr(0);
-    let excess = udp.rt.block_on(async {
-        let mut clients = Vec::new();
-        for _ in 0..PER_MAPPING {
-            let client = UdpSocket::bind(LOCAL).await.unwrap();
-            client.connect(addr).await.unwrap();
-            clients.push(client);
-        }
-        clients
-    });
-    Full { udp, excess }
-}
-
-#[bench(setup = full)]
-fn capacity(full: &mut Full) {
-    let (_guards, mut warnings) = udp_warnings::UdpWarnings::collect();
-    full.udp.rt.block_on(async {
-        for client in &full.excess {
-            assert_eq!(client.send(&[0; 64]).await.unwrap(), 64);
-            let mut packet = [0; 64];
-            let warning = tokio::select! {
-                warning = warnings.recv() => warning.unwrap(),
-                result = full.udp.target.recv(&mut packet) => panic!("excess session reached target: {result:?}"),
-            };
-            assert!(
-                warning.contains("session limit")
-                    && warning.contains(&client.local_addr().unwrap().to_string()),
-                "{warning}"
-            );
-        }
-    });
-    transfer::<false>(&mut full.udp, full.excess.len());
-    assert!(warnings.try_recv().is_err());
-}
-
-// Hold the first DIAL unanswered so its worker can't drain the mailbox.
+// Hold the first DIAL unanswered so its worker can't drain the handshake buffer.
 // A second DIAL is a FIFO barrier after the burst, independent of the clock.
 struct Queue {
     _proxy: Proxy,
@@ -285,24 +236,24 @@ fn drop_tail(queue: Queue) -> Queue {
         let [first, barrier] = &queue.clients;
         assert_eq!(first.send(&[0]).await.unwrap(), 1);
         let pending = queue.acceptor.accept().await;
-        for i in 1..=65 {
+        for i in 1..=2 {
             assert_eq!(first.send(&[i]).await.unwrap(), 1);
         }
         assert_eq!(barrier.send(&[0]).await.unwrap(), 1);
         let _barrier = queue.acceptor.accept().await;
         let warning = warnings.try_recv().unwrap();
-        assert!(warning.contains("full proxy session queue"), "{warning}");
+        assert!(warning.contains("full proxy handshake"), "{warning}");
         let flow = pending.accept();
         let mut sum = 0;
-        for i in 0..=64 {
+        for i in 0..=1 {
             let packet = kio::wait(|w| flow.poll_recv(w)).await.unwrap().unwrap();
             assert_eq!(&packet[..], &[i]);
             sum += u64::from(packet[0]);
         }
         assert!(warnings.try_recv().is_err());
-        PACKETS.add(65);
+        PACKETS.add(2);
         FLOWS.add(1);
-        delivered(65, sum, 1);
+        delivered(2, sum, 1);
     });
     queue
 }
