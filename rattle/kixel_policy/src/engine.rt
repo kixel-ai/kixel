@@ -1,0 +1,329 @@
+use std::collections::BTreeSet;
+use crate::client::{Claims, project, query_jwts};
+
+#[derive(Clone, Copy)]
+pub enum Refusal {
+    MixedCredentials,
+    InvalidLeaf,
+    InvalidChain,
+    WrongLeaf,
+    Revoked,
+    UnknownPeer,
+    Exhausted,
+    NoKeys,
+    Duplicate,
+    WrongKind,
+    InvalidUtf8,
+    MissingAttached,
+    Mismatch,
+    Missing,
+    Path,
+}
+
+// A list of canonical moq_net::Prefix strings. [] denies, [""] grants all.
+pub type Prefixes = Vec<String>;
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Directions {
+    pub dial: Prefixes,
+    pub accept: Prefixes,
+    pub push: Prefixes,
+    pub listen: Prefixes,
+}
+
+pub fn disabled() -> Directions
+    ensures { specs.Disabled result }
+{
+    Directions {
+        dial: Vec::new(),
+        accept: Vec::new(),
+        push: Vec::new(),
+        listen: Vec::new(),
+    }
+}
+
+#[derive(Drop)]
+pub struct Grant {
+    pub peer: bool,
+    pub root: Option<String>,
+    pub tier: Option<String>,
+    pub publish: Prefixes,
+    pub subscribe: Prefixes,
+    pub publish_rate: Option<u64>,
+    pub subscribe_rate: Option<u64>,
+    pub directions: Directions,
+    pub expires: Option<u64>,
+}
+
+#[derive(Drop)]
+pub struct Configured {
+    pub id: String,
+    pub root: Option<String>,
+    pub certificates: Vec<(Vec<u8>, Option<u64>)>,
+    pub publish: Prefixes,
+    pub subscribe: Prefixes,
+    pub directions: Directions,
+}
+
+#[derive(Drop)]
+struct Peer {
+    id: String,
+    root: Option<String>,
+    hashes: BTreeSet<Vec<u8>>,
+    deadline: Option<u64>,
+    publish: Prefixes,
+    subscribe: Prefixes,
+    directions: Directions,
+}
+
+#[derive(Drop)]
+pub struct Rules {
+    peers: Vec<Peer>,
+    revoked: BTreeSet<Vec<u8>>,
+    kixel: bool,
+    tier: Option<String>,
+}
+
+// AUTH_OK adds the remaining milliseconds to the receiver's u64-ns
+// clock. Reserve the high bit for clock skew and transit.
+fn wire_expiry(ns: u64) -> u64
+    ensures { result ≤ 9223372036854775807 }
+    ensures bound { result ≤ ns }
+{
+    ns.min(9223372036854775807)
+}
+
+pub fn new_rules(
+    peers: Vec<Configured>,
+    revoked: Vec<Vec<u8>>,
+    kixel: bool,
+    tier: Option<String>,
+) -> Rules
+    ensures { result.kixel ≡ kixel }
+{
+    let mut entries = Vec::new();
+    for peer in peers {
+        let mut hashes = BTreeSet::new();
+        let mut deadline = None;
+        for (hash, expires) in peer.certificates {
+            hashes.insert(hash);
+            deadline = deadline.max(expires);
+        }
+        entries.push(Peer {
+            id: peer.id,
+            root: peer.root,
+            hashes,
+            deadline,
+            publish: peer.publish,
+            subscribe: peer.subscribe,
+            directions: peer.directions,
+        });
+    }
+    let mut blocked = BTreeSet::new();
+    for hash in revoked {
+        blocked.insert(hash);
+    }
+    Rules {
+        peers: entries,
+        revoked: blocked,
+        kixel,
+        tier,
+    }
+}
+
+#[derive(Drop)]
+pub struct Certificate {
+    leaf: Vec<u8>,
+    chain: Vec<Vec<u8>>,
+    expires: Option<u64>,
+}
+
+/// TLS supplies leaf first. An omitted chain stands for just the leaf.
+/// Like the configuration reader the host trims Unicode whitespace.
+pub fn certificate(
+    leaf: &[u8],
+    chain: Vec<Vec<u8>>,
+    expires: Option<u64>,
+) -> Result<Certificate, Refusal> {
+    let leaf = kixel_hash::normalize_hash(leaf).map_err(|_| Refusal::InvalidLeaf)?;
+    let mut normalized = Vec::new();
+    for hash in chain {
+        normalized.push(kixel_hash::normalize_hash(&hash).map_err(|_| Refusal::InvalidChain)?);
+    }
+    if let Some(first) = normalized.first() {
+        if first != &leaf {
+            return Err(Refusal::WrongLeaf);
+        }
+    }
+    Ok(Certificate {
+        leaf,
+        chain: normalized,
+        expires,
+    })
+}
+
+#[derive(Drop)]
+struct Lease {
+    id: u64,
+    peer: String,
+    cert: Certificate,
+    root: Option<String>,
+    directions: Directions,
+}
+
+#[derive(Drop)]
+pub struct PolicyEngine {
+    rules: Rules,
+    next: u64,
+    active: Vec<Lease>,
+}
+
+pub fn new_engine(rules: Rules) -> PolicyEngine
+    ensures { result.rules ≡ rules }
+{
+    PolicyEngine {
+        rules,
+        next: 0,
+        active: Vec::new(),
+    }
+}
+
+fn clear(rules: &Rules, cert: &Certificate) -> bool
+    ensures { result ≡ true → specs.Clear rules.now cert.now }
+{
+    if rules.revoked.contains(&cert.leaf) {
+        return false;
+    }
+    'chain: for hash in cert.chain.iter() {
+        if rules.revoked.contains(hash) {
+            return false;
+        }
+    }
+    true
+}
+
+fn peer_grant(rules: &Rules, peer: &Peer, expires: Option<u64>) -> Grant
+    ensures { result.peer ≡ true }
+    ensures expiry { specs.Bounded result.expires }
+    ensures off { rules.now.kixel ≡ false → specs.Disabled result.directions }
+{
+    Grant {
+        peer: true,
+        root: peer.root.clone(),
+        tier: rules.tier.clone(),
+        publish: peer.publish.clone(),
+        subscribe: peer.subscribe.clone(),
+        publish_rate: None,
+        subscribe_rate: None,
+        directions: if rules.kixel {
+            peer.directions.clone()
+        } else {
+            disabled()
+        },
+        expires: match peer.deadline.or(expires) {
+            None => None,
+            Some(end) => Some(wire_expiry(end)),
+        },
+    }
+}
+
+pub fn admit_peer(
+    engine: &mut PolicyEngine,
+    cert: Certificate,
+    attached: bool,
+    setup: bool,
+    fields: Vec<(String, String)>,
+) -> Result<(u64, Grant), Refusal>
+    ensures {
+        elim result [
+          | Ok pair ↦ specs.Clear engine.old.rules cert
+              × (attached ≡ false) × (setup ≡ false) × specs.NoJwt fields
+              × (pair.1.peer ≡ true) × specs.Bounded pair.1.expires
+              × specs.Registered engine.old.active engine.new.active pair.0 cert
+              × (engine.old.rules.kixel ≡ false → specs.Disabled pair.1.directions)
+          | Err _ ↦ ⊤
+        ]
+    }
+{
+    if attached || setup || query_jwts(fields).present {
+        return Err(Refusal::MixedCredentials);
+    }
+    if !clear(&engine.rules, &cert) {
+        return Err(Refusal::Revoked);
+    }
+    for peer in &engine.rules.peers {
+        if peer.hashes.contains(&cert.leaf) {
+            let id = engine.next;
+            engine.next = id.checked_add(1).ok_or(Refusal::Exhausted)?;
+            let grant = peer_grant(&engine.rules, peer, cert.expires);
+            engine.active.push(Lease {
+                id,
+                peer: peer.id.clone(),
+                cert,
+                root: grant.root.clone(),
+                directions: grant.directions.clone(),
+            });
+            return Ok((id, grant));
+        }
+    }
+    Err(Refusal::UnknownPeer)
+}
+
+pub fn admit_client(engine: &PolicyEngine, claims: Claims, path: &str) -> Result<Grant, Refusal>
+    ensures { elim result [ Ok g ↦ specs.Client engine.now.rules.kixel claims g | Err _ ↦ ⊤ ] }
+{
+    project(claims, path, engine.rules.kixel)
+}
+
+#[derive(Clone, Copy)]
+pub enum Action {
+    Revoke,
+    Renew(u64),
+}
+
+fn action(rules: &Rules, lease: &Lease, now: u64) -> Action
+    ensures { specs.Sound rules.now now lease.now result }
+{
+    if !clear(rules, &lease.cert) {
+        return Action::Revoke;
+    }
+    'peers: for peer in rules.peers.iter() {
+        if peer.id == lease.peer {
+            // Only natural expiry permits rotation away from an unlisted leaf.
+            if !peer.hashes.contains(&lease.cert.leaf)
+                && lease.cert.expires.is_none_or(|end| end > now)
+            {
+                return Action::Revoke;
+            }
+            if peer.root != lease.root || peer.directions != lease.directions {
+                return Action::Revoke;
+            }
+            if let Some(end) = peer.deadline {
+                return Action::Renew(wire_expiry(end));
+            }
+            return Action::Revoke;
+        }
+    }
+    Action::Revoke
+}
+
+pub fn replace_rules(engine: &mut PolicyEngine, rules: Rules, now: u64) -> Vec<(u64, Action)>
+    ensures { specs.Events rules now engine.old.active result }
+    ensures installed { engine.new.rules ≡ rules }
+{
+    let mut events = Vec::new();
+    'leases: for lease in engine.active.iter() {
+        events.push((lease.id, action(&rules, lease, now)));
+    }
+    engine.rules = rules;
+    events
+}
+
+/// Retire revoked or disconnected handles after delivering updates in order.
+pub fn release(engine: &mut PolicyEngine, ids: Vec<u64>) {
+    let mut gone = BTreeSet::new();
+    for id in ids {
+        gone.insert(id);
+    }
+    engine.active.retain(|lease| !gone.contains(&lease.id));
+}

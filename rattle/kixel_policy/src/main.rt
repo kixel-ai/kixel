@@ -1,0 +1,37 @@
+//! Root every exported operation in the MIR program.
+#![never_panics]
+#![total]
+
+pub mod client;
+pub mod engine;
+
+use client::{Claims, client_token, query_jwts};
+use engine::{
+    admit_client, admit_peer, certificate, new_engine, new_rules, release, replace_rules,
+};
+
+fn main() -> u8 {
+    let mut engine = new_engine(new_rules(Vec::new(), Vec::new(), false, None));
+    if let Ok(cert) = certificate(b"00", Vec::new(), None) {
+        let _ = admit_peer(&mut engine, cert, false, false, Vec::new());
+    }
+    let _ = replace_rules(
+        &mut engine,
+        new_rules(Vec::new(), Vec::new(), true, None),
+        0,
+    );
+    release(&mut engine, Vec::new());
+    let _ = client_token(false, false, None, query_jwts(Vec::new()));
+    let claims = Claims {
+        root: String::new(),
+        publish: Vec::new(),
+        subscribe: Vec::new(),
+        push: Vec::new(),
+        listen: Vec::new(),
+        publish_rate: None,
+        subscribe_rate: None,
+        expires: None,
+    };
+    let _ = admit_client(&engine, claims, "");
+    0
+}

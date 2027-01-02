@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/kixel", "crates/kixel-test-client", "rattle/kixel_hash", "rattle/kixel_proxy"]
+members = ["crates/kixel", "crates/kixel-test-client", "rattle/kixel_hash", "rattle/kixel_policy", "rattle/kixel_proxy"]
 resolver = "3"
 
 [workspace.package]
