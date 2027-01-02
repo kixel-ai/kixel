@@ -107,25 +107,55 @@ fn client_jwt_isolation_rejects_bad_tokens_and_never_grants_peer_or_tunnel_right
                 &Claims::default()
                     .with_root("other")
                     .with_subscribe(["cam".parse::<Prefix>().unwrap()])
+                    .with_expires(kio::clock::Wall::now() + std::time::Duration::from_secs(3600)),
+            )
+            .unwrap(),
+    ));
+    assert!(policy.admit(&request).is_err(), "wrong-root JWT refused");
+    request.token = Some(Token::new(
+        Token::OUT_OF_BAND,
+        signing
+            .sign(
+                &Claims::default()
+                    .with_root("tenant-a")
+                    .with_subscribe(["cam".parse::<Prefix>().unwrap()])
                     .with_expires(kio::clock::Wall::UNIX_EPOCH),
             )
             .unwrap(),
     ));
-    assert!(
-        policy.admit(&request).is_err(),
-        "expired or wrong-root JWT refused"
-    );
+    assert!(policy.admit(&request).is_err(), "expired JWT refused");
 }
 
 #[test]
 fn explicit_scopes_keep_kixel_tunnels_empty_by_default() {
     let mut peer = Endpoint::from_url("moqt://peer".into());
+    assert!(matches!(peer.publish, PrefixInput::None));
+    assert!(matches!(peer.subscribe, PrefixInput::None));
+    assert!(matches!(peer.dial, PrefixInput::None));
+    assert!(matches!(peer.accept, PrefixInput::None));
+    assert!(matches!(peer.push, PrefixInput::None));
+    assert!(matches!(peer.listen, PrefixInput::None));
+    assert_eq!(
+        crate::prefixes_or_all(&peer.publish).unwrap(),
+        moq_net::Prefixes::all()
+    );
+    assert_eq!(
+        crate::prefixes_or_all(&peer.subscribe).unwrap(),
+        moq_net::Prefixes::all()
+    );
+    assert!(crate::prefixes_or_empty(&peer.dial).unwrap().is_empty());
+    assert!(crate::prefixes_or_empty(&peer.accept).unwrap().is_empty());
+    assert!(crate::prefixes_or_empty(&peer.push).unwrap().is_empty());
+    assert!(crate::prefixes_or_empty(&peer.listen).unwrap().is_empty());
+
     peer.publish = PrefixInput::Many(Vec::new());
     peer.subscribe = PrefixInput::Many(Vec::new());
     peer.dial = PrefixInput::Many(Vec::new());
     peer.accept = PrefixInput::Many(Vec::new());
     assert!(crate::prefixes_or_all(&peer.publish).unwrap().is_empty());
+    assert!(crate::prefixes_or_all(&peer.subscribe).unwrap().is_empty());
     assert!(crate::prefixes_or_empty(&peer.dial).unwrap().is_empty());
+    assert!(crate::prefixes_or_empty(&peer.accept).unwrap().is_empty());
     assert_eq!(KixelSetting::Bool(false).enabled(), Some(false));
 }
 

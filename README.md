@@ -55,16 +55,27 @@ The node strips explicit subscribe prefixes containing a `.kixel` segment
 from client JWTs and mTLS peer grants. A reserved root clears all subscriptions.
 Wildcard clients and mTLS peers can still read these reports.
 
+Revocation overrides the mesh CA bundle. A peer link that might have used a
+revoked issuer must reconnect, which can reset its tunnels. When the last
+trusted CA disappears the node drains and restarts the relay without mesh
+peering or uplinks, including uplinks with public certificates. Restoring
+trust restarts the relay again. Both transitions interrupt public sessions
+and local proxies. Offline startup requires a leaf trusted by the snapshot.
+
 Keep `$XDG_STATE_HOME/kixel` (by default `~/.local/state/kixel`) on private,
 persistent storage. Each control URL has its own directory with the private
 key, certificate and last validated policy, including upstream credentials and
 revocations. If the panel is unreachable or sends an invalid snapshot, the
 node keeps the last verified policy and reconnects with backoff. It logs and
 discards the entire invalid update. Existing grants keep their deadlines.
-New revocations take effect when a valid snapshot arrives. A restart in
-these conditions requires a verified cached policy and a valid cached mesh
-identity. At startup, the node treats HTTP 408, 429 and server errors as
-outages. Other HTTP refusals prevent startup even with a cache.
+The node saves each verified policy before checking local transports. A
+disabled transport stops the online update. On offline startup the node
+skips outbound links that need a disabled transport and applies the latest
+policy to all other links and incoming connections. It never borrows grants
+from an older snapshot. Offline startup requires a verified cached policy
+and a valid cached mesh identity. At startup, the node treats HTTP 408, 429
+and server errors as outages. Other HTTP refusals prevent startup even with
+a cache.
 
 While running, the node stops on HTTP 401 or 403 from either control
 endpoint. For other refusals, including redirects, it logs the status and

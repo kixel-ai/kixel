@@ -8,6 +8,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use moq_auth::{Algorithm, SigningKey};
@@ -18,6 +19,14 @@ mod admission;
 mod anycast;
 mod cache;
 mod proxy;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn within<T>(label: &str, fut: impl std::future::Future<Output = T>) -> T {
+    kio::clock::timeout(TEST_TIMEOUT, fut)
+        .await
+        .unwrap_or_else(|_| panic!("{label} timed out"))
+}
 
 struct IdentityFiles {
     cert: PathBuf,

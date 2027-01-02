@@ -88,12 +88,20 @@ impl Control {
         let (installed, snapshot, plan) = match online {
             Ok((identity, mut snapshot, mut plan)) => {
                 // Local bind or mapping failures must not lose verified revocations.
-                state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
+                plan.save(&state, &snapshot, &node.relay.connect)?;
                 let active_ca = plan.mesh_ca.as_deref().unwrap_or("");
                 let installed = match identity.verify(&state.key, ip, active_ca) {
                     Ok(lifetime) => Installed::after(identity, ip, lifetime / 2),
                     Err(_) => {
-                        rejoin(&self.api, &state, &mut feed, &mut snapshot, &mut plan).await?
+                        rejoin(
+                            &self.api,
+                            &state,
+                            &node.relay.connect,
+                            &mut feed,
+                            &mut snapshot,
+                            &mut plan,
+                        )
+                        .await?
                     }
                 };
                 (installed, snapshot, plan)
@@ -104,7 +112,7 @@ impl Control {
                     .read("snapshot.json")
                     .context("no valid control snapshot and no cached mesh policy")?;
                 let plan = snapshot
-                    .plan(&self.api.id)
+                    .offline(&self.api.id, &node.relay.connect)
                     .context("invalid cached mesh policy")?;
                 let identity = state.cached().context("no cached mesh identity")?;
                 let active_ca = plan.mesh_ca.as_deref().unwrap_or("");
@@ -151,6 +159,7 @@ impl Installed {
 async fn rejoin(
     api: &Api,
     state: &State,
+    connect: &moq_tokio::connect::Config,
     feed: &mut Feed,
     snapshot: &mut Snapshot,
     plan: &mut snapshot::Plan,
@@ -169,7 +178,7 @@ async fn rejoin(
             result = &mut joining => return result,
             event = feed.next(api, Phase::Startup) => {
                 (*snapshot, *plan) = event?;
-                state.write("snapshot.json", &serde_json::to_vec(snapshot)?)?;
+                plan.save(state, snapshot, connect)?;
                 roots.send_replace(plan.mesh_ca.clone().unwrap_or_default());
             }
         }
@@ -312,6 +321,7 @@ async fn serve(
         let registry = report::registry();
         let relay = moq_relay::Relay::builder(config)
             .with_stats(registry.clone())
+            .with_connect_reload(state.reload.clone())
             .load()
             .await?
             .with_signals(false);
@@ -377,12 +387,23 @@ async fn serve(
                 let next_ca = next_plan.mesh_ca.clone();
                 let next_roots = next_ca.clone().unwrap_or_default();
                 let trust_changed = next_ca.is_some() != active_ca.is_some();
-                state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
-                if next_ca != active_ca {
-                    state.write("ca.pem", next_roots.as_bytes())?;
-                    active_ca = next_ca;
-                }
-                if rebuild.is_some() || incoming.kixel != enabled || trust_changed {
+                let saved = next_plan
+                    .save(state, &incoming, &node.relay.connect)
+                    .and_then(|()| {
+                        if next_ca != active_ca {
+                            state.write("ca.pem", next_roots.as_bytes())?;
+                            if next_ca.is_some() {
+                                // Synchronize dial TLS before allowing a new handshake.
+                                state.reload.reload();
+                            }
+                            active_ca = next_ca;
+                        }
+                        Ok(())
+                    });
+                // On storage failure, fail closed before GOAWAY freezes the old
+                // dial set. Never let renewal see roots we failed to persist.
+                if saved.is_err() || rebuild.is_some() || incoming.kixel != enabled || trust_changed
+                {
                     node.policy
                         .replace_at(next_plan.draining_rules(), next_plan.now);
                     if rebuild.is_none() {
@@ -395,6 +416,9 @@ async fn serve(
                                 break;
                             }
                         }
+                    }
+                    saved?;
+                    if rebuild.is_none() {
                         trigger.start();
                     }
                     if *roots.borrow() != next_roots {

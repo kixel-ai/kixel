@@ -84,7 +84,7 @@ fn push_limits_are_not_flags() {
             let flag = format!("--kixel-{role}-{limit}");
             for args in [vec![flag.clone(), "3".into()], vec![format!("{flag}=3")]] {
                 let error = Cli::parse(args.into_iter().map(OsString::from)).unwrap_err();
-                assert_eq!(error, format!("error: unrecognized argument: {flag}"));
+                assert_eq!(error, format!("unrecognized argument: {flag}"));
             }
         }
     }
@@ -593,4 +593,142 @@ proptest! {
             prop_assert!(error.to_string().contains("kixel.enabled=true"));
         }
     }
+}
+
+#[test]
+fn revoked_pins_never_turn_into_an_unpinned_connection() {
+    let a = "ab".repeat(32);
+    let b = "cd".repeat(32);
+    let mut cli = parse(
+        [
+            "--listen-cert=cert",
+            "--listen-key=key",
+            "--mesh-ca=ca",
+            "--peer-cert=mesh",
+            "--peer-key=key",
+            &format!("--peer=moqt://relay,cert={a},cert={b}"),
+            &format!("--revoked-cert=SHA256:{}", a.to_uppercase()),
+        ]
+        .map(OsString::from),
+    );
+    let partial = cli.clone().resolve().unwrap();
+    let [peer] = partial.relay.cluster.connect.as_slice() else {
+        panic!("expected one link")
+    };
+    assert_eq!(peer.fingerprints(), Some(std::slice::from_ref(&b)));
+    cli.revoked_certs.insert(b);
+    assert!(cli.resolve().unwrap().relay.cluster.connect.is_empty());
+}
+
+#[test]
+fn every_form_encoding_of_jwt_is_refused_only_as_a_name() {
+    for j in ["j", "%6a", "%6A"] {
+        for w in ["w", "%77"] {
+            for t in ["t", "%74"] {
+                let name = format!("{j}{w}{t}");
+                for query in [
+                    name.clone(),
+                    format!("&{name}&"),
+                    format!("a=1&{name}=2"),
+                    format!("a={name}&{name}%26&{name}=&"),
+                ] {
+                    let url = format!("moqt://relay.example/?{query}");
+                    assert!(
+                        ensure_secure_url(&url)
+                            .unwrap_err()
+                            .to_string()
+                            .contains("peer URL cannot carry a JWT"),
+                        "{url}"
+                    );
+                }
+                let benign = format!("moqt://relay.example/?+{name}&{name}+&a={name}&{name}%3d");
+                ensure_secure_url(&benign).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn claims_require_the_full_moq_schema_before_exposing_the_root() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    for json in [
+        r#"{"root":"tenant","rot":"other"}"#,
+        r#"{"root":null}"#,
+        r#"{"root":"a","root":"b"}"#,
+        r#"{"root":"a","put":"x","publish":["y"]}"#,
+        r#"{"publish":["*"]}"#,
+        r#"["tenant"]"#,
+        "{",
+    ] {
+        let token = format!("a.{}", URL_SAFE_NO_PAD.encode(json));
+        assert!(token_root(&token).is_err(), "{json}");
+    }
+    for json in [
+        "{}",
+        r#"{"iss":{"root":"hidden"}}"#,
+        r#"{"ro\u006ft":"tenant","push":["x"]}"#,
+    ] {
+        let token = format!("a.{}", URL_SAFE_NO_PAD.encode(json));
+        assert_eq!(
+            token_root(&token).unwrap(),
+            serde_json::from_str::<moq_auth::Claims>(json).unwrap().root
+        );
+    }
+}
+
+#[test]
+fn credentials_follow_the_resolved_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("node.toml");
+    let cli_token = dir.path().join("cli.jwt");
+    let endpoint_token = dir.path().join("endpoint.jwt");
+    let file_token = dir.path().join("global.jwt");
+    for (name, path) in [
+        ("cli", &cli_token),
+        ("endpoint", &endpoint_token),
+        ("global", &file_token),
+    ] {
+        std::fs::write(path, format!("header.e30.{name}")).unwrap();
+    }
+    std::fs::write(
+        &file,
+        format!(
+            r#"
+token_file = '{}'
+mesh_ca = ['file.ca']
+peer_cert = 'file.pem'
+peer_key = 'file.key'
+[[upstream]]
+url = 'https://relay/a'
+token_file = '{}'
+[[upstream]]
+url = 'https://relay/b'
+"#,
+            file_token.display(),
+            endpoint_token.display()
+        ),
+    )
+    .unwrap();
+
+    let mut cli = Cli {
+        config: Some(file),
+        listen_cert: Some("public.pem".into()),
+        listen_key: Some("public.key".into()),
+        peer_cert: Some("cli.pem".into()),
+        mesh_ca: vec!["cli.ca".into()],
+        token_file: Some(cli_token),
+        ..Default::default()
+    };
+    let relay = cli.clone().resolve().unwrap().relay;
+    assert_eq!(
+        relay.cluster.connect[0].token(),
+        Some("header.e30.endpoint")
+    );
+    assert_eq!(relay.cluster.connect[1].token(), Some("header.e30.cli"));
+    assert_eq!(relay.connect.tls.root, [PathBuf::from("cli.ca")]);
+    assert_eq!(relay.connect.tls.cert, Some("cli.pem".into()));
+    assert_eq!(relay.connect.tls.key, Some("file.key".into()));
+    cli.token_file = None;
+    let relay = cli.resolve().unwrap().relay;
+    assert_eq!(relay.cluster.connect[1].token(), Some("header.e30.global"));
 }

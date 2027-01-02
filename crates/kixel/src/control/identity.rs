@@ -25,11 +25,8 @@ use crate::config::normalize_hash;
 
 pub(super) fn private(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            kixel_hash::is_private_ipv4(a, b)
-        }
-        IpAddr::V6(ip) => kixel_hash::is_private_ipv6(ip.octets()[0]),
+        IpAddr::V4(ip) => ip.is_private() || matches!(ip.octets(), [100, 64..=127, _, _]),
+        IpAddr::V6(ip) => ip.is_unique_local(),
     }
 }
 
@@ -113,6 +110,7 @@ pub(super) struct State {
     dir: PathBuf,
     _lock: File,
     pub key: KeyPair,
+    pub reload: moq_tokio::tls::ReloadTrigger,
     pub bind: SocketAddr,
     pub detector: std::sync::Arc<dyn lan::Detector>,
 }
@@ -163,6 +161,7 @@ impl State {
         Ok(Self {
             dir,
             _lock: lock,
+            reload: Default::default(),
             key,
             bind,
             detector,
@@ -206,6 +205,7 @@ impl State {
         let name = self.stage(identity)?;
         let pem = identity.cert_pem.as_bytes();
         self.write("leaf.pem", pem)?;
+        self.reload.reload();
         // A crash before cleanup merely leaves an unreferenced generation.
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -239,6 +239,22 @@ impl State {
 
     pub fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T> {
         Ok(serde_json::from_reader(File::open(self.dir.join(name))?)?)
+    }
+
+    pub fn save_snapshot(&self, snapshot: &super::Snapshot) -> Result<()> {
+        let save = || self.write("snapshot.json", &serde_json::to_vec(snapshot)?);
+        if let Err(error) = save() {
+            // A full volume can prevent staging a replacement. Never leave an
+            // older, more permissive policy available for the next offline boot.
+            let path = self.dir.join("snapshot.json");
+            if path.is_file() {
+                fs::remove_file(path).context("failed to invalidate stale control snapshot")?;
+                #[cfg(unix)]
+                File::open(&self.dir)?.sync_all()?;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
