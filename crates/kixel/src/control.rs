@@ -98,7 +98,7 @@ impl Control {
             Ok((identity, snapshot, plan))
         }
         .await;
-        let (installed, snapshot, plan) = match online {
+        let (mut installed, snapshot, plan) = match online {
             Ok((identity, mut snapshot, mut plan)) => {
                 // Local bind or mapping failures must not lose verified revocations.
                 state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
@@ -137,10 +137,12 @@ impl Control {
         if !snapshot.kixel && (!node.proxy.expose.is_empty() || !node.proxy.dial.is_empty()) {
             anyhow::bail!("--expose and --dial require tunnels, but control sent kixel: false");
         }
+        let current = state.advertised()?;
         anyhow::ensure!(
-            state.advertised()? == installed.selected(),
+            current.ip == installed.ip,
             "LAN address changed during startup"
         );
+        installed.interface = current.interface;
         state.publish(&installed.identity)?;
         serve(
             &self.api, &state, node, snapshot, plan, feed, watcher, installed,
@@ -163,13 +165,6 @@ impl Installed {
             ip: selected.ip,
             interface: selected.interface,
             renew_at: Wall::now().saturating_add(delay),
-        }
-    }
-
-    fn selected(&self) -> lan::Selected {
-        lan::Selected {
-            ip: self.ip,
-            interface: self.interface.clone(),
         }
     }
 
@@ -271,12 +266,12 @@ async fn replacement(
             Ok(Installed::after(identity, selected.clone(), lifetime / 2))
         });
         match result {
-            Ok(verified) => {
+            Ok(mut verified) => {
                 // DHCP may have moved again while the CSR was in flight.
-                if state
-                    .advertised_for_renewal(enrolled)
-                    .is_ok_and(|current| current == selected)
+                if let Ok(current) = state.advertised_for_renewal(enrolled)
+                    && current.ip == selected.ip
                 {
+                    verified.interface = current.interface;
                     return Ok(verified);
                 }
                 if matches!(phase, Phase::Startup) {

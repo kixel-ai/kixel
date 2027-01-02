@@ -384,6 +384,39 @@ fn sticky_interface_renewal_rules() {
         .to_string();
     assert!(err.contains("multiple private LAN addresses"), "{err}");
 
+    // 4b. Short flap on enrolled eth1 while tailscale0 is up (no private default route)
+    //     must refuse and wait rather than moving onto tailscale0 and sticking there.
+    let net = Network::from_candidates(
+        vec![cand("100.64.0.5", "tailscale0", false)],
+        Some(ip("203.0.113.10")),
+    );
+    let err = lan::advertised_for_renewal(v4, &*net, enrolled_eth1)
+        .unwrap_err()
+        .into_error()
+        .to_string();
+    assert!(err.contains("eth1") && err.contains("disappeared"), "{err}");
+
+    // 4c. Enrolled IP moves to another interface as the sole candidate (no default route)
+    //     must refuse rather than silently moving to a different interface.
+    let net = Network::from_candidates(vec![cand("10.10.0.5", "eth2", false)], None);
+    let err = lan::advertised_for_renewal(v4, &*net, enrolled_eth1)
+        .unwrap_err()
+        .into_error()
+        .to_string();
+    assert!(err.contains("eth1") && err.contains("disappeared"), "{err}");
+
+    // 4d. DHCP address change on the SAME enrolled interface (alone or with docker0) roams.
+    let net = Network::from_candidates(
+        vec![
+            cand("10.10.0.9", "eth1", false),
+            cand("172.17.0.1", "docker0", true),
+        ],
+        Some(ip("203.0.113.10")),
+    );
+    let selected = lan::advertised_for_renewal(v4, &*net, enrolled_eth1).unwrap();
+    assert_eq!(selected.ip, ip("10.10.0.9"));
+    assert_eq!(selected.interface.as_deref(), Some("eth1"));
+
     // 5. Enrolled IP moves onto a bridge without a default route -> refuses loudly.
     let net = Network::from_candidates(vec![cand("10.10.0.5", "br0", true)], None);
     let err = lan::advertised_for_renewal(v4, &*net, enrolled_eth1)
@@ -524,9 +557,9 @@ fn wire_event_parsers_and_enobufs_drain_recovery() {
     use lan::watch::{
         DrainResult, NLMSG_DONE, NLMSG_NOOP, NLMSG_OVERRUN, PF_ROUTE_VERSION, PF_RTM_ADD,
         PF_RTM_CHANGE, PF_RTM_DELADDR, PF_RTM_DELETE, PF_RTM_IFINFO, PF_RTM_IFINFO2,
-        PF_RTM_NEWADDR, PF_RTM_REDIRECT, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_NEWADDR,
-        RTM_NEWLINK, RTM_NEWROUTE, RecvOutcome, drain_events, netlink_payload_is_relevant,
-        pf_route_payload_is_relevant,
+        PF_RTM_NEWADDR, PF_RTM_REDIRECT, RTM_DELADDR, RTM_DELLINK, RTM_DELROUTE, RTM_DELRULE,
+        RTM_NEWADDR, RTM_NEWLINK, RTM_NEWROUTE, RTM_NEWRULE, RecvOutcome, drain_events,
+        netlink_payload_is_relevant, pf_route_payload_is_relevant,
     };
 
     fn nl_msg(msg_type: u16) -> [u8; 16] {
@@ -543,6 +576,8 @@ fn wire_event_parsers_and_enobufs_drain_recovery() {
         RTM_DELADDR,
         RTM_NEWROUTE,
         RTM_DELROUTE,
+        RTM_NEWRULE,
+        RTM_DELRULE,
         NLMSG_OVERRUN,
     ] {
         assert!(
@@ -677,6 +712,8 @@ fn linux_wire_constants_match_libc() {
     assert_eq!(lan::watch::RTM_GETLINK, libc::RTM_GETLINK);
     assert_eq!(lan::watch::RTM_NEWROUTE, libc::RTM_NEWROUTE);
     assert_eq!(lan::watch::RTM_DELROUTE, libc::RTM_DELROUTE);
+    assert_eq!(lan::watch::RTM_NEWRULE, libc::RTM_NEWRULE);
+    assert_eq!(lan::watch::RTM_DELRULE, libc::RTM_DELRULE);
     assert_eq!(lan::watch::NLMSG_NOOP, libc::NLMSG_NOOP as u16);
     assert_eq!(lan::watch::NLMSG_ERROR, libc::NLMSG_ERROR as u16);
     assert_eq!(lan::watch::NLMSG_DONE, libc::NLMSG_DONE as u16);
@@ -924,10 +961,14 @@ async fn real_node_sticky_renewal_and_event_driven_replacement_recovery() {
             panel.attempted().await;
             assert_ne!(renewed["hash"], initial["hash"]);
 
-            // Now eth1 disappears while docker0 remains, and CA rotates to enter replacement().
+            // Now eth1 disappears while docker0 and tailscale0 remain, and CA rotates
+            // to enter replacement(). Neither docker0 nor tailscale0 may be hijacked.
             network
                 .update(
-                    vec![bridge_cand(ip("172.17.0.1"), "docker0")],
+                    vec![
+                        bridge_cand(ip("172.17.0.1"), "docker0"),
+                        lan_cand(ip("100.64.0.7"), "tailscale0"),
+                    ],
                     Some(ip("203.0.113.10")),
                 )
                 .await;
@@ -942,16 +983,17 @@ async fn real_node_sticky_renewal_and_event_driven_replacement_recovery() {
                 .await
                 .unwrap()
                 .unwrap();
-            // Must NOT enroll docker0.
+            // Must NOT enroll docker0 or hijack tailscale0 during eth1's outage.
             assert!(panel.attempts.try_recv().is_err());
 
-            // Deliver an event with a real non-bridge interface -> replacement() wakes immediately!
+            // Deliver an event with a new DHCP address on eth1 (while docker0 stays up)
+            // -> replacement() wakes immediately and enrolls `second` on `eth1`.
             panel.expected_ip.send_replace(second);
             network
                 .update(
                     vec![
                         bridge_cand(ip("172.17.0.1"), "docker0"),
-                        lan_cand(second, "eth2"),
+                        lan_cand(second, "eth1"),
                     ],
                     Some(ip("203.0.113.10")),
                 )
@@ -960,11 +1002,11 @@ async fn real_node_sticky_renewal_and_event_driven_replacement_recovery() {
             panel.installed(&recovered).await;
             panel.attempted().await;
 
-            // Route change selects `third` immediately.
+            // Route change selects `third` on `eth3` immediately.
             panel.expected_ip.send_replace(third);
             network
                 .update(
-                    vec![lan_cand(second, "eth2"), lan_cand(third, "eth3")],
+                    vec![lan_cand(second, "eth1"), lan_cand(third, "eth3")],
                     Some(third),
                 )
                 .await;
@@ -975,7 +1017,7 @@ async fn real_node_sticky_renewal_and_event_driven_replacement_recovery() {
             // ENOBUFS-style recovery: state changed while events were dropped,
             // then a single overflow/re-detect notification triggers full re-detect.
             panel.expected_ip.send_replace(first);
-            network.set_silent(vec![lan_cand(first, "eth1")], None);
+            network.set_silent(vec![lan_cand(first, "eth3")], None);
             network.trigger_redetect().await;
             let overflow_roamed = panel.certificate().await;
             panel.installed(&overflow_roamed).await;
@@ -1268,7 +1310,7 @@ async fn transient_detect_errors_retry_with_backoff_without_network_events() {
             //    retry with backoff and enroll `second` with ZERO extra events.
             panel.expected_ip.send_replace(second);
             network.fail_detects.store(1, Ordering::SeqCst);
-            network.update(vec![lan_cand(second, "eth2")], None).await;
+            network.update(vec![lan_cand(second, "eth1")], None).await;
             let roamed = panel.certificate().await;
             panel.installed(&roamed).await;
             panel.attempted().await;

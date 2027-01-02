@@ -39,6 +39,10 @@ pub(crate) const RTM_DELADDR: u16 = 21;
 pub(crate) const RTM_NEWROUTE: u16 = 24;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const RTM_DELROUTE: u16 = 25;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const RTM_NEWRULE: u16 = 32;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const RTM_DELRULE: u16 = 33;
 
 #[cfg(target_os = "linux")]
 const NLM_F_REQUEST: u16 = 0x0001;
@@ -183,7 +187,7 @@ pub(crate) fn netlink_payload_is_relevant(mut buf: &[u8]) -> bool {
         }
         match msg_type {
             RTM_NEWLINK | RTM_DELLINK | RTM_NEWADDR | RTM_DELADDR | RTM_NEWROUTE | RTM_DELROUTE
-            | NLMSG_OVERRUN => return true,
+            | RTM_NEWRULE | RTM_DELRULE | NLMSG_OVERRUN => return true,
             NLMSG_NOOP | NLMSG_DONE | NLMSG_ERROR => {}
             _ => {}
         }
@@ -499,7 +503,9 @@ fn open_netlink_watcher() -> Result<tokio::net::unix::pipe::Receiver> {
         | libc::RTMGRP_IPV6_IFADDR
         | libc::RTMGRP_LINK
         | libc::RTMGRP_IPV4_ROUTE
-        | libc::RTMGRP_IPV6_ROUTE) as u32;
+        | libc::RTMGRP_IPV6_ROUTE
+        | libc::RTMGRP_IPV4_RULE) as u32
+        | (1u32 << (libc::RTNLGRP_IPV6_RULE - 1));
     rustix::net::bind(&fd, &SocketAddrNetlink::new(0, groups))
         .context("bind NETLINK_ROUTE multicast groups")?;
     // `Receiver::from_owned_fd_unchecked` is safe and registers READABLE-only

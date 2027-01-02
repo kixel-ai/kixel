@@ -8,7 +8,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 
 use super::identity::private;
 
@@ -158,6 +158,21 @@ pub(super) fn interfaces() -> Result<Vec<Candidate>> {
         .collect())
 }
 
+fn is_transient_probe_error(err: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::ENOBUFS)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 impl Detector for System {
     fn detect(&self, family: IpAddr) -> Result<Candidates> {
         const IPV4_ROUTE_PROBE: &str = "192.0.2.1:9";
@@ -173,13 +188,17 @@ impl Detector for System {
         } else {
             IPV6_ROUTE_PROBE.parse().expect("valid IPv6 probe")
         };
-        let route = UdpSocket::bind((family, 0))
-            .and_then(|socket| {
-                socket.connect(probe)?;
-                Ok(socket.local_addr()?.ip())
-            })
-            .ok()
-            .filter(|ip| *ip != probe.ip());
+        let route = match UdpSocket::bind((family, 0)).and_then(|socket| {
+            socket.connect(probe)?;
+            Ok(socket.local_addr()?.ip())
+        }) {
+            Ok(ip) if ip != probe.ip() => Some(ip),
+            Ok(_) => None,
+            Err(err) if is_transient_probe_error(&err) => {
+                return Err(err).context("probe default route for --cluster-listen");
+            }
+            Err(_) => None,
+        };
         Ok(Candidates { addresses, route })
     }
 
@@ -301,8 +320,27 @@ fn select(
             "multiple private LAN addresses, pass an explicit private IP on --cluster-listen"
         )));
     }
+    // During running renewal without a selecting default route, only allow
+    // fallback onto the enrolled interface (e.g. a DHCP address change); if
+    // the enrolled address disappeared or moved to another interface, refuse
+    // and wait rather than moving onto an unrelated interface (e.g. a VPN
+    // during a short NIC flap) and sticking there.
+    let selected = if let Some(enrolled) = enrolled {
+        non_bridge
+            .iter()
+            .find(|candidate| candidate.interface == enrolled.interface)
+            .ok_or_else(|| {
+                SelectError::Refused(anyhow!(
+                    "enrolled private LAN address {} on {} disappeared and no default route selects another interface; pass an explicit private IP on --cluster-listen",
+                    enrolled.ip,
+                    enrolled.interface
+                ))
+            })?
+    } else {
+        first
+    };
     Ok(Selected {
-        ip: first.ip,
-        interface: Some(first.interface.clone()),
+        ip: selected.ip,
+        interface: Some(selected.interface.clone()),
     })
 }

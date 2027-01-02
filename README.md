@@ -41,11 +41,11 @@ restarting the public listener or local proxies. While running, if no default
 route selects a private address, an already-enrolled address that remains up on
 its enrolled interface keeps renewing even when another private interface (such
 as a container bridge) appears or a default-route bridge temporarily loses its
-route. If the enrolled address disappears or moves to another interface amidst
-ambiguity, the node keeps its last verified identity and policy and waits for
-the next OS network change; pin an explicit private IP if ambiguity persists.
-Offline startup requires the cached certificate to match the currently selected
-IP.
+route. If the enrolled address disappears or moves to another interface without
+a selecting default route, the node keeps its last verified identity and policy
+and waits for the next OS network change; pin an explicit private IP if
+ambiguity persists. Offline startup requires the cached certificate to match the
+currently selected IP.
 
 The public listener keeps its separate TLS identity
 and authenticates local clients with project JWTs. Control mode replaces
