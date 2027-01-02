@@ -61,7 +61,13 @@ const CHILD_NOFILE: usize = 256;
 #[cfg(target_os = "linux")]
 const CHILD_RUNTIME_CONFIG: &str = "[runtime]\nworkers = 24\n";
 
-#[cfg(not(target_os = "linux"))]
+// On macOS the shared runtime and certificate watchers already hold 51
+// descriptors (27 directories and 12 kqueues on the arm64 test host).
+// Leave the 64-FD reserve, listener and accept race, and 11 worker sockets
+// so we can fill the budget with both protocols before testing refusal.
+#[cfg(target_os = "macos")]
+const CHILD_NOFILE: usize = 128;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const CHILD_NOFILE: usize = 112;
 #[cfg(not(target_os = "linux"))]
 const CHILD_RUNTIME_CONFIG: &str = "[runtime]\nworkers = \"shared\"\n";

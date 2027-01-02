@@ -1054,6 +1054,23 @@ async fn proxy_tcp_resets_refused_answers_and_shutdown_clients() {
 
 #[tokio::test]
 async fn udp_single_mapping_keeps_260_distinct_clients_across_mtls() {
+    // macOS shells commonly start with 256 FDs. Exercise the same process
+    // startup as the node without changing the shared runner's limits.
+    #[cfg(unix)]
+    if std::env::var_os("KIXEL_UDP_FD_CHILD").is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env("KIXEL_UDP_FD_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{result:?}"
+        );
+        return;
+    }
+    crate::proxy::raise_nofile_limit();
     let fixture = Fixture::new();
     let service = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let nodes = start_chain(
@@ -1133,7 +1150,12 @@ async fn udp_churn_releases_the_only_peer_slot_and_removes_every_registration() 
         let incoming = within("reclaimed peer slot", acceptor.accept()).await;
         assert_eq!(sessions.len(), 1);
         if id % 4 == 0 {
+            // Force the stale datagram into this handshake before refusal.
+            let (_guards, mut warnings) = UdpWarnings::collect();
             client.send_to(b"stale", edge.bound[0]).await.unwrap();
+            client.send_to(b"barrier", edge.bound[0]).await.unwrap();
+            let warning = within("handshake full", warnings.recv()).await.unwrap();
+            assert!(warning.contains("full proxy handshake"), "{warning}");
             incoming.refuse(stream::RefuseCode::REFUSED);
         } else {
             let flow = incoming.accept();
