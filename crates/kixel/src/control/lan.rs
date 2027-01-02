@@ -94,9 +94,13 @@ pub(super) fn classify_linux_sysfs(name: &str, sysfs_net: &Path) -> Option<bool>
 /// (`tailscale*`, `wg*`, `tun*`, `utun*`) eligible.
 #[cfg(any(target_os = "linux", test))]
 pub(super) fn is_linux_bridge_name(name: &str) -> bool {
-    ["docker", "br-", "virbr", "cni", "podman"]
+    ["docker", "br-", "virbr", "vmbr", "cni", "podman"]
         .iter()
         .any(|prefix| name.starts_with(prefix))
+        // `br0`, but not a name that merely starts with "br".
+        || name
+            .strip_prefix("br")
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
 #[cfg(any(target_os = "linux", test))]
