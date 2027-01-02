@@ -25,7 +25,7 @@
         ];
       };
       outputHashes = {
-        "kio-0.8.0" = "sha256-AOJ0wde0yiNgdEj/FWt63R8ZHCdSpGDn81iKGLJJciU=";
+        "kio-0.8.0" = "sha256-oNC+C0NSjKXw6OQ4YbKZn08yPfRU2LW1vPfKiRgjbCo=";
       };
       packageFor = system:
         let

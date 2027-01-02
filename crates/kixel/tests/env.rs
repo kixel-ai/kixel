@@ -9,8 +9,8 @@ use std::{
 const SECRET: &str = "s3cr3t-value";
 const CONTROL: &str = "--control=https://kixel.example/v1/projects/p/sites/s/nodes/n";
 const LISTEN: [&str; 2] = ["--listen-cert=public.pem", "--listen-key=public.key"];
-/// Past parsing, a node without listener credentials always stops here.
-const PARSED: &str = "public listener needs";
+/// Past parsing, an idle node without a public listener or mesh path always stops here.
+const PARSED: &str = "headless mode (public listener disabled) requires";
 
 fn kixel<V: AsRef<OsStr>>(env: &[(&str, V)], args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_kixel"))
