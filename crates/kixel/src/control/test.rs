@@ -637,6 +637,60 @@ async fn traffic(client: &Node, bind: SocketAddr) -> TcpStream {
 }
 
 #[tokio::test]
+async fn listed_issuer_revocation_overrides_a_live_inbound_scope_update() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let old = Mesh::direct();
+            let current = Mesh::direct();
+            let roots = format!("{}{}", old.root, current.root);
+            let mut client = Panel::new(old.clone(), "client").await;
+            let mut server = Panel::new(current, "server").await;
+            client.snapshot["mesh_ca"] = json!(roots);
+            server.snapshot["mesh_ca"] = json!(roots);
+            let mut dialing = client.start(&["--dial", "127.0.0.1:0=tcp"]).await;
+
+            // Only the client dials a reachable address. Its policy never changes
+            // after connecting, so only the accepted lease can close the tunnel.
+            let unused = UdpSocket::bind((client.addr.ip(), 0)).unwrap();
+            let client_leaf = client.certificate().await;
+            let mut inbound = client.peer(&client_leaf);
+            inbound["url"] = json!(format!("https://{}", unused.local_addr().unwrap()));
+            inbound["dial"] = json!([]);
+            server.snapshot["peers"] = json!([inbound]);
+            let mut serving = server
+                .start(&["--expose", &format!("tcp={}", echo_server().await)])
+                .await;
+            let server_leaf = server.certificate().await;
+            client.snapshot["peers"] = json!([server.peer(&server_leaf)]);
+            client.apply(&mut dialing).await;
+            let ids = dialing.links(1).await;
+
+            server.snapshot["peers"][0]["dial"] = json!(["tcp"]);
+            server.apply(&mut serving).await;
+            let mut tcp = traffic(&dialing, dialing.live.bound[0]).await;
+            assert_eq!(ids, dialing.links(1).await);
+            assert_eq!(
+                dialing.live.cluster.peers().snapshot().peers[0].reconnects,
+                0
+            );
+
+            // Both the unexpired leaf and its issuer remain listed. The wider
+            // grant must not supersede revocation of the original TLS chain.
+            server.snapshot["peers"][0]["dial"] = json!([""]);
+            server.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
+            server.apply(&mut serving).await;
+            let read = timeout(WAIT, tcp.read(&mut [0]))
+                .await
+                .expect("scope update kept a revoked issuer's tunnel alive");
+            assert!(!matches!(read, Ok(n) if n > 0));
+            assert!(client.connect(server.addr).await.is_err());
+            dialing.stop().await;
+            serving.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn renewal_preserves_a_tcp_tunnel_past_both_leaf_expiries() {
     tokio::task::LocalSet::new()
         .run_until(renewal(Revoke::Leaf))

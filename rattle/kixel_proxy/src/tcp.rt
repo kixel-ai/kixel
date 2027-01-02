@@ -1,36 +1,29 @@
-//! A listener's permits, accept errors and the two ends of a TCP bridge.
+//! Descriptor headroom, accept/connect errors and the two ends of a TCP bridge.
 
-/// A pool belongs to one mapping. The Rust owner serializes changes, and
-/// transfers each successful acquisition to exactly one worker's drop guard.
-#[derive(Drop)]
-pub struct Permits {
-    active: usize,
-    ghost bounded: { active ≤ 128 },
+/// Reserve FDs for the runtime, relay/cluster sockets, control snapshot writes,
+/// and bound proxy listeners (plus one accept-race slot per TCP dial listener).
+pub fn reserved_fds(nofile: usize, listeners: usize, dial_listeners: usize) -> usize
+    ensures { (64 ≤ result) × (listeners ≤ result) × (dial_listeners ≤ result) }
+{
+    let scaled = nofile / 8;
+    let base = if scaled < 64 {
+        64
+    } else if scaled > 256 {
+        256
+    } else {
+        scaled
+    };
+    base.saturating_add(listeners).saturating_add(dial_listeners)
 }
 
-impl Permits {
-    pub fn new() -> Permits
-        ensures { result.active ≡ 0 }
-    {
-        Permits { active: 0 }
-    }
-
-    pub fn acquire(&mut self) -> bool
-        ensures { (result ≡ true ↔ self.old.active < 128) × (self.new.active ≤ 128) }
-        ensures count { self.new.active ≡ self.old.active + cond result 1 0 }
-    {
-        if self.active == 128 {
-            return false;
-        }
-        self.active += 1;
-        true
-    }
-
-    pub fn release(&mut self)
-        ensures { (self.new.active ≡ self.old.active - 1) × (self.new.active ≤ 128) }
-    {
-        self.active = self.active.saturating_sub(1);
-    }
+/// Aggregate proxy socket headroom derived from RLIMIT_NOFILE.
+/// Always leaves at least 64 FDs outside proxy workers, or 0 when the process
+/// limit itself does not cover the reservation.
+pub fn fd_headroom(nofile: usize, listeners: usize, dial_listeners: usize) -> usize
+    ensures { (result ≤ nofile) × ((result ≡ 0) ⊎ (result + 64 ≤ nofile)) }
+{
+    let reserved = reserved_fds(nofile, listeners, dial_listeners);
+    nofile.saturating_sub(reserved)
 }
 
 /// A half is clean only after EOF and successful finish/shutdown at its sink.
@@ -93,5 +86,28 @@ pub fn accept_error(kind: SocketError, exhausted: bool) -> AcceptAction
         | SocketError::WouldBlock => AcceptAction::Transient,
         _ if exhausted => AcceptAction::ResourceExhausted(100),
         _ => AcceptAction::Fatal,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ConnectRefuse {
+    Refused,
+    NoCapacity,
+}
+
+/// Classify a target connect failure on `--expose`: FD/memory exhaustion
+/// refuses with NO_CAPACITY so pooled dials can fail over.
+pub fn connect_error(exhausted: bool) -> ConnectRefuse
+    ensures {
+        elim result [
+          | types.tcp-ConnectRefuse.NoCapacity ↦ exhausted ≡ true
+          | types.tcp-ConnectRefuse.Refused ↦ exhausted ≡ false
+        ]
+    }
+{
+    if exhausted {
+        ConnectRefuse::NoCapacity
+    } else {
+        ConnectRefuse::Refused
     }
 }

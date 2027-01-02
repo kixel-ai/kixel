@@ -13,10 +13,8 @@ and accepted peer sessions without tunnel scopes uninterrupted.
 
 Non-goals: weakening or overriding `kixel_policy`'s proven fail-closed
 revocation of accepted peer leases that still hold active tunnel/push scopes
-when `rules.kixel` flips `true -> false` (owned by
-[policy-kixel-off-revocation.md](/quest/m2/policy-kixel-off-revocation.md);
-those accepted peers reconnect cleanly with empty tunnel scopes rather than
-staying on the pre-flip lease).
+when `rules.kixel` flips `true -> false` (#53). Those peers reconnect
+with empty tunnel scopes.
 
 ## Plan
 
@@ -28,12 +26,12 @@ staying on the pre-flip lease).
      `moq-relay/src/cluster/dial.rs:55-57` canceling and redialing the peer
      link or uplink when `dial`/`accept`/`push`/`listen` scopes change).
 2. **Replace relay-generation rebuilds with in-place toggling
-   (`crates/kixel/src/control.rs`, `crates/kixel/src/main.rs`):**
+   (`crates/kixel/src/control.rs`, `crates/kixel/src/lib.rs`):**
    - Remove `incoming.kixel != enabled` as a rebuild trigger in `serve()`.
      Retain the relay rebuild when the last active mesh CA disappears or
      trust returns.
    - Decouple proxy tasks from `run_node`'s node-scoped `JoinSet` in
-     `crates/kixel/src/main.rs:73-80` (where any task exit calls
+     `crates/kixel/src/lib.rs:73-81` (where any task exit calls
      `trigger.start()` and drains the whole relay): run control-mode proxies in
      their own stoppable task set / cancellation scope so intentionally
      stopping `--expose`/`--dial` proxy tasks on `kixel: false` cleanly closes
@@ -75,6 +73,4 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 
 ## Related
 
-- [Enforce fail-closed tunnel revocation in kixel_policy when kixel is disabled](/quest/m2/policy-kixel-off-revocation.md) - proves fail-closed `kixel: false` revocation in `rattle/kixel_policy`, preserved by this quest
-- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - introduces `Action::Update` in-place accepted peer grant updates when `kixel == true`
 - [Align MoQ upstream priority, standby failover defaults, implementation tag, and two-phase drain](/quest/m2/moq-routing-and-relay-lifecycle.md) - adopts `Builder::with_cluster_shutdown` two-phase drain in `control.rs`
