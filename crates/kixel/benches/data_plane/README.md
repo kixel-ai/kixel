@@ -40,7 +40,9 @@ and check work counters before comparing costs.
   round tag, length and payload must match, allowing reordering within
   each burst. One deadline covers all receives in each burst, using
   the proxy target connection budget (currently five seconds). A lost
-  packet fails the sample with the missing count.
+  packet fails the sample with the missing count. The separate `flow`
+  series sends the same bursts through local kixel-net flows with owned
+  payloads and verifies the bytes without any UDP sockets.
 - Local fan-out sends a 16 KiB frame through one in-memory MoQ Lite
   session into the relay cache. All 1, 8 or 64 readers must be pending
   with independent wakers before publication. Each reader checks
@@ -66,17 +68,18 @@ use one driving task for all endpoints, so the raw row measures that
 driver's loopback ceiling. The workers run the proxy tasks. Swole marks
 multithreaded simulations as sampled.
 
-On Unix the 128- and 256-client fixtures raise the process's soft
-descriptor limit as needed within its inherited hard limit. The largest
-TCP case needs 1024 connected sockets plus listeners and runtime fds.
-The 256-wide cases use two mappings to carry all the requested work.
-Separate `capacity` cases hold 128 active clients on one mapping and
-check another 128 TCP tunnel refusals at expose or UDP session drops
-at dial. `drop_tail` holds a UDP dial unanswered and checks the first
-packet plus 64 queued packets survive, with one drop. A second flow
-synchronizes the listener. Pressure cases include the cost of observing
-refusals and warnings. Update their expectations when changing admission
-policy and keep the steady-state cases comparable.
+On Unix the wide fixtures raise the process's soft descriptor limit if
+needed within its inherited hard limit. The largest TCP case needs 1024
+connected sockets plus listeners and runtime FDs. Keep two mappings for
+the 256-wide cases on both protocols to match historical measurements.
+The real-node tests independently hold 260 clients on one mapping and
+saturate the shared descriptor budget in a child process.
+
+UDP `drop_tail` holds a dial unanswered and checks that the opening
+packet and one buffered datagram survive, with one drop. A second flow
+synchronizes the listener. This case includes the cost of observing a
+warning. Once accepted, clients dispatch directly to the flow and only
+kixel-net's byte budget controls backlog.
 
 Full payload comparisons gate the compact checksums. Unexpected errors
 fail the run. Successful rows report zero errors and zero drops outside

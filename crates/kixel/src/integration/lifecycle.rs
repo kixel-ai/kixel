@@ -120,7 +120,9 @@ async fn start_node_with_stats(config: crate::NodeConfig, stats: Registry) -> su
     let proxies = crate::spawn_proxies(&config.proxy, &relay)
         .await
         .expect("start proxies");
+    let udp_sessions = proxies.udp_sessions.clone();
     let bound = proxies.bound.clone();
+    let policy = config.policy.clone();
     let relay_task = tokio::spawn(crate::run_node(
         relay,
         cluster_trigger,
@@ -129,7 +131,9 @@ async fn start_node_with_stats(config: crate::NodeConfig, stats: Registry) -> su
     ));
     ready.wait().await.expect("relay ready");
     super::RunningNode {
+        udp_sessions,
         auth,
+        policy,
         origin,
         public,
         cluster,

@@ -66,7 +66,7 @@ fn jwt(signing: &moq_auth::SigningKey, id: &str, root: &str, publish: &str) -> S
 }
 
 fn url(node: &Node, root: &str) -> String {
-    format!("https://localhost:{}/{root}", node.live.public.port())
+    public_url(node.live.public, root)
 }
 
 /// An uplink that omits import and export scopes and opens every other one.
@@ -250,16 +250,26 @@ async fn peered() {
     assert!(kept.traffic.iter().all(|row| row.path.is_empty()));
     assert!(kept.sessions.iter().all(|row| row.label.is_empty()));
 
-    // Only the tokens hid the local names: an unrestricted one offers them.
+    // A wildcard token exposes non-hidden routes while still excluding hidden
+    // `.kixel/...` paths; explicit dot-prefixed grants still publish them.
     // Even that uplink has nothing under `.stats` to find.
     upstream.saw_only(&[A, B]);
     a_panel.snapshot["upstreams"][0]["token"] = json!(jwt(&signing, "wide", "", ""));
     a_panel.apply(&mut a).await;
-    upstream.until(&["secret", ".kixel/node/ghost"]).await;
-    upstream.saw_only(&["secret", A, B, ".kixel/node/ghost"]);
+    let _marker = publish(&a, "after-wide");
+    upstream.until(&["secret", "after-wide"]).await;
+    upstream.saw_only(&["secret", A, B, "after-wide"]);
+    a_panel.snapshot["upstreams"][0]["token"] =
+        json!(jwt(&signing, "explicit-ghost", "", ".kixel/node/ghost"));
+    a_panel.apply(&mut a).await;
+    upstream.until(&[".kixel/node/ghost"]).await;
+    upstream.saw_only(&["secret", A, B, "after-wide", ".kixel/node/ghost"]);
+    a_panel.snapshot["upstreams"][0]["token"] = json!(jwt(&signing, "a-restore", "", A));
+    a_panel.apply(&mut a).await;
+    upstream.until(&[A]).await;
     let _last = publish(&b, "last");
     peer.until(&["last"]).await;
-    peer.saw_only(&["secret", A, B, ".kixel/node/ghost", "last"]);
+    peer.saw_only(&["secret", A, B, ".kixel/node/ghost", "after-wide", "last"]);
     for node in [&cdn, &a, &b] {
         for path in [".stats", ".stats/node", ".stats/node/a", ".stats/node/b"] {
             let found = (node.live.cluster.origin.consume())
@@ -354,9 +364,21 @@ async fn rebuilt() {
     }
     upstream.saw_only(&[REPORT]);
     let _foreign = FOREIGN.map(|path| publish(&node, path));
+    let _marker = publish(&node, "project/after-wide");
     edge.snapshot["upstreams"][0]["token"] = json!(jwt(&signing, "wide", "project", ""));
     edge.apply(&mut node).await;
-    upstream.until(&FOREIGN).await;
+    upstream
+        .until(&["project/private", "project/after-wide"])
+        .await;
+    upstream.saw_only(&[REPORT, "project/private", "project/after-wide"]);
+    edge.snapshot["upstreams"][0]["token"] = json!(jwt(
+        &signing,
+        "explicit-other",
+        "project",
+        ".kixel/node/other"
+    ));
+    edge.apply(&mut node).await;
+    upstream.until(&["project/.kixel/node/other"]).await;
 
     // Without an uplink there is nobody to report to.
     let mut local = Watch::new(&node.live.cluster.origin);
@@ -404,7 +426,7 @@ async fn reports_encode_nothing_until_read() {
 async fn static_nodes_collect_and_publish_no_stats() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let panel = Panel::new(Mesh::new(), "edge", false).await;
+            let panel = Panel::new(Mesh::new(), "edge").await;
             panel.start(&[]).await.stop().await;
             let config = crate::test::resolve(panel.static_cli("leaf.pem"));
             let (builder, cluster_trigger) = crate::build_relay(config.relay);
@@ -477,9 +499,13 @@ async fn revoking_every_ca_withdraws_uplinks_until_trust_returns() {
                 &jwt(&signing, "edge", "project", ".kixel/node/edge")
             )]);
             let mut node = edge.start(&[]).await;
+            edge.attempted().await;
             node.links(1).await;
             edge.snapshot["revoked_certs"] = json!([fingerprint(&mesh.root)]);
             edge.apply(&mut node).await;
+            // No reply could verify, so the node asks for no certificate.
+            tokio::time::sleep(api::backoff(None)).await;
+            assert!(edge.attempts.try_recv().is_err());
             assert!(fs::read(edge.path("ca.pem")).unwrap().is_empty());
             assert!(node.live.roots.borrow().is_empty());
             assert!(node.live.cluster.peers().snapshot().peers.is_empty());
@@ -497,6 +523,73 @@ async fn revoking_every_ca_withdraws_uplinks_until_trust_returns() {
             node.links(1).await;
             node.stop().await;
             cdn.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn starting_with_every_ca_revoked_serves_clients_until_trust_returns() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mesh = Mesh::new();
+            let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+            let (cdn_panel, cdn) = upstream(&mesh, "cdn", &signing).await;
+            let mut edge = public(&mesh, "edge", &signing).await;
+            edge.snapshot["upstreams"] = json!([uplink(
+                &cdn,
+                "project",
+                &jwt(&signing, "edge", "project", ".kixel/node/edge")
+            )]);
+            edge.snapshot["revoked_certs"] = json!([fingerprint(&mesh.root)]);
+            let mut node = edge.start(&[]).await;
+            edge.attempted().await;
+            assert!(fs::read(edge.path("ca.pem")).unwrap().is_empty());
+            let _cam = publish(&node, "project/cam");
+            let client = jwt(&signing, "viewer", "", "unused");
+            // The upstream's panel still holds the CA behind the public certificate.
+            let viewer = view(&cdn_panel, &node, &client, "project/cam").await;
+            assert!(node.live.cluster.peers().snapshot().peers.is_empty());
+            drop(probe(edge.addr).expect("mesh listener is still bound"));
+            drop(viewer);
+            edge.snapshot["revoked_certs"] = json!([]);
+            edge.apply(&mut node).await;
+            node.links(1).await;
+            node.stop().await;
+            cdn.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn revoking_every_ca_while_rejoining_starts_without_the_mesh() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let old = Mesh::direct();
+            let new = Mesh::direct();
+            let mut panel = Panel::new(old.clone(), "edge").await;
+            panel.snapshot["mesh_ca"] = json!(new.root);
+            panel.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
+            panel.events.send_replace(panel.snapshot.clone());
+            let (mut task, mut rx) = panel.launch(&[]);
+            // The old signer still answers, so the node keeps asking.
+            for _ in 0..2 {
+                panel.attempted().await;
+            }
+            panel.snapshot["revoked_certs"] =
+                json!([fingerprint(&old.root), fingerprint(&new.root)]);
+            panel.events.send_replace(panel.snapshot.clone());
+            let live = observe(&mut task, &mut rx).await;
+            let mut node = Node { task, rx, live };
+            assert!(fs::read(panel.path("ca.pem")).unwrap().is_empty());
+            // Nothing is issued while no CA is trusted, so the next one is new.
+            while panel.issued.try_recv().is_ok() {}
+            panel.authority.send_replace(new.clone());
+            panel.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
+            panel.apply(&mut node).await;
+            let fresh = panel.certificate().await;
+            panel.installed(&fresh).await;
+            assert_eq!(fs::read_to_string(panel.path("ca.pem")).unwrap(), new.root);
+            node.stop().await;
         })
         .await;
 }
@@ -788,7 +881,7 @@ async fn explicit_kixel_subscribe_grants_are_refused_on_real_nodes() {
             // 3. mTLS peer with a `.kixel` root cannot subscribe to node reports on a real node:
             // subscribe-only connection is refused at admission, and a bidirectional peer
             // connects for publish only while subscribing to `node/edge` is denied.
-            let mut peer_panel = Panel::new(mesh.clone(), "peer", false).await;
+            let mut peer_panel = Panel::new(mesh.clone(), "peer").await;
             let edge_cert = edge.certificate().await;
             let mut inbound = edge.peer(&edge_cert);
             let unused = UdpSocket::bind((edge.addr.ip(), 0)).unwrap();

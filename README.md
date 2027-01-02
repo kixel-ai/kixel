@@ -23,19 +23,29 @@ mode, `--cluster-listen '[::]:4443'` enrolls an IPv6 ULA IP SAN, so IPv4 peers
 cannot satisfy mTLS SAN verification even when the dual-stack socket accepts IPv4
 packets. The node advertises one active RFC 1918, CGNAT (`100.64.0.0/10`) or
 IPv6 ULA address.
-If several qualify, the OS route must select one of them. If none qualify or
-the choice is ambiguous, startup fails. A lone container bridge or VPN address
-qualifies even if peers cannot reach it, and a full-tunnel VPN route wins OS
-route selection when multiple private addresses qualify. Set an explicit private
-IP to select a particular interface.
+If an active private address carries the OS default route, it wins even if that
+interface is a bridge (such as `br0` or `vmbr0`), and a full-tunnel VPN route
+wins when multiple private addresses qualify. Otherwise wildcard fallback
+ignores local software and container bridges (such as `docker0`, `br-*`,
+`virbr*`, `cni*`, `podman*` on Linux or `bridge*` on macOS) while keeping
+physical LAN and VPN/mesh interfaces (such as Tailscale or WireGuard) eligible.
+If none qualify, only local bridges remain, or multiple non-bridge private
+addresses remain, startup fails loudly. Set an explicit private IP on
+`--cluster-listen` to select a particular interface.
 
-The node generates its own mesh key. On a wildcard bind, it checks for address
-changes every five seconds and requests a new certificate without restarting
-the public listener or local proxies. During a temporary loss of address or
-ambiguous route it keeps its last verified identity and policy and continues
-checking. If ambiguity persists, the certificate can expire. Pin an explicit
-private IP in that case. Offline startup requires the cached certificate to
-match the currently selected IP.
+The node generates its own mesh key and logs the selected IP and interface on
+startup and renewal. On a wildcard bind, it watches OS address, link, and route
+change notifications (`NETLINK_ROUTE` on Linux, `PF_ROUTE` on macOS) instead of
+polling and requests a new certificate as soon as the address changes, without
+restarting the public listener or local proxies. While running, if no default
+route selects a private address, an already-enrolled address that remains up on
+its enrolled interface keeps renewing even when another private interface (such
+as a container bridge) appears or a default-route bridge temporarily loses its
+route. If the enrolled address disappears or moves to another interface without
+a selecting default route, the node keeps its last verified identity and policy
+and waits for the next OS network change; pin an explicit private IP if
+ambiguity persists. Offline startup requires the cached certificate to match the
+currently selected IP.
 
 The public listener keeps its separate TLS identity
 and authenticates local clients with project JWTs. Control mode replaces
@@ -49,7 +59,10 @@ stats format. Peer and uplink links count under the `cluster` tier, so the
 default tier counts local clients only. Totals restart from zero with the
 relay and carry no broadcast name or session label. The node sends them only
 while someone is subscribed, and only if its uplink token may publish that
-path. Control mode therefore refuses `[stats]` and `cluster.tier` settings.
+path. A wildcard publish grant no longer covers hidden reports. Name
+`.kixel/node/<node id>` explicitly without a covering wildcard, or scope the
+token root to the report path. Control mode refuses `[stats]` and
+`cluster.tier` settings.
 
 The node strips explicit subscribe prefixes containing a `.kixel` segment
 from client JWTs and mTLS peer grants. A reserved root clears all subscriptions.
@@ -110,8 +123,9 @@ services.kixel = {
 
 For DHCP, set `settings.cluster_listen = "0.0.0.0:4443";` or use
 `"[::]:4443"`. With `services.kixel.control` set, the sandbox permits
-netlink sockets so the node can enumerate interface addresses. The service
-has no permission to change addresses or routes.
+netlink sockets so the node can enumerate interface addresses and watch for
+address, link, and route changes. The service has no permission to change
+addresses or routes.
 
 `settings` holds any TOML option and is rendered into the world-readable Nix
 store. Name secrets there by absolute path outside the store. To manage the
@@ -128,6 +142,20 @@ user can read.
 In static mode, `--peer URL,cert=HASH` and TOML `cert_hashes` restrict both
 inbound and outbound mTLS to the listed, unrevoked SHA-256 leaf hashes. TLS
 still verifies the certificate chain and server name.
+
+## UDP bursts
+
+A UDP dial opens a flow for each local source address and port. Until
+the destination accepts, the proxy keeps the first two datagrams in order
+and drops later arrivals. If the first burst matters, wait for a reply
+before sending it. A flow expires after 60 seconds of inactivity.
+
+Once accepted, UDP remains best effort. A burst can fill the flow even
+in a single batched receive. Under pressure the relay discards older
+packets without a per-packet warning. For peer links, the existing
+`buffer` setting under `[kixel.peer]` defaults to 64 KiB per direction,
+including packet bookkeeping. Increasing it allows larger bursts at the
+cost of extra memory and potentially older queued data.
 
 ## Environment
 

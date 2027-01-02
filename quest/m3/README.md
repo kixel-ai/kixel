@@ -16,8 +16,6 @@ never blocked:
   [Rattle workspace](/rattle/README.md) focused on proven `mir2rs` state
   machines where formal invariants pay off (`rattle/kixel_policy` and
   `rattle/kixel_proxy`, with `rattle/kixel_hash` as a Rattle-only library),
-  strengthening `kixel_policy` proofs
-  ([harden-kixel-policy-proofs.md](/quest/m3/harden-kixel-policy-proofs.md)),
   and deferring `cli`/`config` and `control` directly to Wave 2 native Rattle
   so we do not build throwaway `mir2rs` marshaling layers before `v0.1.0`. Once
   [extract-kixel-net.md](/quest/m2/extract-kixel-net.md) lands,
@@ -103,7 +101,7 @@ Every `.rs` file in `kixel-ai/kixel` maps to an explicit quest owner:
 | Rust files (`crates/`) | Wave 1 `.rt` core (`mir2rs`) | Wave 2 native cutover & deletion |
 | --- | --- | --- |
 | `kixel/src/{cli,config}.rs`, `cli/test.rs`, `config/test.rs`, `tests/{config,env}.rs` | Safe Rust during Wave 1 | `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |
-| `kixel/src/policy.rs`, `policy/test.rs` | [rattle/kixel_policy](/rattle/kixel_policy) (`harden-kixel-policy-proofs.md`; Rattle-only `rattle/kixel_hash`) | `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |
+| `kixel/src/policy.rs`, `policy/test.rs` | [rattle/kixel_policy](/rattle/kixel_policy) (Rattle-only `rattle/kixel_hash`) | `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |
 | `kixel/src/control.rs`, `control/{api,identity,report,snapshot,lan}.rs`, `control/test*.rs` | Safe Rust during Wave 1 (deferred from Wave 1) | `native-control-transport-and-rind-tls.md` + `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |
 | `kixel/src/{proxy,udp}.rs`, `{proxy,udp}/test.rs` | [`rattle/kixel_proxy`](/rattle/kixel_proxy) | `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |
 | `kixel/src/{main,test}.rs`, `integration/*.rs` | Wires `kixel_policy` + `kixel_proxy` into `crates/kixel` | `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |

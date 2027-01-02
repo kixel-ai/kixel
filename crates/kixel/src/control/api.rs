@@ -56,7 +56,15 @@ pub(super) fn is_event_stream_content_type(header: &str) -> bool {
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
 }
 
+pub(super) enum Wait {
+    Renewal(kio::clock::Wall),
+    EnrollmentRetry(Duration),
+    Reconnect(Instant, Duration),
+}
+
 pub(super) struct Api {
+    #[cfg(test)]
+    pub timers: Option<super::test::Timers>,
     http: Client,
     base: Url,
     token: String,
@@ -109,11 +117,25 @@ impl Api {
         Ok(Self {
             #[cfg(test)]
             observed: None,
+            #[cfg(test)]
+            timers: None,
             http,
             base,
             token,
             id,
         })
+    }
+
+    pub async fn wait(&self, wait: Wait) {
+        #[cfg(test)]
+        if let Some(timers) = &self.timers {
+            return timers.wait(wait).await;
+        }
+        match wait {
+            Wait::Renewal(at) => super::lan::watch::sleep_until_wall(at).await,
+            Wait::EnrollmentRetry(delay) => tokio::time::sleep(delay).await,
+            Wait::Reconnect(start, delay) => tokio::time::sleep_until(start + delay).await,
+        }
     }
 
     fn endpoint(&self, path: &str) -> Url {
@@ -381,15 +403,18 @@ pub(super) struct Feed {
 
 impl Feed {
     pub async fn read(&mut self, api: &Api) -> Result<(Snapshot, Plan)> {
-        if let Some((deadline, _)) = self.retry {
-            tokio::time::sleep_until(deadline).await;
+        if let Some((start, delay)) = self.retry {
+            api.wait(Wait::Reconnect(start, delay)).await;
         }
         let stream = match &mut self.stream {
             Some(stream) => stream,
             None => self.stream.insert(api.connect().await?),
         };
         let snapshot = stream.next().await.context(InvalidSnapshot)?;
-        let plan = snapshot.plan(&api.id).context(InvalidSnapshot)?;
+        let now = kio::clock::Wall::now();
+        #[cfg(test)]
+        let now = api.timers.as_ref().map_or(now, |timers| timers.now());
+        let plan = snapshot.plan_at(&api.id, now).context(InvalidSnapshot)?;
         // A successful GET alone says nothing about the policy it carries.
         self.retry = None;
         Ok((snapshot, plan))
@@ -408,7 +433,7 @@ impl Feed {
         }
         phase.retry(error, delay, "control sync")?;
         self.stream = None;
-        self.retry = Some((Instant::now() + delay, delay));
+        self.retry = Some((Instant::now(), delay));
         Ok(())
     }
 

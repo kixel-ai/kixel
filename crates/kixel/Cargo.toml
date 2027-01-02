@@ -9,6 +9,10 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
+arrayvec = "0.7"
+bytes = "1"
+# Use local atomic fences. Process-wide membarrier interrupts unrelated workers on retirement.
+papaya = { version = "0.2.5", default-features = false }
 kixel_policy = { path = "../../rattle/kixel_policy" }
 kixel_proxy = { path = "../../rattle/kixel_proxy" }
 if-addrs = "0.15"
@@ -53,11 +57,17 @@ pem = "3"
 [lints]
 workspace = true
 
-[target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1", features = ["process"] }
-
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+kuic-sock = { git = "https://github.com/moq-dev/moq.git", branch = "main" }
+nix = { version = "0.32", features = ["net", "uio"] }
+rustix = { version = "1", features = ["net", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

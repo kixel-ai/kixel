@@ -102,8 +102,4 @@ Linux (`x86_64`, `aarch64`) and macOS (`aarch64`), and `just ci`.
 
 ## Related
 
-- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - sets live peer grant, `jti` metadata, and hidden-publish exclusion parity
 - [Adopt totals-only moq_stats::Producer and single mounted report broadcast](/quest/m2/adopt-moq-stats-producer.md) - sets single-mounted totals-only telemetry parity
-- [Push 1:1 TCP proxy to hardware limits and remove hardcoded 128-connection cap](/quest/m2/zero-copy-tcp-proxy-hot-path.md) - sets the cap-free zero-copy TCP proxy contract carried into `proxy_io.rt`
-- [Push 1:1 UDP proxy to hardware limits with direct flow dispatch and batched I/O](/quest/m2/direct-batched-udp-proxy-hot-path.md) - sets the direct-flow batched UDP proxy contract carried into `udp_io.rt`
-- [Fix wildcard LAN bridge exclusion, ambiguous renewal, and event-driven roam](/quest/m2/event-driven-lan-selection-and-renewal.md) - sets the bridge-exclusion, sticky-renewal, and event-driven roam contract carried into `lan_io.rt`
