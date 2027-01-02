@@ -861,7 +861,7 @@ async fn live_accepted_peer_updates_scopes_across_natural_expiry_rotation() {
     };
 
     let (srv_cert, srv_key, _srv_hash, _) = mint("server", Duration::from_secs(3600));
-    let (old_cert, old_key, old_hash, old_expiry) = mint("client-old", Duration::from_secs(2));
+    let (old_cert, old_key, old_hash, old_expiry) = mint("client-old", Duration::from_secs(3600));
     let (_new_cert, _new_key, new_hash, _) = mint("client-new", Duration::from_secs(3600));
 
     let cli = crate::Cli {
@@ -892,34 +892,31 @@ async fn live_accepted_peer_updates_scopes_across_natural_expiry_rotation() {
         .with_publisher(pub_origin.consume())
         .connect(cluster_url)
         .await
-        .expect("short-lived peer connect");
+        .expect("peer connect");
     let _old_route = pub_origin.route("pub-old/1", Default::default()).unwrap();
     wait_for_route(&server.origin, "pub-old/1").await;
 
     // Install the replacement cert alongside the old leaf before natural expiry
     // so the live lease's deadline extends to the replacement cert.
-    let far = kio::clock::Wall::now() + Duration::from_secs(3600);
+    let expiry =
+        kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(old_expiry.unix_timestamp() as u64);
+    let far = expiry + Duration::from_secs(3600);
     let mut overlap = server.policy.rules();
     overlap.peers[0].cert_hashes.insert(new_hash.clone());
-    overlap.deadlines.insert(
-        old_hash,
-        kio::clock::Wall::UNIX_EPOCH + Duration::from_secs(old_expiry.unix_timestamp() as u64),
-    );
+    overlap.deadlines.insert(old_hash, expiry);
     overlap.deadlines.insert(new_hash.clone(), far);
     server.policy.replace(overlap);
 
-    // Wait past the leaf's natural expiry, then rotate cert_hashes to ONLY new_hash
+    // Plan just past the leaf's natural expiry, rotating cert_hashes to ONLY new_hash
     // while simultaneously updating publish scope from pub-old -> pub-new.
-    let after = std::time::UNIX_EPOCH + Duration::from_secs(old_expiry.unix_timestamp() as u64 + 1);
-    if let Ok(wait) = after.duration_since(std::time::SystemTime::now()) {
-        tokio::time::sleep(wait).await;
-    }
     let mut rules = server.policy.rules();
     rules.peers[0].cert_hashes = [new_hash.clone()].into_iter().collect();
     rules.peers[0].publish = prefixes(&["pub-new"]);
     rules.deadlines.clear();
     rules.deadlines.insert(new_hash, far);
-    server.policy.replace(rules);
+    server
+        .policy
+        .replace_at(rules, expiry + Duration::from_secs(1));
 
     assert!(
         conn.connected(),
