@@ -110,6 +110,7 @@ pub(super) struct State {
     dir: PathBuf,
     _lock: File,
     pub key: KeyPair,
+    pub reload: moq_tokio::tls::ReloadTrigger,
     pub bind: SocketAddr,
     pub detector: std::sync::Arc<dyn lan::Detector>,
 }
@@ -149,21 +150,6 @@ impl State {
             .truncate(false)
             .open(dir.join("lock"))?;
         lock.try_lock().context("control state already in use")?;
-        // Upgrade the old two-file cache under the exclusive lock. The
-        // next publication must never leave a stale unversioned identity.
-        let legacy = dir.join("identity.json");
-        if legacy.try_exists()? {
-            // Old versions could crash on first enrollment after writing
-            // only JSON. Quarantine that orphan until the next good publish.
-            let pem = match fs::read(dir.join("leaf.pem")) {
-                Ok(pem) => pem,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e.into()),
-            };
-            fs::rename(legacy, dir.join(identity_name(&pem)?))?;
-            #[cfg(unix)]
-            File::open(&dir)?.sync_all()?;
-        }
         let path = dir.join("key.pem");
         let key = if path.try_exists()? {
             KeyPair::from_pem(&fs::read_to_string(path)?)?
@@ -175,6 +161,7 @@ impl State {
         Ok(Self {
             dir,
             _lock: lock,
+            reload: Default::default(),
             key,
             bind,
             detector,
@@ -218,6 +205,7 @@ impl State {
         let name = self.stage(identity)?;
         let pem = identity.cert_pem.as_bytes();
         self.write("leaf.pem", pem)?;
+        self.reload.reload();
         // A crash before cleanup merely leaves an unreferenced generation.
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -251,6 +239,22 @@ impl State {
 
     pub fn read<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T> {
         Ok(serde_json::from_reader(File::open(self.dir.join(name))?)?)
+    }
+
+    pub fn save_snapshot(&self, snapshot: &super::Snapshot) -> Result<()> {
+        let save = || self.write("snapshot.json", &serde_json::to_vec(snapshot)?);
+        if let Err(error) = save() {
+            // A full volume can prevent staging a replacement. Never leave an
+            // older, more permissive policy available for the next offline boot.
+            let path = self.dir.join("snapshot.json");
+            if path.is_file() {
+                fs::remove_file(path).context("failed to invalidate stale control snapshot")?;
+                #[cfg(unix)]
+                File::open(&self.dir)?.sync_all()?;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {

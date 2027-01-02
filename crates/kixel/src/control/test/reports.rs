@@ -382,9 +382,7 @@ async fn rebuilt() {
 async fn reports_encode_nothing_until_read() {
     let origin = moq_tokio::origin::spawn();
     let reporter = Reporter::new(origin.clone(), report::registry());
-    reporter
-        .replace(&[report::path("", "a").unwrap()].into())
-        .unwrap();
+    reporter.replace(&[report::path("", "a").unwrap()].into());
     let publish = || reporter.publish(kio::clock::now()).unwrap();
     publish();
     let broadcast = origin.consume().request(A, None).await.unwrap();
@@ -442,7 +440,484 @@ fn control_owns_collection_and_refuses_unpublishable_reports() {
     let path = report::path;
     assert_eq!(path("", "a").unwrap().as_str(), A);
     assert_eq!(path("p/q", "a").unwrap().as_str(), "p/q/.kixel/node/a");
-    for (root, id) in [("p/*", "a"), ("p/..", "a"), ("p", "*"), ("p", "a\n")] {
+    for (root, id) in [
+        ("p/*", "a"),
+        ("p/..", "a"),
+        ("p", "*"),
+        ("p", "a\n"),
+        ("", ""),
+        ("p", ""),
+        ("p", "a/b"),
+        ("p", "/a"),
+        ("p", "a/"),
+        ("p", "."),
+        ("p", ".."),
+    ] {
         assert!(path(root, id).is_err(), "{root:?} {id:?}");
     }
+}
+
+#[tokio::test]
+async fn revoking_every_ca_withdraws_uplinks_until_trust_returns() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mesh = Mesh::new();
+            let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+            let (_cdn_panel, cdn) = upstream(&mesh, "cdn", &signing).await;
+            let mut edge = public(&mesh, "edge", &signing).await;
+            edge.snapshot["upstreams"] = json!([uplink(
+                &cdn,
+                "project",
+                &jwt(&signing, "edge", "project", ".kixel/node/edge")
+            )]);
+            let mut node = edge.start(&[]).await;
+            edge.attempted().await;
+            node.links(1).await;
+            edge.snapshot["revoked_certs"] = json!([fingerprint(&mesh.root)]);
+            edge.apply(&mut node).await;
+            // No reply could verify, so the node asks for no certificate.
+            tokio::time::sleep(api::backoff(None)).await;
+            assert!(edge.attempts.try_recv().is_err());
+            assert!(fs::read(edge.path("ca.pem")).unwrap().is_empty());
+            assert!(node.live.roots.borrow().is_empty());
+            assert!(node.live.cluster.peers().snapshot().peers.is_empty());
+            assert!(
+                node.live
+                    .cluster
+                    .origin
+                    .consume()
+                    .request("project/.kixel/node/edge", None)
+                    .await
+                    .is_err()
+            );
+            edge.snapshot["revoked_certs"] = json!([]);
+            edge.apply(&mut node).await;
+            node.links(1).await;
+            node.stop().await;
+            cdn.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn starting_with_every_ca_revoked_serves_clients_until_trust_returns() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mesh = Mesh::new();
+            let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+            let (cdn_panel, cdn) = upstream(&mesh, "cdn", &signing).await;
+            let mut edge = public(&mesh, "edge", &signing).await;
+            edge.snapshot["upstreams"] = json!([uplink(
+                &cdn,
+                "project",
+                &jwt(&signing, "edge", "project", ".kixel/node/edge")
+            )]);
+            edge.snapshot["revoked_certs"] = json!([fingerprint(&mesh.root)]);
+            let mut node = edge.start(&[]).await;
+            edge.attempted().await;
+            assert!(fs::read(edge.path("ca.pem")).unwrap().is_empty());
+            let _cam = publish(&node, "project/cam");
+            let client = jwt(&signing, "viewer", "", "unused");
+            // The upstream's panel still holds the CA behind the public certificate.
+            let viewer = view(&cdn_panel, &node, &client, "project/cam").await;
+            assert!(node.live.cluster.peers().snapshot().peers.is_empty());
+            drop(probe(edge.addr).expect("mesh listener is still bound"));
+            drop(viewer);
+            edge.snapshot["revoked_certs"] = json!([]);
+            edge.apply(&mut node).await;
+            node.links(1).await;
+            node.stop().await;
+            cdn.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn revoking_every_ca_while_rejoining_starts_without_the_mesh() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let old = Mesh::direct();
+            let new = Mesh::direct();
+            let mut panel = Panel::new(old.clone(), "edge", false).await;
+            panel.snapshot["mesh_ca"] = json!(new.root);
+            panel.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
+            panel.events.send_replace(panel.snapshot.clone());
+            let (mut task, mut rx) = panel.launch(&[]);
+            // The old signer still answers, so the node keeps asking.
+            for _ in 0..2 {
+                panel.attempted().await;
+            }
+            panel.snapshot["revoked_certs"] =
+                json!([fingerprint(&old.root), fingerprint(&new.root)]);
+            panel.events.send_replace(panel.snapshot.clone());
+            let live = observe(&mut task, &mut rx).await;
+            let mut node = Node { task, rx, live };
+            assert!(fs::read(panel.path("ca.pem")).unwrap().is_empty());
+            // Nothing is issued while no CA is trusted, so the next one is new.
+            while panel.issued.try_recv().is_ok() {}
+            panel.authority.send_replace(new.clone());
+            panel.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
+            panel.apply(&mut node).await;
+            let fresh = panel.certificate().await;
+            panel.installed(&fresh).await;
+            assert_eq!(fs::read_to_string(panel.path("ca.pem")).unwrap(), new.root);
+            node.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn report_mount_errors_are_non_fatal_and_recover_with_backoff() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            const REPORT: &str = "project/.kixel/node/edge";
+            let mesh = Mesh::new();
+            let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+            let (_cdn_panel, cdn) = upstream(&mesh, "cdn", &signing).await;
+            let mut edge = public(&mesh, "edge", &signing).await;
+            let mut node = edge.start(&[]).await;
+            let mut mounts = node.live.reporter.fail_first_mount();
+            let mut upstream = Watch::new(&cdn.live.cluster.origin);
+            let _cam = publish(&node, "project/cam");
+            edge.snapshot["upstreams"] = json!([uplink(
+                &cdn,
+                "project",
+                &jwt(&signing, "edge", "project", ".kixel/node/edge")
+            )]);
+            edge.apply(&mut node).await;
+            node.links(1).await;
+            let client = jwt(&signing, "viewer", "", "unused");
+            let viewer = view(&edge, &node, &client, "project/cam").await;
+            let failed = timeout(WAIT, mounts.recv()).await.unwrap().unwrap();
+            let retried = timeout(WAIT, mounts.recv()).await.unwrap().unwrap();
+            assert!(retried - failed >= api::backoff(None));
+            upstream.until(&[REPORT]).await;
+            let mut totals = read(&cdn, REPORT).await;
+            report(&mut totals, |f| f[""].sessions.subscribers == Some(1)).await;
+            drop(viewer);
+            node.stop().await;
+            cdn.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn report_delivers_immediately_on_cold_start_uses_deltas_and_finishes_cleanly() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            const REPORT: &str = "project/.kixel/node/edge";
+            let mesh = Mesh::new();
+            let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+            let (_cdn_panel, cdn) = upstream(&mesh, "cdn", &signing).await;
+            let mut edge = public(&mesh, "edge", &signing).await;
+            edge.slow_drain();
+            edge.snapshot["upstreams"] = json!([uplink(
+                &cdn,
+                "project",
+                &jwt(&signing, "edge", "project", ".kixel/node/edge")
+            )]);
+            let node = edge.start(&[]).await;
+            let _cam = publish(&node, "project/cam");
+            let mut upstream = Watch::new(&cdn.live.cluster.origin);
+            upstream.until(&[REPORT]).await;
+
+            // Inspect track::Info directly: max_age(None), Deflate, Refresh(ratio=8).
+            let local_bc = node
+                .live
+                .cluster
+                .origin
+                .consume()
+                .request(REPORT, None)
+                .await
+                .unwrap();
+            let mut raw = local_bc
+                .track(moq_stats::TOTALS_TRACK)
+                .unwrap()
+                .subscribe(None)
+                .await
+                .unwrap();
+            let info = raw.info();
+            assert_eq!(info.max_age, None);
+            assert_eq!(info.compression, track::Compression::Deflate);
+            assert_eq!(info.refresh, track::Refresh::default().with_ratio(8));
+
+            // Demand transition wakes Reporter::run immediately (well under INTERVAL).
+            let started = Instant::now();
+            let mut group = timeout(Duration::from_millis(500), raw.recv_group())
+                .await
+                .expect("cold-start report waited for full 1s interval")
+                .unwrap()
+                .expect("first group missing");
+            assert!(started.elapsed() < INTERVAL);
+            assert!(
+                timeout(Duration::from_millis(500), group.read_frame())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_some()
+            );
+
+            // Subsequent changes stay in the same group as deltas (no 1 group/s churn).
+            let client = jwt(&signing, "viewer", "", "unused");
+            let viewer = view(&edge, &node, &client, "project/cam").await;
+            let delta = timeout(WAIT, group.read_frame())
+                .await
+                .expect("delta frame missing from open group")
+                .unwrap();
+            assert!(delta.is_some(), "expected delta frame in open group");
+            drop(group);
+            drop(raw);
+
+            // Verify Refresh::with_ratio(8) + poll_refresh() rolls a fresh group
+            // once deltas outweigh 8x the initial snapshot and a late joiner arrives.
+            {
+                let origin = moq_tokio::origin::spawn();
+                let reg = report::registry();
+                let rep = Reporter::new(origin.clone(), reg.clone());
+                let p = report::path("", "refresh").unwrap();
+                rep.replace(&[p.clone()].into());
+                let bc = origin.consume().request(p.as_str(), None).await.unwrap();
+                let mut first_sub = bc
+                    .track(moq_stats::TOTALS_TRACK)
+                    .unwrap()
+                    .subscribe(None)
+                    .await
+                    .unwrap();
+                // Open group 0 with an empty snapshot (`{}`), then append a populated
+                // delta whose compressed size easily exceeds 8x frame 0 so a late joiner
+                // triggers Refresh(ratio=8) and poll_refresh() rolls a fresh group.
+                let mut now = kio::clock::now();
+                let mut drained = Default::default();
+                reg.report(&mut drained, now);
+                rep.publish(now).unwrap();
+                let first_group = timeout(WAIT, first_sub.recv_group())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let start_group = first_group.start;
+                for _ in 0..5 {
+                    now = now.checked_add(Duration::from_millis(10)).unwrap();
+                    let s = reg
+                        .tier(moq_net::stats::Tier::default())
+                        .session(moq_net::stats::SessionInfo::new(moq_net::Path::empty()));
+                    drop(s);
+                    reg.report(&mut drained, now);
+                    rep.publish(now).unwrap();
+                }
+                // Verify all delta updates stayed in the single open group.
+                assert!(
+                    timeout(Duration::from_millis(50), first_sub.recv_group())
+                        .await
+                        .is_err(),
+                    "unexpected group roll before late joiner"
+                );
+                // Late joiner triggers Refresh(ratio=8); once the origin forwarder
+                // propagates the refresh ask, publish() calls poll_refresh() and
+                // opens a newer group strictly past `start_group`.
+                let mut joiner = bc
+                    .track(moq_stats::TOTALS_TRACK)
+                    .unwrap()
+                    .subscribe(None)
+                    .await
+                    .unwrap();
+                let refreshed = timeout(WAIT, async {
+                    loop {
+                        now = now.checked_add(Duration::from_millis(10)).unwrap();
+                        reg.report(&mut drained, now);
+                        rep.publish(now).unwrap();
+                        if let Ok(Ok(Some(g))) =
+                            timeout(Duration::from_millis(20), joiner.recv_group()).await
+                            && g.start > start_group
+                        {
+                            return g.start;
+                        }
+                    }
+                })
+                .await
+                .expect("poll_refresh did not open a fresh group past ratio=8");
+                assert!(refreshed > start_group);
+            }
+
+            // Remote subscriber over uplink receives final totals and clean EOF on drain.
+            let mut remote = read(&cdn, REPORT).await;
+            report(&mut remote, |f| f[""].sessions.subscribers == Some(1)).await;
+            node.live.trigger.start();
+            // Accepted viewer leaving allows accepted_left() to resolve and finish reports.
+            drop(viewer);
+            let mut ended_cleanly = false;
+            let mut saw_ended = false;
+            timeout(WAIT, async {
+                loop {
+                    match remote.next().await {
+                        Ok(Some(frame)) => {
+                            if frame
+                                .get("")
+                                .is_some_and(|t| t.sessions.sessions_ended >= 1)
+                            {
+                                saw_ended = true;
+                            }
+                        }
+                        Ok(None) => {
+                            ended_cleanly = true;
+                            break;
+                        }
+                        Err(err) => panic!("report aborted instead of finishing cleanly: {err:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("remote report did not finish cleanly on drain");
+            assert!(ended_cleanly, "report did not end with clean EOF");
+            assert!(saw_ended, "final drain did not report ended session");
+            timeout(WAIT, node.task).await.unwrap().unwrap().unwrap();
+            cdn.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn explicit_kixel_subscribe_grants_are_refused_on_real_nodes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            const REPORT: &str = "project/.kixel/node/edge";
+            let mesh = Mesh::new();
+            let signing =
+                moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+            let (_cdn_panel, cdn) = upstream(&mesh, "cdn", &signing).await;
+            let mut edge = public(&mesh, "edge", &signing).await;
+            edge.snapshot["upstreams"] = json!([uplink(
+                &cdn,
+                "project",
+                &jwt(&signing, "edge", "project", ".kixel/node/edge")
+            )]);
+            let node = edge.start(&[]).await;
+            let _cam = publish(&node, "project/cam");
+            Watch::new(&cdn.live.cluster.origin).until(&[REPORT]).await;
+
+            let connect = |token: String, path: &str| {
+                let mut config = moq_tokio::connect::Config::default();
+                config.tls.root = vec![edge.path("ca.pem")];
+                let url: url::Url = url(&node, path).parse().unwrap();
+                async move {
+                    let origin = moq_tokio::origin::spawn();
+                    let client = config
+                        .init(Default::default())
+                        .unwrap()
+                        .with_reconnect(false)
+                        .with_credentials(vec![token.parse().unwrap()])
+                        .with_subscriber(origin.clone());
+                    let session = timeout(WAIT, client.connect(url)).await.unwrap()?;
+                    Ok::<_, moq_tokio::Error>((session, origin))
+                }
+            };
+
+            // 1. Explicit `.kixel` and `project/.kixel/node/edge` subscribe tokens are refused.
+            for (root, path, sub) in [
+                ("project", "project", ".kixel"),
+                ("project", "project", ".kixel/node/edge"),
+                ("", "", REPORT),
+                ("project/.kixel", "project/.kixel", ""),
+                ("project", REPORT, ""),
+            ] {
+                let claims = moq_auth::Claims::default()
+                    .with_root(root)
+                    .with_subscribe([sub.parse().unwrap()])
+                    .with_expires(kio::clock::Wall::now() + Duration::from_mins(15));
+                let tok = signing.sign(&claims).unwrap().to_string();
+                assert!(
+                    connect(tok, path).await.is_err(),
+                    "explicit .kixel subscribe should be refused: root={root:?} path={path:?} sub={sub:?}"
+                );
+            }
+
+            // 2. Mixed token keeps `cam` subscribe while stripping `.kixel/node/edge`.
+            let claims = moq_auth::Claims::default()
+                .with_root("project")
+                .with_subscribe(["cam".parse().unwrap(), ".kixel/node/edge".parse().unwrap()])
+                .with_expires(kio::clock::Wall::now() + Duration::from_mins(15));
+            let tok = signing.sign(&claims).unwrap().to_string();
+            let (session, origin) = connect(tok, "project").await.unwrap();
+            Watch::new(&origin).until(&["cam"]).await;
+            let denied = timeout(
+                Duration::from_millis(500),
+                origin.consume().request(".kixel/node/edge", None),
+            )
+            .await;
+            assert!(
+                !matches!(denied, Ok(Ok(_))),
+                "mixed token must not reach .kixel/node/edge"
+            );
+            session.close().await.unwrap();
+
+            // 3. mTLS peer with a `.kixel` root cannot subscribe to node reports on a real node:
+            // subscribe-only connection is refused at admission, and a bidirectional peer
+            // connects for publish only while subscribing to `node/edge` is denied.
+            let mut peer_panel = Panel::new(mesh.clone(), "peer", false).await;
+            let edge_cert = edge.certificate().await;
+            let mut inbound = edge.peer(&edge_cert);
+            let unused = UdpSocket::bind((edge.addr.ip(), 0)).unwrap();
+            inbound["url"] = json!(format!("https://{}", unused.local_addr().unwrap()));
+            peer_panel.snapshot["peers"] = json!([inbound]);
+            let peer_node = peer_panel.start(&[]).await;
+            let peer_cert = peer_panel.certificate().await;
+            let mut kixel_peer = peer_panel.peer(&peer_cert);
+            kixel_peer["root"] = json!("project/.kixel");
+            edge.snapshot["peers"] = json!([kixel_peer]);
+            let mut node = node;
+            edge.apply(&mut node).await;
+            // The edge also dials the peer. Its local mount cannot export
+            // the report in that direction either.
+            node.links(2).await;
+            assert!(peer_node.live.cluster.origin.consume().request("node/edge", None).await.is_err());
+            let mut peer_cfg = moq_tokio::connect::Config::default();
+            peer_cfg.tls.root = vec![peer_panel.path("ca.pem")];
+            peer_cfg.tls.cert = Some(peer_panel.path("leaf.pem"));
+            peer_cfg.tls.key = Some(peer_panel.path("key.pem"));
+            let peer_url: url::Url = format!("https://{}/", edge.addr).parse().unwrap();
+            let sub_only_origin = moq_tokio::origin::spawn();
+            let sub_only_client = peer_cfg
+                .clone()
+                .init(Default::default())
+                .unwrap()
+                .with_reconnect(false)
+                .with_subscriber(sub_only_origin);
+            assert!(
+                timeout(WAIT, sub_only_client.connect(peer_url.clone()))
+                    .await
+                    .unwrap()
+                    .is_err(),
+                "subscribe-only mTLS peer with .kixel root must be refused"
+            );
+            let peer_origin = moq_tokio::origin::spawn();
+            let peer_pub = moq_tokio::origin::spawn();
+            let peer_client = peer_cfg
+                .init(Default::default())
+                .unwrap()
+                .with_reconnect(false)
+                .with_publisher(peer_pub)
+                .with_subscriber(peer_origin.clone());
+            let peer_conn = timeout(WAIT, peer_client.connect(peer_url))
+                .await
+                .unwrap()
+                .unwrap();
+            let denied = timeout(
+                Duration::from_millis(500),
+                peer_origin.consume().request("node/edge", None),
+            )
+            .await;
+            assert!(
+                !matches!(denied, Ok(Ok(_))),
+                "mTLS peer with .kixel root must not subscribe to node/edge"
+            );
+            peer_conn.close().await.unwrap();
+            edge.snapshot["peers"] = json!([]);
+            edge.apply(&mut node).await;
+            node.links(1).await;
+            peer_node.stop().await;
+
+            node.stop().await;
+            cdn.stop().await;
+        })
+        .await;
 }

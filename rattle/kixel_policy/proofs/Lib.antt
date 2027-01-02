@@ -1,10 +1,16 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.kixel_policy.crate.needs use engine-replace_rules-returns-goal
-from Rattle.kixel_policy.specs use Events
+from Rattle.kixel_policy.crate.needs use
+    client-filter_subscribe-returns-goal, engine-replace_rules-returns-goal
+from Rattle.kixel_policy.specs use Events, NoKixelSubscribe
 from std.List use [], append-nil, append_assoc
 from std.Path use subst
+
+pub client-filter_subscribe-returns {𝓁} : client-filter_subscribe-returns-goal {𝓁}
+client-filter_subscribe-returns known =
+    subst NoKixelSubscribe (append-nil known.sub.allowed)
+      (known.sub.invariant [] (grind (known.next.ensures.value, known.in-None.is)))
 
 pub engine-replace_rules-returns {𝓁} : engine-replace_rules-returns-goal {𝓁}
 engine-replace_rules-returns known =

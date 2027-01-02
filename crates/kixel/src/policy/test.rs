@@ -111,6 +111,24 @@ impl std::task::Wake for Disconnect {
 }
 
 #[test]
+fn accepted_rotation_uses_the_snapshot_clock_even_after_rollback() {
+    let leaf = "ab".repeat(32);
+    let replacement = "cd".repeat(32);
+    let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
+    let mut request = tls_request(&leaf, &[]);
+    let expired_at_plan = Wall::now() + Duration::from_hours(1);
+    request.tls.as_mut().unwrap().expires = Some(expired_at_plan);
+    let lease = policy.admit(&request).unwrap();
+    let mut rules = policy.rules();
+    rules.peers[0].cert_hashes = [replacement.clone()].into();
+    let end = expired_at_plan + Duration::from_hours(1);
+    rules.deadlines.insert(replacement, end);
+    policy.replace_at(rules, expired_at_plan);
+    assert!(closed(&lease).is_pending());
+    assert_eq!(lease.grant().expires, Some(end));
+}
+
+#[test]
 fn renewal_prunes_a_session_closed_before_its_update() {
     let leaf = "ab".repeat(32);
     let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
@@ -449,4 +467,112 @@ fn disabled_push_still_checks_rooted_prefix_limits() {
             Err(Refusal::Path)
         );
     }
+}
+
+#[test]
+fn explicit_kixel_subscribe_paths_are_reserved_for_clients_and_peers() {
+    moq_tokio::crypto::install_default();
+    let key = SigningKey::generate(Algorithm::EdDSA, None).unwrap();
+    let leaf = "ab".repeat(32);
+
+    // Client JWTs requesting explicit .kixel subscribe paths are refused when
+    // no other scope remains, and stripped when sibling scopes exist.
+    let policy = Policy::new(
+        Some(key.verifying().unwrap()),
+        vec![],
+        BTreeSet::new(),
+        true,
+    );
+    for (root, path, subscribe) in [
+        ("", "/", ".kixel"),
+        ("", "/", ".kixel/node/a"),
+        ("project", "/project", ".kixel"),
+        ("project", "/project", ".kixel/node/a"),
+        ("", "/", "project/.kixel/node/a"),
+        ("", "/", "a/b/.kixel"),
+        ("project", "/project", r"a\\/.kixel"),
+        (".kixel", "/.kixel", ""),
+        ("project/.kixel", "/project/.kixel", ""),
+        ("project/.kixel", "/project", "node/a"),
+        ("project", "/project/.kixel/node/a", ""),
+        ("", "/.kixel/node/a", ""),
+    ] {
+        let claims = Claims::default()
+            .with_root(root)
+            .with_subscribe(prefixes(&[subscribe]));
+        let mut req = moq_auth::Request::new("client", Transport::Quic, path);
+        req.token = Some(Token::new(Token::OUT_OF_BAND, key.sign(&claims).unwrap()));
+        assert!(
+            policy.admit(&req).is_err(),
+            "expected refusal for root={root:?} path={path:?} subscribe={subscribe:?}"
+        );
+    }
+
+    // Sibling non-.kixel subscribe prefixes survive stripping, while .kixel is removed.
+    let mixed = Claims::default()
+        .with_root("project")
+        .with_subscribe(prefixes(&["cam", ".kixel/node/a", "sub/.kixel"]));
+    let mut req = moq_auth::Request::new("client", Transport::Quic, "/project");
+    req.token = Some(Token::new(Token::OUT_OF_BAND, key.sign(&mixed).unwrap()));
+    let grant = policy.admit(&req).unwrap().grant();
+    assert_eq!(grant.subscribe.path, prefixes(&["cam"]));
+
+    // Uplink JWT publish grants targeting .kixel/node/<id> remain allowed.
+    let uplink = Claims::default()
+        .with_root("project")
+        .with_publish(prefixes(&[".kixel/node/edge"]))
+        .with_subscribe(prefixes(&[".kixel/node/other"]));
+    let mut req = moq_auth::Request::new("client", Transport::Quic, "/project");
+    req.token = Some(Token::new(Token::OUT_OF_BAND, key.sign(&uplink).unwrap()));
+    let grant = policy.admit(&req).unwrap().grant();
+    assert_eq!(grant.publish.path, prefixes(&[".kixel/node/edge"]));
+    assert!(grant.subscribe.path.is_empty());
+
+    // Non-.kixel segments (including escaped slash inside a single segment) stay allowed.
+    for safe in [r"a\/.kixel", ".kixel2", "x.kixel", "cam"] {
+        let claims = Claims::default()
+            .with_root("project")
+            .with_subscribe(prefixes(&[safe]));
+        let mut req = moq_auth::Request::new("client", Transport::Quic, "/project");
+        req.token = Some(Token::new(Token::OUT_OF_BAND, key.sign(&claims).unwrap()));
+        let grant = policy.admit(&req).unwrap().grant();
+        assert_eq!(grant.subscribe.path, prefixes(&[safe]), "safe={safe:?}");
+    }
+
+    // mTLS peers strip .kixel subscribe prefixes and strip all subscribe under a .kixel root,
+    // without disturbing publish grants.
+    let mut peer = peer_admission(&leaf);
+    peer.publish = prefixes(&[".kixel/node/edge"]);
+    peer.subscribe = prefixes(&["cam", ".kixel", ".kixel/node/a", "sub/.kixel/x"]);
+    let policy = Policy::new(None, vec![peer], BTreeSet::new(), true);
+    let grant = policy.admit(&tls_request(&leaf, &[])).unwrap().grant();
+    assert_eq!(grant.publish.path, prefixes(&[".kixel/node/edge"]));
+    assert_eq!(grant.subscribe.path, prefixes(&["cam"]));
+
+    let mut inherited = peer_admission(&leaf);
+    inherited.root = None;
+    inherited.subscribe = prefixes(&["node/edge"]);
+    let policy = Policy::new(None, vec![inherited], BTreeSet::new(), true);
+    let mut request = tls_request(&leaf, &[]);
+    assert_eq!(
+        policy.admit(&request).unwrap().grant().subscribe.path,
+        prefixes(&["node/edge"])
+    );
+    request.path = "/project/.kixel".into();
+    assert!(
+        policy
+            .admit(&request)
+            .unwrap()
+            .grant()
+            .subscribe
+            .path
+            .is_empty()
+    );
+
+    let mut rooted = peer_admission(&leaf);
+    rooted.root = Some("project/.kixel".into());
+    rooted.subscribe = prefixes(&[""]);
+    let policy = Policy::new(None, vec![rooted], BTreeSet::new(), true);
+    let grant = policy.admit(&tls_request(&leaf, &[])).unwrap().grant();
+    assert!(grant.subscribe.path.is_empty());
 }

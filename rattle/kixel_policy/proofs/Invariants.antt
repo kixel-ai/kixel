@@ -1,10 +1,22 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.kixel_policy.crate.given as given
-from Rattle.kixel_policy.specs use Events, NoJwt, Unrevoked, listed
+from Rattle.kixel_policy.specs use
+    Events, NoJwt, NoKixelSubscribe, Unrevoked, has_kixel, listed, scan_kixel
 from Rattle.kixel_policy.types use engine-Action as Action
 from Rattle.std.specs.Collections.BTree use Each
 from RattleGenerated.Prelude use List, false, ℕ, ◌++◌, ◌≡◌
+
+abbrev pub client-has_kixel {𝓁} : given.client-has_kixel-given {𝓁, _}
+client-has_kixel = record {
+  bytes = λ now. has_kixel now.args.path.now ≡ scan_kixel now.state now.bytes-iterator;
+}
+
+abbrev pub client-filter_subscribe {𝓁} : given.client-filter_subscribe-given {𝓁, _}
+client-filter_subscribe = record {
+  sub = λ now.
+      (tail : List (List ℕ)) → NoKixelSubscribe tail → NoKixelSubscribe (now.allowed ++ tail);
+}
 
 abbrev pub engine-clear {𝓁} : given.engine-clear-given {𝓁, _}
 engine-clear = record {

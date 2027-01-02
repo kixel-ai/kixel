@@ -1,17 +1,56 @@
 from Rattle.core.specs.Traits.Cmp use list_cmp, nat_cmp, text_eq
 from Rattle.kixel_policy.types use
-    client-Claims as Claims, engine-Action as Action, engine-Certificate as Certificate,
-    engine-Directions as Directions, engine-Grant as Grant, engine-Lease as Lease,
-    engine-Peer as Peer, engine-Rules as Rules
+    client-Claims as Claims, client-Segment as Segment, engine-Action as Action,
+    engine-Certificate as Certificate, engine-Directions as Directions, engine-Grant as Grant,
+    engine-Lease as Lease, engine-Peer as Peer, engine-Rules as Rules
 from Rattle.std.specs.Collections.BTree use Each, has
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Some, [], cond, false, true, ℕ, ⊤, ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+    Bool, List, None, Option, Some, [], cond, eqb, false, true, ℕ, ⊤, ◌&&◌, ◌++◌, ◌||◌, ◌∷◌, ◌≡◌,
+    ◌≤◌, ◌⊎◌
+
+-- Segment-boundary state machine matching exact ASCII ".kixel" segments.
+-- '/' is 47, '\' is 92, '.' is 46, 'k' is 107, 'i' is 105, 'x' is 120, 'e' is 101, 'l' is 108.
+abbrev pub step_segment : Segment → ℕ → Segment
+step_segment Segment.Escape _ = Segment.Other
+step_segment state b = cond (eqb b 92) Segment.Escape (
+    cond (eqb b 47) Segment.Start (elim state [
+      | Segment.Start ↦ cond (eqb b 46) Segment.Dot Segment.Other
+      | Segment.Dot ↦ cond (eqb b 107) Segment.K Segment.Other
+      | Segment.K ↦ cond (eqb b 105) Segment.Ki Segment.Other
+      | Segment.Ki ↦ cond (eqb b 120) Segment.Kix Segment.Other
+      | Segment.Kix ↦ cond (eqb b 101) Segment.Kixe Segment.Other
+      | Segment.Kixe ↦ cond (eqb b 108) Segment.Kixel Segment.Other
+      | Segment.Kixel ↦ Segment.Other
+      | Segment.Other ↦ Segment.Other
+      | Segment.Escape ↦ Segment.Other
+    ]))
+
+abbrev is_kixel : Segment → Bool
+is_kixel Segment.Kixel = true
+is_kixel _ = false
+
+abbrev pub scan_kixel : Segment → List ℕ → Bool
+scan_kixel state [] = is_kixel state
+scan_kixel state (b ∷ rest) = (eqb b 47 && is_kixel state) || scan_kixel (step_segment state b) rest
+
+abbrev pub has_kixel : List ℕ → Bool
+has_kixel = scan_kixel Segment.Start
+
+abbrev pub RootHasKixel : Option (List ℕ) → List ℕ → Bool
+RootHasKixel None path = has_kixel path
+RootHasKixel (Some root) _ = has_kixel root
+
+abbrev pub NoKixelSubscribe : List (List ℕ) → Type 0
+NoKixelSubscribe = Each λ (path : List ℕ). has_kixel path ≡ false
+
+abbrev pub PeerSubscribeSafe : List ℕ → Grant → Type 0
+PeerSubscribeSafe path g = NoKixelSubscribe g.subscribe × (RootHasKixel g.root path ≡ true → g.subscribe ≡ [])
 
 abbrev pub Disabled : Directions → Type 0
 Disabled d = (d.dial ≡ []) × (d.accept ≡ []) × (d.push ≡ []) × (d.listen ≡ [])
 
-abbrev pub Client : Bool → Claims → Grant → Type 0
-Client kixel claims g =
+abbrev pub Client : Bool → Claims → List ℕ → Grant → Type 0
+Client kixel claims path g =
     (g.peer ≡ false)
     × (g.root ≡ None)
     × (g.tier ≡ None)
@@ -21,6 +60,8 @@ Client kixel claims g =
     × (g.directions.dial ≡ [])
     × (g.directions.accept ≡ [])
     × (kixel ≡ false → Disabled g.directions)
+    × NoKixelSubscribe g.subscribe
+    × ((has_kixel claims.root ≡ true) ⊎ (has_kixel path ≡ true) → g.subscribe ≡ [])
 
 abbrev pub Bounded : Option ℕ → Type 0
 Bounded None = ⊤

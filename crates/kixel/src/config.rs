@@ -334,25 +334,14 @@ impl Cli {
             let url = endpoint.url.context("upstream URL cannot be empty")?;
             ensure!(!url.is_empty(), "upstream URL cannot be empty");
             let parsed = secure_url(&url)?;
-            let token_path = endpoint.token_file.as_ref().or(file.token_file.as_ref());
-            let token = token_path.map(|path| read_token(path)).transpose()?;
-            ensure!(
-                token.is_some(),
-                "upstream needs token_file or KIXEL_TOKEN_FILE"
-            );
-            let root_from_token = token.as_deref().map(token_root).transpose()?;
+            let token_path = endpoint
+                .token_file
+                .as_ref()
+                .or(file.token_file.as_ref())
+                .context("upstream needs token_file or KIXEL_TOKEN_FILE")?;
+            let token = read_token(token_path)?;
             let url_root = parsed.path().trim_matches('/').to_owned();
-            if let Some(token_root) = root_from_token.as_deref().filter(|root| !root.is_empty())
-                && !url_root.is_empty()
-            {
-                let token_root = token_root
-                    .parse::<moq_auth::Prefix>()
-                    .map_err(|_| anyhow::anyhow!("invalid token root"))?;
-                ensure!(
-                    token_root.overlaps(&url_root),
-                    "upstream token root does not overlap URL root"
-                );
-            }
+            upstream_root(&token, &url_root)?;
             let local_root = endpoint.root.clone().unwrap_or(url_root);
             let mut peer = moq_relay::cluster::Peer::new(url)
                 .with_upstream(true)
@@ -360,9 +349,7 @@ impl Cli {
             if !local_root.is_empty() {
                 peer = peer.with_root(local_root);
             }
-            if let Some(token) = token {
-                peer = peer.with_token(token);
-            }
+            peer = peer.with_token(token);
             if kixel {
                 peer = peer
                     .with_dial(prefixes_or_empty(&endpoint.dial)?)
@@ -436,7 +423,10 @@ impl Cli {
                 }
                 peer = peer
                     .with_import(publish.clone())
-                    .with_export(subscribe.clone());
+                    .with_export(crate::policy::peer_export(
+                        endpoint.root.as_deref().unwrap_or_default(),
+                        &subscribe,
+                    )?);
                 if cert_hashes.is_empty() {
                     relay.cluster.connect.push(peer);
                 } else {
@@ -624,7 +614,21 @@ pub(crate) fn read_token(path: &Path) -> Result<String> {
     );
     Ok(token.trim().to_owned())
 }
-pub(crate) fn token_root(token: &str) -> Result<String> {
+pub(crate) fn upstream_root(token: &str, url_root: &str) -> Result<()> {
+    let root = token_root(token)?;
+    if !root.is_empty() && !url_root.is_empty() {
+        let prefix = root
+            .parse::<moq_auth::Prefix>()
+            .map_err(|_| anyhow::anyhow!("invalid token root"))?;
+        ensure!(
+            prefix.overlaps(url_root),
+            "upstream token root does not overlap URL root"
+        );
+    }
+    Ok(())
+}
+
+fn token_root(token: &str) -> Result<String> {
     let payload = token
         .split('.')
         .nth(1)

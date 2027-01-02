@@ -104,7 +104,7 @@ Implementation guidance:
      effective scopes. Regenerate via `just mir` and verify via `just rattle`.
 2. **Wire live updates, metadata, `exclude_hidden`, and refusal reasons
    (`crates/kixel/src/policy.rs`):**
-   - In `Policy::replace`, apply in-place grant updates via
+   - In `Policy::replace_at`, apply in-place grant updates via
      `handle.producer.update(grant)` whenever any grant field changed, and
      revoke with `Reason::Forbidden` on `Action::Revoke`.
    - In client JWT admission, when `claims.id` is `Some(id)`, populate

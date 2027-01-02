@@ -1,5 +1,63 @@
 use crate::engine::{Directions, Grant, Prefixes, Refusal};
 
+/// Segment-boundary scanner for exact `.kixel` path segments.
+/// Unescaped `/` separates segments; `\` escapes the immediately following byte.
+#[derive(Clone, Copy)]
+pub(crate) enum Segment {
+    Start,
+    Dot,
+    K,
+    Ki,
+    Kix,
+    Kixe,
+    Kixel,
+    Other,
+    Escape,
+}
+
+fn step_segment(state: Segment, byte: u8) -> Segment
+    ensures { result ≡ specs.step_segment state byte }
+{
+    use Segment::*;
+    match (state, byte) {
+        (Escape, _) => Other,
+        (_, b'\\') => Escape,
+        (_, b'/') => Start,
+        (Start, b'.') => Dot,
+        (Dot, b'k') => K,
+        (K, b'i') => Ki,
+        (Ki, b'x') => Kix,
+        (Kix, b'e') => Kixe,
+        (Kixe, b'l') => Kixel,
+        _ => Other,
+    }
+}
+
+pub(crate) fn has_kixel(path: &[u8]) -> bool
+    ensures { result ≡ specs.has_kixel path.now }
+{
+    let mut state = Segment::Start;
+    'bytes: for &byte in path {
+        if byte == b'/' && matches!(state, Segment::Kixel) {
+            return true;
+        }
+        state = step_segment(state, byte);
+    }
+    matches!(state, Segment::Kixel)
+}
+
+pub(crate) fn filter_subscribe(paths: Prefixes) -> Prefixes
+    ensures { specs.NoKixelSubscribe result }
+{
+    let mut allowed = Vec::new();
+    'sub: for path in paths {
+        if !has_kixel(path.as_bytes()) {
+            allowed.push(path);
+        }
+    }
+    allowed
+}
+
 #[derive(Drop)]
 pub struct Query {
     pub present: bool,
@@ -156,7 +214,7 @@ fn scope(paths: Prefixes, suffix: &str, root: &str) -> Result<Prefixes, Refusal>
 }
 
 pub fn project(claims: Claims, path: &str, kixel: bool) -> Result<Grant, Refusal>
-    ensures { elim result [ Ok g ↦ specs.Client kixel claims g | Err _ ↦ ⊤ ] }
+    ensures { elim result [ Ok g ↦ specs.Client kixel claims path.now g | Err _ ↦ ⊤ ] }
 {
     let (suffix, root) = if let Some(rest) = below(path, &claims.root) {
         (rest, "")
@@ -167,6 +225,11 @@ pub fn project(claims: Claims, path: &str, kixel: bool) -> Result<Grant, Refusal
     };
     let publish = scope(claims.publish, suffix, root)?;
     let subscribe = scope(claims.subscribe, suffix, root)?;
+    let subscribe = if has_kixel(claims.root.as_bytes()) || has_kixel(path.as_bytes()) {
+        Vec::new()
+    } else {
+        filter_subscribe(subscribe)
+    };
     let push = scope(claims.push, suffix, root)?;
     let listen = scope(claims.listen, suffix, root)?;
     if publish.is_empty() && subscribe.is_empty() && push.is_empty() && listen.is_empty() {

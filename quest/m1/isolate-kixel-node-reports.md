@@ -11,9 +11,8 @@ receiving live totals and authorized uplink JWTs keep publishing
 `.kixel/node/<id>`.
 
 Non-goals: control-plane reliability, non-fatal report fixes, `#56`, and the
-local `rattle/kixel_policy` explicit `.kixel` subscribe reservation (built now
-in
-[control-reliability-and-report-isolation.md](/quest/m1/control-reliability-and-report-isolation.md));
+local `rattle/kixel_policy` explicit `.kixel` subscribe reservation (already
+landed separately);
 blocking non-`.kixel` hidden routes between static mTLS peers (static nodes
 collect and publish no node reports); replacing hand-rolled `control/report.rs`
 with `moq_stats::Producer` and `Peer::with_mount_exact` (deferred to
@@ -26,9 +25,9 @@ and [PR #58 comment](https://github.com/kixel-ai/kixel/pull/58#issuecomment-8300
 
 - **Split upstream-dependent wildcard client and mTLS peer `.kixel` subscribe
   isolation into its own `m1` quest waiting on `moq-dev/moq#15265` and keep it
-  `Required` by `release-v0-1-0.md`.** ✅ Unblocks everything in
-  `control-reliability-and-report-isolation.md` that needs no upstream change
-  while still preventing `v0.1.0` from shipping with readable node reports
+  `Required` by `release-v0-1-0.md`.** ✅ Unblocks the control-plane reliability
+  and local `.kixel` reservation work (already landed) that needs no upstream
+  change while still preventing `v0.1.0` from shipping with readable node reports
   (rejected: shipping `v0.1.0` without isolation; holding the entire control
   reliability quest on `moq#15265`; relying on `announced()` discovery hiding
   and `node_id` obscurity).
@@ -48,10 +47,9 @@ Implementation guidance:
      only defers visibility until `Route::announce()`, `.`-prefixed paths only
      suppress `announced()` discovery (`origin::Consumer::discovery(false)`),
      top-level `origin::Consumer::exclude(".kixel")` misses non-empty uplink
-     roots (`project/.kixel/node/edge`), and outbound dialed peers bypass
-     `policy.rs` completely (scoped by `PeerScope::granted` in
-     `moq-relay/src/cluster/dial.rs:907-913` where absent `export` offers the
-     whole origin with hidden routes on).
+     roots (`project/.kixel/node/edge`). Dialed peers bypass inbound admission.
+     `policy::peer_export` already filters explicit reserved paths, but
+     `PeerScope::granted` still exports hidden routes under wildcard scopes.
    - **Client JWTs (`policy.rs`):** for every client JWT whose `subscribe`
      carries no explicit hidden prefix, set a **constant
      `Grant::subscribe.exclude_hidden = [""]`** (never derived per subscribe
@@ -88,6 +86,8 @@ Implementation guidance:
      Assert every request is refused with `Unauthorized` while the upstream
      still receives live totals (updating the peer visibility assertions in
      `control/test/reports.rs:209,262`).
+   - Drain with a peer attached and verify its denied report request cannot
+     hold the relay open until the drain deadline.
    - Add an in-band JWT refresh test widening `subscribe: ["cam"]` ->
      `["cam", "mic"]` verifying the refresh succeeds in place without closing
      the session.
@@ -108,7 +108,6 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 
 ## Related
 
-- [Fix control-plane reliability bugs, align pull telemetry, and drop pre-v0.1.0 identity migration](/quest/m1/control-reliability-and-report-isolation.md) - sibling `m1` quest landing the local `rattle/kixel_policy` `.kixel` reservation, non-fatal pull telemetry, control-plane fixes, and `#56`
 - [Adopt totals-only moq_stats::Producer and single mounted report broadcast](/quest/m2/adopt-moq-stats-producer.md) - relies on this `.kixel/` isolation for its `.kixel/self/node/<id>` internal report path
 - [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - adds `Grant::publish.exclude_hidden` on wildcard client JWTs with matching constant-exclusion in-band refresh semantics
 - [Close remaining kixel_policy and kixel_hash AnTT proof gaps](/quest/m3/harden-kixel-policy-proofs.md) - extends `kixel_policy`'s remaining AnTT theorems

@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use base64::Engine;
 use kio::clock::Wall;
 use moq_net::{Path, Prefixes};
 use moq_relay::cluster::{Cluster, Dial, Peer};
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::{CLUSTER_TIER, identity, report};
 use crate::{
     LOCAL_COST, UPSTREAM_COST,
-    config::{ensure_secure_url, normalize_hash, token_root},
+    config::{ensure_secure_url, normalize_hash, upstream_root},
     policy::{PeerAdmission, Rules},
 };
 
@@ -107,14 +108,35 @@ impl Link {
 }
 
 pub(super) struct Plan {
+    pub now: Wall,
     rules: Rules,
     authorities: Arc<BTreeSet<String>>,
+    /// Unrevoked CAs from `snapshot.mesh_ca` (empty/`None` if every CA in the
+    /// bundle is revoked). Used for `ca.pem` and renewal trust verification.
+    pub mesh_ca: Option<String>,
     dials: Vec<(Peer, Option<String>)>,
     /// Where the uplinks expect this node's totals.
     pub reports: BTreeSet<Path>,
 }
 
 impl Plan {
+    // Commit the complete verified policy before any local preflight. On a
+    // crash, offline startup derives both admission and TLS from this file,
+    // never from the previous ca.pem or a second set of cached grants.
+    pub fn save(
+        &self,
+        state: &identity::State,
+        snapshot: &Snapshot,
+        connect: &moq_tokio::connect::Config,
+    ) -> Result<()> {
+        state.save_snapshot(snapshot)?;
+        let client = moq_tokio::client::Config::from(connect.clone());
+        for (peer, _) in &self.dials {
+            client.dialable(&url::Url::parse(peer.url())?)?;
+        }
+        Ok(())
+    }
+
     // Public clients still authenticate to receive GOAWAY. Neither peer
     // links nor new tunnel grants may start on the retiring generation.
     pub fn draining_rules(&self) -> Rules {
@@ -125,14 +147,80 @@ impl Plan {
     }
 }
 
+fn active_mesh_ca(
+    pem: &str,
+    revoked: &BTreeSet<String>,
+) -> Result<(Option<String>, BTreeSet<String>)> {
+    // Validate the full bundle first so malformed PEM is always rejected.
+    identity::roots(pem)?;
+    let certs = identity::certs(pem)?;
+    let hashes = moq_tokio::tls::Certificates::from_pem(pem.as_bytes())?.fingerprints();
+    ensure!(
+        certs.len() == hashes.len(),
+        "mesh CA fingerprint count mismatch"
+    );
+    let mut authorities = BTreeSet::new();
+    let mut active = Vec::new();
+    let mut any_revoked = false;
+    for (cert, hash) in certs.into_iter().zip(hashes) {
+        if revoked.contains(&hash) {
+            any_revoked = true;
+        } else {
+            authorities.insert(hash);
+            active.push(cert);
+        }
+    }
+    let filtered = if !any_revoked {
+        Some(pem.to_owned())
+    } else if active.is_empty() {
+        None
+    } else {
+        let mut out = String::new();
+        for cert in active {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(cert.as_ref());
+            out.push_str("-----BEGIN CERTIFICATE-----\n");
+            for chunk in encoded.as_bytes().chunks(64) {
+                out.push_str(std::str::from_utf8(chunk).expect("base64 is ASCII"));
+                out.push('\n');
+            }
+            out.push_str("-----END CERTIFICATE-----\n");
+        }
+        Some(out)
+    };
+    Ok((filtered, authorities))
+}
+
 impl Snapshot {
+    // An unavailable outbound transport cannot invalidate other links or
+    // change which peers may connect inbound. Validate the whole cache first.
+    pub fn offline(&self, id: &str, connect: &moq_tokio::connect::Config) -> Result<Plan> {
+        let mut plan = self.plan(id)?;
+        let client = moq_tokio::client::Config::from(connect.clone());
+        plan.reports.clear();
+        for (peer, local) in std::mem::take(&mut plan.dials) {
+            match client.dialable(&url::Url::parse(peer.url())?) {
+                Ok(()) => (),
+                Err(error @ moq_tokio::Error::Undialable { .. }) => {
+                    tracing::warn!(%error, "skipping unavailable outbound transport during offline startup");
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if local.is_none() {
+                plan.reports
+                    .insert(report::path(peer.root().unwrap_or_default(), id)?);
+            }
+            plan.dials.push((peer, local));
+        }
+        Ok(plan)
+    }
+
     pub fn plan(&self, id: &str) -> Result<Plan> {
+        self.plan_at(id, Wall::now())
+    }
+
+    pub(super) fn plan_at(&self, id: &str, now: Wall) -> Result<Plan> {
         ensure!(self.id == id, "snapshot belongs to another node");
-        identity::roots(&self.mesh_ca)?;
-        let authorities = moq_tokio::tls::Certificates::from_pem(self.mesh_ca.as_bytes())?
-            .fingerprints()
-            .into_iter()
-            .collect();
         let keys = self
             .auth_keys
             .iter()
@@ -144,6 +232,7 @@ impl Snapshot {
             .iter()
             .map(|hash| normalize_hash(hash))
             .collect::<Result<_>>()?;
+        let (mesh_ca, authorities) = active_mesh_ca(&self.mesh_ca, &revoked)?;
         let mut deadlines = BTreeMap::new();
         let mut urls = BTreeSet::new();
         let mut ids = BTreeSet::new();
@@ -151,26 +240,33 @@ impl Snapshot {
         let mut dials = vec![];
         let mut reports = BTreeSet::new();
         for upstream in &self.upstreams {
-            token_root(&upstream.token)?;
-            reports.insert(report::path(&upstream.link.root, id)?);
-            dials.push((
-                upstream
-                    .link
-                    .peer(self.kixel, &mut urls)?
-                    .with_cost(UPSTREAM_COST)
-                    .with_upstream(true)
-                    .with_token(&upstream.token),
-                None,
-            ));
+            let peer = upstream
+                .link
+                .peer(self.kixel, &mut urls)?
+                .with_cost(UPSTREAM_COST)
+                .with_upstream(true)
+                .with_token(&upstream.token);
+            let url = url::Url::parse(peer.url())?;
+            let url_root = url.path().trim_matches('/');
+            upstream_root(&upstream.token, url_root)?;
+            let path = report::path(&upstream.link.root, id)?;
+            // Uplinks share the mesh trust store. With no active roots, drop
+            // their registrations too, including any in-flight reconnect.
+            if mesh_ca.is_some() {
+                reports.insert(path);
+                dials.push((peer, None));
+            }
         }
-        let now = Wall::now();
         for local in &self.peers {
             ensure!(
                 !local.id.is_empty() && local.id != self.id && ids.insert(&local.id),
                 "invalid or repeated peer id"
             );
             let link = &local.link;
-            let target = link.peer(self.kixel, &mut urls)?.with_cost(LOCAL_COST);
+            let target = link
+                .peer(self.kixel, &mut urls)?
+                .with_cost(LOCAL_COST)
+                .with_export(crate::policy::peer_export(&link.root, &Prefixes::all())?);
             let url = url::Url::parse(&link.url)?;
             let ip = url
                 .host_str()
@@ -192,7 +288,7 @@ impl Snapshot {
                     cert_hashes.insert(hash);
                 }
             }
-            if cert_hashes.is_empty() {
+            if cert_hashes.is_empty() || authorities.is_empty() {
                 continue;
             }
             dials.push((
@@ -219,7 +315,9 @@ impl Snapshot {
             });
         }
         Ok(Plan {
+            now,
             authorities: Arc::new(authorities),
+            mesh_ca,
             rules: Rules {
                 keys,
                 peers,
@@ -249,14 +347,29 @@ struct Registration {
     target: Peer,
     handle: Dial,
     id: Option<String>,
-    allowed: BTreeMap<String, Pin>,
+    // Only evidence for a handshake not yet visible in cluster.peers().
+    // Never added to the set of authorized fingerprints or TLS trust roots.
+    pending: BTreeMap<String, Pin>,
     // Only the pins present when we first observed each live session could
     // have authenticated it. This bounds history even across many renewals.
     sessions: BTreeMap<(u64, u64), BTreeMap<String, Pin>>,
 }
 
+fn union_authorities(
+    existing: &Arc<BTreeSet<String>>,
+    current: &Arc<BTreeSet<String>>,
+) -> Arc<BTreeSet<String>> {
+    if current.is_subset(existing) {
+        existing.clone()
+    } else if existing.is_subset(current) {
+        current.clone()
+    } else {
+        Arc::new(existing.union(current.as_ref()).cloned().collect())
+    }
+}
+
 impl Dials {
-    pub fn apply(&mut self, cluster: &Cluster, plan: Plan) -> Result<Rules> {
+    pub async fn apply(&mut self, cluster: &Cluster, plan: Plan) -> Result<Rules> {
         let live = cluster.peers().snapshot();
         let live: BTreeMap<_, _> = live
             .peers
@@ -265,52 +378,68 @@ impl Dials {
             .collect();
         let mut next = BTreeMap::new();
         let rules = plan.rules;
-        let now = Wall::now();
+        let now = plan.now;
         for (mut target, id) in plan.dials {
             let url = url::Url::parse(target.url())?;
             let key = url.as_str().trim_end_matches('/');
             let mut old = self.0.remove(key);
-            let allowed: BTreeMap<_, _> = target
+            let mut allowed: BTreeMap<_, _> = target
                 .fingerprints()
                 .unwrap_or_default()
                 .iter()
                 .map(|hash| {
-                    let mut authorities = plan.authorities.clone();
-                    if let Some(pin) = old
-                        .as_ref()
-                        .filter(|entry| entry.id == id)
-                        .and_then(|entry| entry.allowed.get(hash))
-                        && !pin.authorities.is_subset(&authorities)
-                    {
-                        authorities =
-                            Arc::new(pin.authorities.union(&authorities).cloned().collect());
-                    }
                     (
                         hash.clone(),
                         Pin {
                             expires: rules.deadlines[hash],
-                            authorities,
+                            authorities: plan.authorities.clone(),
                         },
                     )
                 })
                 .collect();
             let mut sessions = BTreeMap::new();
+            let mut reauthenticate = false;
             if id.is_some()
                 && let Some(previous) = old.as_mut().filter(|entry| entry.id == id)
-                && let Some(peer) = live.get(key)
             {
+                let connections = live.get(key).map_or(&[][..], |p| p.connections.as_slice());
+                // A TLS handshake can complete before the relay reports its
+                // connection. Preserve possible signers through that interval.
+                if connections.is_empty() {
+                    for (hash, current) in &mut allowed {
+                        if let Some(pin) = previous.pending.get(hash) {
+                            if !pin.authorities.is_disjoint(&rules.revoked) {
+                                reauthenticate = true;
+                                break;
+                            }
+                            current.authorities =
+                                union_authorities(&pin.authorities, &current.authorities);
+                        }
+                    }
+                }
                 let mut pins: BTreeSet<_> = allowed.keys().cloned().collect();
-                for connection in &peer.connections {
-                    let owner = (connection.id, peer.reconnects);
+                for connection in connections {
+                    // A relay leg keeps its ID across transport reconnects.
+                    let owner = (connection.id, live[key].reconnects);
                     let mut candidates = previous
                         .sessions
                         .remove(&owner)
-                        .unwrap_or_else(|| previous.allowed.clone());
+                        .unwrap_or_else(|| previous.pending.clone());
                     // Unlisting a still-valid leaf is a withdrawal. Natural
                     // expiry alone preserves the session, never a new TLS dial.
+                    // Relisting a previously expired leaf preserves every issuer
+                    // identity that could have authenticated the live session.
                     candidates.retain(|hash, pin| {
                         if let Some(current) = allowed.get(hash) {
-                            *pin = current.clone();
+                            // A listed pin cannot be withdrawn by shrinking the
+                            // pin set. Require a new handshake under current roots.
+                            if !pin.authorities.is_disjoint(&rules.revoked) {
+                                reauthenticate = true;
+                                return false;
+                            }
+                            pin.authorities =
+                                union_authorities(&pin.authorities, &current.authorities);
+                            pin.expires = current.expires;
                             return true;
                         }
                         pin.expires <= now
@@ -320,7 +449,27 @@ impl Dials {
                     pins.extend(candidates.keys().cloned());
                     sessions.insert(owner, candidates);
                 }
-                target = target.with_fingerprints(pins);
+                if reauthenticate {
+                    drop(old.take());
+                    sessions.clear();
+                    for pin in allowed.values_mut() {
+                        pin.authorities = plan.authorities.clone();
+                    }
+                    // The relay coalesces registrations for a URL. Observe the
+                    // withdrawal before restoring just the current pins.
+                    let mut peers = cluster.peers();
+                    while let Some(snapshot) = peers.changed().await {
+                        if !snapshot
+                            .peers
+                            .iter()
+                            .any(|p| p.url.trim_end_matches('/') == key)
+                        {
+                            break;
+                        }
+                    }
+                } else {
+                    target = target.with_fingerprints(pins);
+                }
             }
             // The newer handle supersedes its predecessor on this running
             // dial. Keep the old registration until its replacement exists.
@@ -334,7 +483,7 @@ impl Dials {
                     target,
                     handle,
                     id,
-                    allowed,
+                    pending: allowed,
                     sessions,
                 },
             );

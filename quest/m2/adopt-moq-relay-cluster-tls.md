@@ -66,5 +66,4 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 
 ## Related
 
-- [Fix control-plane reliability bugs, align pull telemetry, and drop pre-v0.1.0 identity migration](/quest/m1/control-reliability-and-report-isolation.md) - lands the `v0.1.0` `#56` authority-union patch and `now` skew fix in `Dials::apply` before this quest deletes the heuristic
 - [Build native Rattle control transport, state store, and rind TLS/X.509/CSR seam](/quest/m3/native-control-transport-and-rind-tls.md) - Wave 2 in-memory `rind` TLS seam

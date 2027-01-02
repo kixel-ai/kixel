@@ -165,13 +165,9 @@ async fn offline_wildcard_requires_the_detected_san_and_committed_pair() {
             panel.detector = Network::new(&[other], None);
             startup_error(&panel, "unexpected mesh certificate SAN").await;
 
-            // An upgrade followed by a crash between staging a replacement and
-            // committing its PEM must still boot the last complete generation.
-            fs::rename(
-                panel.path("identity.json"),
-                panel.path("").join("identity.json"),
-            )
-            .unwrap();
+            // A crash between staging a replacement and committing its PEM
+            // must still boot the last complete generation and clean up the
+            // unreferenced staged file on publish.
             let name = {
                 let state =
                     State::open(panel.path(""), panel.bind, panel.detector.clone()).unwrap();
@@ -193,6 +189,14 @@ async fn offline_wildcard_requires_the_detected_san_and_committed_pair() {
             )
             .unwrap();
             startup_error(&panel, "cached mesh identity mismatch").await;
+            // Pre-v0.1.0 unversioned identity.json is no longer migrated.
+            fs::write(panel.path("identity.json"), &old).unwrap();
+            fs::rename(
+                panel.path("identity.json"),
+                panel.path("").join("identity.json"),
+            )
+            .unwrap();
+            startup_error(&panel, "no cached mesh identity").await;
         })
         .await;
 }

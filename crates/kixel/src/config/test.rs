@@ -142,11 +142,13 @@ fn resolve_sets_upstream_and_peer_scopes_without_transit_defaults() {
     upstream.token_file = Some(token_path.clone());
     let mut peer = Endpoint::from_url("moqt://peer.example/".into());
     peer.publish = PrefixInput::One("tenant-a".into());
-    peer.subscribe = PrefixInput::One("tenant-a".into());
+    peer.subscribe = PrefixInput::Many(vec!["tenant-a".into(), "a/.kixel/node/edge".into()]);
+    let mut reserved = Endpoint::from_url("moqt://reserved.example/".into());
+    reserved.root = Some("project/.kixel".into());
     let config = Cli {
         kixel: Some(true),
         upstreams: vec![upstream],
-        peers: vec![peer],
+        peers: vec![peer, reserved],
         listen_cert: Some(PathBuf::from("listen.pem")),
         listen_key: Some(PathBuf::from("listen.key")),
         mesh_ca: vec![PathBuf::from("mesh-ca.pem")],
@@ -156,7 +158,7 @@ fn resolve_sets_upstream_and_peer_scopes_without_transit_defaults() {
     }
     .resolve()
     .unwrap();
-    assert_eq!(config.relay.cluster.connect.len(), 2);
+    assert_eq!(config.relay.cluster.connect.len(), 3);
     let upstream = &config.relay.cluster.connect[0];
     assert!(upstream.upstream());
     assert_eq!(upstream.cost(), Some(UPSTREAM_COST));
@@ -165,6 +167,11 @@ fn resolve_sets_upstream_and_peer_scopes_without_transit_defaults() {
     assert_eq!(upstream.import(), Some(&prefixes(&["tenant-a"])));
     assert_eq!(upstream.export(), Some(&prefixes(&["tenant-a"])));
     let peer = &config.relay.cluster.connect[1];
+    assert_eq!(peer.export(), Some(&prefixes(&["tenant-a"])));
+    assert_eq!(
+        config.relay.cluster.connect[2].export(),
+        Some(&moq_net::Prefixes::new())
+    );
     assert!(!peer.upstream());
     assert_eq!(peer.cost(), Some(LOCAL_COST));
     assert_eq!(peer.dial(), Some(&moq_net::Prefixes::new()));

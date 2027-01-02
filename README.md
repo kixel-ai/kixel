@@ -18,13 +18,16 @@ kixel --control "$CONTROL_URL" --control-token-file ./control.token \
 Use a fixed, nonzero UDP port for `--cluster-listen`. An explicit private IP
 pins both the listener and certificate to that address. For DHCP, use
 `--cluster-listen 0.0.0.0:4443` for IPv4 or `--cluster-listen '[::]:4443'`
-for IPv6. The cluster listener binds all interfaces in that family, and
-`[::]` also accepts IPv4. The node advertises one active RFC 1918, CGNAT
-(`100.64.0.0/10`) or IPv6 ULA address.
+for IPv6. The cluster listener binds all interfaces in that family; in control
+mode, `--cluster-listen '[::]:4443'` enrolls an IPv6 ULA IP SAN, so IPv4 peers
+cannot satisfy mTLS SAN verification even when the dual-stack socket accepts IPv4
+packets. The node advertises one active RFC 1918, CGNAT (`100.64.0.0/10`) or
+IPv6 ULA address.
 If several qualify, the OS route must select one of them. If none qualify or
 the choice is ambiguous, startup fails. A lone container bridge or VPN address
-qualifies even if peers cannot reach it. Set an explicit private IP to select
-a particular interface.
+qualifies even if peers cannot reach it, and a full-tunnel VPN route wins OS
+route selection when multiple private addresses qualify. Set an explicit private
+IP to select a particular interface.
 
 The node generates its own mesh key. On a wildcard bind, it checks for address
 changes every five seconds and requests a new certificate without restarting
@@ -48,21 +51,31 @@ relay and carry no broadcast name or session label. The node sends them only
 while someone is subscribed, and only if its uplink token may publish that
 path. Control mode therefore refuses `[stats]` and `cluster.tier` settings.
 
+The node strips explicit subscribe prefixes containing a `.kixel` segment
+from client JWTs and mTLS peer grants. A reserved root clears all subscriptions.
+Wildcard clients and mTLS peers can still read these reports.
+
+Revocation overrides the mesh CA bundle. A peer link that might have used a
+revoked issuer must reconnect, which can reset its tunnels. When the last
+trusted CA disappears the node drains and restarts the relay without mesh
+peering or uplinks, including uplinks with public certificates. Restoring
+trust restarts the relay again. Both transitions interrupt public sessions
+and local proxies. Offline startup requires a leaf trusted by the snapshot.
+
 Keep `$XDG_STATE_HOME/kixel` (by default `~/.local/state/kixel`) on private,
 persistent storage. Each control URL has its own directory with the private
 key, certificate and last validated policy, including upstream credentials and
 revocations. If the panel is unreachable or sends an invalid snapshot, the
 node keeps the last verified policy and reconnects with backoff. It logs and
 discards the entire invalid update. Existing grants keep their deadlines.
-New revocations take effect when a valid snapshot arrives. A restart in
-these conditions requires a verified cached policy and a valid cached mesh
-identity. At startup, the node treats HTTP 408, 429 and server errors as
-outages. Other HTTP refusals prevent startup even with a cache.
-
-On first use, the node migrates `identity.json` to a file named by the
-digest of `leaf.pem`. Replacing the PEM commits the pair together. To roll
-back to a version that expects `identity.json`, reconnect to the panel for
-enrollment and use an explicit private IP.
+The node saves each verified policy before checking local transports. A
+disabled transport stops the online update. On offline startup the node
+skips outbound links that need a disabled transport and applies the latest
+policy to all other links and incoming connections. It never borrows grants
+from an older snapshot. Offline startup requires a verified cached policy
+and a valid cached mesh identity. At startup, the node treats HTTP 408, 429
+and server errors as outages. Other HTTP refusals prevent startup even with
+a cache.
 
 While running, the node stops on HTTP 401 or 403 from either control
 endpoint. For other refusals, including redirects, it logs the status and
@@ -76,10 +89,6 @@ in the bundle during routine rotation to preserve connectivity.
 Use short-lived client JWTs. Removing a project verification key blocks new
 admissions and refreshes signed by that key. Existing client grants last until
 expiry or disconnect. Peer certificate revocation closes live mesh sessions.
-
-In static mode `--peer URL,cert=HASH` and TOML `cert_hashes` restrict both
-inbound and outbound mTLS to the listed, unrevoked SHA-256 leaf hashes. TLS
-still verifies the certificate chain and server name.
 
 ### NixOS
 
@@ -113,6 +122,12 @@ to it. Restart the service after replacing it. An `environmentFile` that sets
 `KIXEL_CONTROL_TOKEN` also works. The `kixel` user must be able to read every
 file named in `settings`. Node state stays in `/var/lib/kixel`, which only that
 user can read.
+
+## Static mode
+
+In static mode, `--peer URL,cert=HASH` and TOML `cert_hashes` restrict both
+inbound and outbound mTLS to the listed, unrevoked SHA-256 leaf hashes. TLS
+still verifies the certificate chain and server name.
 
 ## UDP bursts
 
