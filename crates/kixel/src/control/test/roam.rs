@@ -45,6 +45,18 @@ fn ip(addr: &str) -> IpAddr {
 }
 
 #[test]
+fn lan_ranges_match_every_address_prefix() {
+    for prefix in 0..=u16::MAX {
+        let [a, b] = prefix.to_be_bytes();
+        let v4 = Ipv4Addr::new(a, b, 0, 1);
+        let shared = (0x6440..=0x647f).contains(&prefix);
+        assert_eq!(identity::private(v4.into()), v4.is_private() || shared);
+        let v6 = std::net::Ipv6Addr::new(prefix, 0, 0, 0, 0, 0, 0, 1);
+        assert_eq!(identity::private(v6.into()), v6.is_unique_local());
+    }
+}
+
+#[test]
 fn only_an_eligible_route_breaks_a_tie() {
     let a = ip("100.64.0.1");
     let b = ip("192.168.12.1");
@@ -94,10 +106,15 @@ async fn unusable_addresses_never_reach_enrollment() {
             let mut panel = Panel::new(Mesh::new(), "node", false).await;
             for host in [
                 "127.0.0.1",
+                "0.0.0.0",
+                "224.0.0.1",
                 "169.254.1.1",
                 "100.128.0.1",
                 "8.8.8.8",
                 "::1",
+                "::",
+                "::ffff:10.0.0.1",
+                "ff02::1",
                 "fe80::1",
                 "2001:db8::1",
             ] {

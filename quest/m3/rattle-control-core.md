@@ -71,10 +71,6 @@ or `std::fs` I/O yet (those move in
 
 Tests: `snek prove --check kixel_control`, `snek upload --check`, and `just ci`.
 
-## Required
-
-- [Set up snek and rattle workspace scaffolding with a first proven mir2rs crate](/quest/m3/snek-workspace-setup.md) - provides `snek.toml`, `rattle/kixel_hash`, and `mir2rs` build wiring
-
 ## Related
 
 - [PR #42](https://github.com/kixel-ai/kixel/pull/42) - added `control/lan.rs` and PEM-addressed identity persistence, which `lan.rt` must match

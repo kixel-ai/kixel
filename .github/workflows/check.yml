@@ -23,6 +23,8 @@ jobs:
         run: |
           nix build --out-link "$RUNNER_TEMP/quest" github:kixel-ai/quest/f584b5c6ed34445710d2824696c692095c1a8835
           echo "$RUNNER_TEMP/quest/bin" >> "$GITHUB_PATH"
+      - name: Check Rattle proofs, public MIR and generated Rust
+        run: nix develop --command just rattle
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check lints

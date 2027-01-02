@@ -67,7 +67,6 @@ Tests: `snek prove --check kixel_stream kixel_datagram`, `snek upload --check`,
 
 ## Required
 
-- [Set up snek and rattle workspace scaffolding with a first proven mir2rs crate](/quest/m3/snek-workspace-setup.md) - provides `snek.toml` and Rattle proving/MIR-upload gates
 - [Split and move kixel-00 extensions and draft-lcurley-kixel from moq-dev/moq into kixel-ai/kixel](/quest/m2/extract-kixel-net.md) - moves `kixel-00` (`link`, `push`, `stream`, `datagram`) into `kixel-ai/kixel`
 
 ## Related

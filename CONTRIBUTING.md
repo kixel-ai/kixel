@@ -1,11 +1,12 @@
 # Contributing
 
 Keep pull requests focused on one quest or a small, clearly related fix. Run
-`just ci` (`cargo fmt`, Clippy with `-D warnings` including `--package kixel --bins`,
-workspace tests, the release-signing smoke test, and `quest check`) before
-opening a pull request, and describe the checks you ran in the pull request body.
-(`quest test` runs the Rust suites inside the `flake.nix` dev shell; `just ci`
-works either with Nix or with the Rust toolchain, `just`, and `quest` on `PATH`.)
+`nix develop --command just ci` before opening a pull request and describe the
+checks in the pull request body. This checks [Rattle proofs, public MIR and
+generated Rust](rattle/README.md), Rust formatting, Clippy with `-D warnings`
+including `--package kixel --bins`, workspace tests, release signing and quests.
+Use Linux (x86-64 or ARM64) or ARM64 macOS for proofs. Plain Cargo builds use
+the committed Rust and need no `snek`.
 
 The Check and Nix workflows run on `push` to `main` only (pull requests run no
 CI; `v*` tag pushes trigger `release.yml`). When changing `Cargo.lock`,
@@ -13,7 +14,7 @@ CI; `v*` tag pushes trigger `release.yml`). When changing `Cargo.lock`,
 (and `nix flake check` on Linux) locally before pushing.
 
 Enable the pre-push hook once per clone so every push runs `just ci` (it enters
-`nix develop` automatically unless `just` and a `cargo` with rustfmt and Clippy
+`nix develop` automatically unless `snek`, `just` and a `cargo` with rustfmt and Clippy
 are on `PATH`):
 
 ```sh

@@ -12,9 +12,8 @@ via `snek`/`mir2rs` and `snek release`.
 The rewrite runs in two waves so `m1` (`v0.1.0`) and in-flight `m2` work are
 never blocked:
 
-- **Wave 1 (unblocked now):** Stand up `snek.toml` + `rattle/` in
-  `kixel-ai/kixel` ([snek-workspace-setup.md](/quest/m3/snek-workspace-setup.md)),
-  then rewrite all pure sans-IO logic (`cli`/`config`, `policy`, `control`
+- **Wave 1 (unblocked now):** Use the [Rattle workspace](/rattle/README.md)
+  to rewrite all pure sans-IO logic (`cli`/`config`, `policy`, `control`
   snapshot/dials/SSE/LAN-IP/supervisor/report, and `proxy`/`udp` state
   machines) in parallel proven `.rt` crates wired into `crates/kixel` via
   committed materialized `mir2rs` modules (so stock-runner `v0.1.0` releases

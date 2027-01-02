@@ -1,5 +1,10 @@
 [repo]
 
+[tests.rattle]
+tier = "pr"
+paths = ["rattle/", "snek.toml", "flake.lock", "flake.nix", ".gitattributes", "justfile", "scripts/materialize.sh", ".github/workflows/check.yml"]
+run = "just rattle"
+
 [tests.format]
 tier = "pr"
 paths = ["**/*.rs", "**/Cargo.toml", "rust-toolchain.toml"]
@@ -7,12 +12,12 @@ run = "cargo fmt --all -- --check"
 
 [tests.clippy]
 tier = "pr"
-paths = ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml"]
+paths = ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "clippy.toml", "rust-toolchain.toml", "rattle/", "snek.toml"]
 run = "cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo clippy --package kixel --bins -- -D warnings"
 
 [tests.test]
 tier = "pr"
-paths = ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml"]
+paths = ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "rattle/", "snek.toml"]
 run = "cargo test --workspace --all-features"
 
 [tests.quest]

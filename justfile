@@ -1,9 +1,24 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-check: fmt clippy test release-sign-smoke
+check: rattle fmt clippy test release-sign-smoke
 
 ci: check
     quest check
+
+# Read-only gates. Fetch also seeds the translator on a host with only a cached proof.
+rattle: prove
+    snek upload --check
+    snek fetch
+    ./scripts/materialize.sh --check
+
+prove:
+    snek prove --check
+
+# Refresh all translated crates, including dependants of changed libraries.
+mir:
+    snek prove --write
+    ./scripts/materialize.sh
+    bws exec -e SNEK_R2_ENDPOINT -e SNEK_R2_BUCKET -e SNEK_R2_ACCESS_KEY_ID -e SNEK_R2_SECRET_ACCESS_KEY -- snek upload
 
 fmt:
     cargo fmt --all -- --check

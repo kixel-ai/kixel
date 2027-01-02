@@ -60,7 +60,3 @@ Non-goals: replacing Tokio TCP/UDP sockets or `kixel-net` runtime handles yet
      their Rattle guards are removed.
 
 Tests: `snek prove --check kixel_proxy`, `snek upload --check`, and `just ci`.
-
-## Required
-
-- [Set up snek and rattle workspace scaffolding with a first proven mir2rs crate](/quest/m3/snek-workspace-setup.md) - provides `snek.toml` and `mir2rs` build wiring

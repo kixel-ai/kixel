@@ -68,10 +68,6 @@ plan until Wave 2); or adding new CLI flags or config fields.
 Tests: `snek prove --check kixel_config`, `snek upload --check`, `just ci`, and
 verify refusal tests fail if their Rattle guards are removed.
 
-## Required
-
-- [Set up snek and rattle workspace scaffolding with a first proven mir2rs crate](/quest/m3/snek-workspace-setup.md) - provides `snek.toml`, `rattle/kixel_hash`, and `mir2rs` build wiring
-
 ## Related
 
 - [kixel-ai/snek#957](https://github.com/kixel-ai/snek/issues/957) - shared TOML/JSON/CLI crates in the `snek` ecosystem that `kixel_config` can adopt once available
