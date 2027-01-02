@@ -79,8 +79,20 @@ struct Proxy {
 
 impl Proxy {
     async fn new(protocol: ProxyProtocol, target: Option<SocketAddr>, count: usize) -> Self {
+        Self::with_headroom(protocol, target, count, None).await
+    }
+
+    async fn with_headroom(
+        protocol: ProxyProtocol,
+        target: Option<SocketAddr>,
+        count: usize,
+        fd_headroom: Option<usize>,
+    ) -> Self {
         let cluster = cluster();
-        let mut config = ProxyConfig::default();
+        let mut config = ProxyConfig {
+            fd_headroom,
+            ..Default::default()
+        };
         for i in 0..count.div_ceil(PER_MAPPING) {
             let path = moq_net::Path::new(&format!("bench/{i}")).unwrap();
             if let Some(target) = target {

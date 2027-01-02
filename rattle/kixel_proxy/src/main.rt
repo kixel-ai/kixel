@@ -7,13 +7,13 @@ pub mod tcp;
 pub mod udp;
 
 fn main() -> u8 {
-    let mut permits = tcp::Permits::new();
-    let _ = permits.acquire();
-    permits.release();
+    let _ = tcp::reserved_fds(1024, 1, 1);
+    let _ = tcp::fd_headroom(1024, 1, 1);
     let _ = tcp::needs_zero_linger_rst(false, false);
     let _ = tcp::supports_tcp(b"tcp");
     let _ = tcp::timeouts();
     let _ = tcp::accept_error(tcp::SocketError::Other, true);
+    let _ = tcp::connect_error(true);
     let mut sessions = udp::Sessions::new();
     let address = udp::Address {
         ip: 1,

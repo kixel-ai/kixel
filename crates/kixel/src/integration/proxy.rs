@@ -436,7 +436,9 @@ async fn tcp_proxy_reports_reset_and_refused_expose_target() {
     };
     let task = tokio::spawn(crate::proxy::serve(
         moq_relay::shutdown::Observer::disabled(),
-        async move |workers| crate::run_expose(runtime, workers).await,
+        async move |workers| {
+            crate::run_expose(runtime, crate::FdBudget::new(usize::MAX), workers).await
+        },
     ));
 
     let dialed = within(
@@ -480,20 +482,33 @@ async fn tcp_proxy_reports_reset_and_refused_expose_target() {
 }
 
 #[tokio::test]
-async fn tcp_proxy_refuses_connections_over_the_mapping_limit() {
-    let fixture = Fixture::new();
-    let mut cli = fixture.cli("local");
-    let path = "tcp-capacity";
+async fn tcp_proxy_refuses_expose_connections_when_fd_budget_is_full() {
+    kio::clock::host_time();
+    let (switch, timers) = stream::Switch::new(None, kio::clock::now());
+    tokio::spawn(timers.run());
+    let path = KixelPath::new("tcp-capacity").expect("test path");
+    let acceptor = switch
+        .accept(stream::Claim::new(path.clone()))
+        .expect("claim test path");
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    cli.expose
-        .push(expose(path, target.local_addr().unwrap().to_string()));
-    let node = start_node(resolve(cli)).await;
+    let budget = crate::FdBudget::new(4);
+    let runtime = crate::ExposeRuntime {
+        acceptor,
+        target: target.local_addr().unwrap().to_string(),
+    };
+    let task = tokio::spawn(crate::proxy::serve(
+        moq_relay::shutdown::Observer::disabled(),
+        async move |workers| crate::run_expose(runtime, budget, workers).await,
+    ));
 
-    let mut held = Vec::with_capacity(crate::PROXY_MAX_CONNECTIONS);
-    for _ in 0..crate::PROXY_MAX_CONNECTIONS {
-        let mut dialed = within("capacity dial", dial_tunnel(&node, path))
-            .await
-            .unwrap();
+    let mut held = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let mut dialed = within(
+            "capacity dial",
+            kio::wait(|w| switch.poll_dial(&stream::Dial::new(path.clone()), w)),
+        )
+        .await
+        .unwrap();
         let recv = within("capacity accept", dialed.answer.accepted())
             .await
             .expect("capacity tunnel accepted");
@@ -506,16 +521,20 @@ async fn tcp_proxy_refuses_connections_over_the_mapping_limit() {
                 .0,
         ));
     }
-    let mut dialed = within("over-capacity dial", dial_tunnel(&node, path))
-        .await
-        .expect("dial over-capacity tunnel");
+    let mut dialed = within(
+        "over-capacity dial",
+        kio::wait(|w| switch.poll_dial(&stream::Dial::new(path.clone()), w)),
+    )
+    .await
+    .expect("dial over-capacity tunnel");
     assert_eq!(
         within("over-capacity answer", dialed.answer.accepted())
             .await
             .expect_err("over-capacity tunnel must be refused"),
         stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)
     );
-    stop_node(node).await;
+    drop(held);
+    task.abort();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -846,7 +865,7 @@ async fn udp_proxy_refuses_an_outbound_peer_with_default_empty_scope() {
 }
 
 #[tokio::test]
-async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
+async fn proxy_tcp_resets_refused_answers_and_shutdown_clients() {
     let fixture = Fixture::new();
     let mut cli = fixture.cli("local");
     cli.dial.push(dial("held", ""));
@@ -868,7 +887,7 @@ async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
         .unwrap();
     let _unanswered = within("unanswered TCP accept", acceptor.accept()).await;
     let mut held = Vec::new();
-    for _ in 1..crate::PROXY_MAX_CONNECTIONS {
+    for _ in 0..8 {
         let client = within("held TCP connect", tokio::net::TcpStream::connect(addr))
             .await
             .unwrap();
@@ -876,10 +895,6 @@ async fn proxy_tcp_resets_refused_answers_and_over_capacity_clients() {
             client,
             within("held TCP accept", acceptor.accept()).await.accept(),
         ));
-    }
-    tokio::select! {
-        () = expect_reset(addr) => {}
-        _ = acceptor.accept() => panic!("over-capacity TCP tunnel opened"),
     }
     let (client, (send, recv)) = &mut held[0];
     within("held client shutdown", client.shutdown())

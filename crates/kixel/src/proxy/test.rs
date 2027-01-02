@@ -47,22 +47,58 @@ fn only_two_successful_half_closes_allow_fin() {
 
 proptest::proptest! {
     #[test]
-    fn mapping_permits_match_owned_semaphore(ops in proptest::collection::vec(0..4u8, 0..512)) {
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS));
+    fn fd_headroom_reserves_non_proxy_descriptors(
+        nofile in 0usize..1_000_000,
+        listeners in 0usize..64,
+        dial_listeners in 0usize..64,
+    ) {
+        let reserved = kixel_proxy::reserved_fds(nofile, listeners, dial_listeners);
+        let expected_base = (nofile / 8).clamp(64, 256);
+        let expected_reserved = expected_base
+            .saturating_add(listeners)
+            .saturating_add(dial_listeners);
+        proptest::prop_assert_eq!(reserved, expected_reserved);
+        let headroom = kixel_proxy::fd_headroom(nofile, listeners, dial_listeners);
+        proptest::prop_assert_eq!(headroom, nofile.saturating_sub(expected_reserved));
+        if headroom > 0 {
+            proptest::prop_assert!(headroom + expected_reserved <= nofile);
+        }
+    }
+
+    #[test]
+    fn fd_budget_matches_owned_semaphore(
+        limit in 0usize..64,
+        ops in proptest::collection::vec(0..4u8, 0..256),
+    ) {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
         let mut held = Vec::new();
-        let permits = Pool::new();
-        for op in ops.into_iter().chain(std::iter::repeat_n(1, PROXY_MAX_CONNECTIONS + 1)) {
+        let budget = FdBudget::new(limit);
+        for op in ops.into_iter().chain(std::iter::repeat_n(1, limit + 1)) {
             if op == 0 {
                 held.pop();
             } else {
                 let acquired = semaphore.clone().try_acquire_owned();
-                let guard = permits.acquire();
+                let guard = budget.try_acquire();
                 proptest::prop_assert_eq!(guard.is_some(), acquired.is_ok());
                 if let Ok(permit) = acquired {
                     held.push((permit, guard.unwrap()));
                 }
             }
+            proptest::prop_assert_eq!(budget.active(), held.len());
         }
+        proptest::prop_assert_eq!(budget.limit(), limit);
+    }
+
+    #[test]
+    fn connect_errors_classify_exhaustion_as_no_capacity(code in -1..=12000i32) {
+        let error = io::Error::from_raw_os_error(code);
+        let exhausted = resource_exhausted(&error);
+        let expected = if exhausted {
+            ConnectRefuse::NoCapacity
+        } else {
+            ConnectRefuse::Refused
+        };
+        proptest::prop_assert_eq!(kixel_proxy::connect_error(exhausted), expected);
     }
 
     #[test]
@@ -115,4 +151,72 @@ fn early_data_budget_tracks_smallest_replay_buffer() {
     config.client.buffer = moq_relay::Size::from((default as u64) * 2);
     config.peer.buffer = moq_relay::Size::from((default as u64) * 2);
     assert_eq!(early_data_budget(&config), default);
+}
+
+#[tokio::test]
+async fn expose_tcp_refuses_emfile_with_no_capacity() {
+    kio::clock::host_time();
+    let (switch, _timers) = stream::Switch::new(None, kio::clock::now());
+    let path = moq_net::Path::new("emfile").unwrap();
+    let acceptor = switch.accept(stream::Claim::new(path.clone())).unwrap();
+    let dial = stream::Dial::new(path);
+    let mut dialed = kio::wait(|w| switch.poll_dial(&dial, w)).await.unwrap();
+    let incoming = acceptor.accept().await;
+    #[cfg(unix)]
+    let error = io::Error::from_raw_os_error(libc::EMFILE);
+    #[cfg(not(unix))]
+    let error = io::Error::new(io::ErrorKind::OutOfMemory, "emfile");
+    expose_tcp(incoming, async move { Err(error) }).await;
+    assert_eq!(
+        dialed.answer.accepted().await.unwrap_err(),
+        stream::Error::Refused(RefuseCode::NO_CAPACITY)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn fd_budget_parks_until_release_and_respects_fallback() {
+    let budget = FdBudget::new(2);
+    let g1 = budget.try_acquire().unwrap();
+    let g2 = budget.try_acquire().unwrap();
+    assert!(budget.try_acquire().is_none());
+
+    let wait_budget = budget.clone();
+    let waiter = tokio::spawn(async move {
+        wait_budget.wait_available().await;
+        wait_budget.acquire().await
+    });
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished());
+
+    let epoch = budget.release_epoch();
+    let release_budget = budget.clone();
+    let release_waiter = tokio::spawn(async move {
+        release_budget
+            .wait_release_since(epoch, Duration::from_secs(10))
+            .await;
+    });
+    tokio::task::yield_now().await;
+    assert!(!release_waiter.is_finished());
+
+    drop(g1);
+    let g3 = tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("waiter woke on release")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(1), release_waiter)
+        .await
+        .expect("release_waiter woke on release")
+        .unwrap();
+    assert_eq!(budget.active(), 2);
+
+    // Without a release, wait_release_since waits the bounded fallback instead of spinning.
+    let epoch = budget.release_epoch();
+    let start = tokio::time::Instant::now();
+    budget
+        .wait_release_since(epoch, Duration::from_millis(100))
+        .await;
+    assert!(start.elapsed() >= Duration::from_millis(100));
+
+    drop((g2, g3));
+    assert_eq!(budget.active(), 0);
 }

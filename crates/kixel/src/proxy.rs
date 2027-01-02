@@ -2,16 +2,19 @@
 
 use anyhow::{Context, Result};
 use kixel_net::stream::RefuseCode;
-use kixel_proxy::{AcceptAction, Permits, SocketError};
+use kixel_proxy::{AcceptAction, ConnectRefuse, SocketError};
 use moq_net::transport::poll::{RecvStream as _, SendStream as _};
 use moq_relay::shutdown;
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::{net::TcpStream, task::JoinSet};
+use tokio::{net::TcpStream, sync::Notify, task::JoinSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProxyProtocol {
@@ -37,11 +40,12 @@ pub struct DialMapping {
 pub struct ProxyConfig {
     pub expose: Vec<ExposeMapping>,
     pub dial: Vec<DialMapping>,
+    /// Optional upper bound on aggregate proxy sockets across all mappings.
+    /// Always clamped to the OS `RLIMIT_NOFILE`-derived headroom.
+    pub fd_headroom: Option<usize>,
 }
 
 // Independent limits for the node tests (including the control fixtures).
-#[cfg(test)]
-pub(crate) const PROXY_MAX_CONNECTIONS: usize = 128;
 #[cfg(test)]
 pub(crate) const PROXY_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -53,28 +57,196 @@ pub(crate) fn target_timeout() -> Duration {
     Duration::from_secs(kixel_proxy::timeouts().target)
 }
 
-// A mapping owns the pool. The only other references are non-cloneable
-// guards moved into workers before spawn, even if cancelled before first poll.
-pub(crate) struct Pool(Arc<Mutex<Permits>>);
-pub(crate) struct Permit(Arc<Mutex<Permits>>);
+/// Raise the process soft `RLIMIT_NOFILE` toward its hard limit at startup so
+/// high-concurrency proxies are bounded by the OS limit rather than a low
+/// inherited soft default (e.g. 256 on macOS or 1024 on older Linux).
+pub(crate) fn raise_nofile_limit() {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
-impl Pool {
-    pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(Permits::new())))
-    }
-
-    pub(crate) fn acquire(&self) -> Option<Permit> {
-        self.0
-            .lock()
-            .unwrap()
-            .acquire()
-            .then(|| Permit(self.0.clone()))
+        const MAX_SOFT_NOFILE: u64 = 1_048_576;
+        let lim = getrlimit(Resource::Nofile);
+        let max = lim
+            .maximum
+            .map_or(MAX_SOFT_NOFILE, |m| m.min(MAX_SOFT_NOFILE));
+        let current = match lim.current {
+            Some(current) if current < max => current,
+            _ => return,
+        };
+        // On macOS, `maximum` can be `None` (infinity) while `setrlimit` rejects
+        // values above `kern.maxfilesperproc`. Step down only on `EINVAL`.
+        for candidate in [max, 65_536, 10_240] {
+            if candidate <= current {
+                break;
+            }
+            let next = Rlimit {
+                current: Some(candidate),
+                maximum: lim.maximum,
+            };
+            match setrlimit(Resource::Nofile, next) {
+                Ok(()) => return,
+                Err(rustix::io::Errno::INVAL) => continue,
+                Err(error) => {
+                    tracing::debug!(%error, target = candidate, "failed to raise RLIMIT_NOFILE");
+                    return;
+                }
+            }
+        }
     }
 }
 
-impl Drop for Permit {
+fn process_nofile_limit() -> Option<usize> {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Resource, getrlimit};
+        getrlimit(Resource::Nofile)
+            .current
+            .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX))
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Process-wide proxy descriptor headroom shared across all TCP and UDP mappings.
+///
+/// Derived from `RLIMIT_NOFILE` minus the proven reservation for the runtime,
+/// relay/cluster sockets, control `snapshot.json` writes, and bound proxy
+/// listeners. Lock-free on the uncontended acquire/release path; notifies parked
+/// `--dial` listeners only when waiters are registered.
+pub(crate) struct FdBudget {
+    limit: usize,
+    active: AtomicUsize,
+    waiters: AtomicUsize,
+    release_epoch: AtomicU64,
+    released: Notify,
+}
+
+pub(crate) struct FdGuard {
+    budget: Arc<FdBudget>,
+}
+
+struct WaiterGuard<'a>(&'a AtomicUsize);
+
+impl<'a> WaiterGuard<'a> {
+    fn enter(waiters: &'a AtomicUsize) -> Self {
+        waiters.fetch_add(1, Ordering::SeqCst);
+        Self(waiters)
+    }
+}
+
+impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        self.0.lock().unwrap().release();
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl FdBudget {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            active: AtomicUsize::new(0),
+            waiters: AtomicUsize::new(0),
+            release_epoch: AtomicU64::new(0),
+            released: Notify::new(),
+        })
+    }
+
+    pub(crate) fn from_process(
+        listeners: usize,
+        dial_tcp_listeners: usize,
+        cap: Option<usize>,
+    ) -> Arc<Self> {
+        let os_limit = match process_nofile_limit() {
+            Some(nofile) => kixel_proxy::fd_headroom(nofile, listeners, dial_tcp_listeners),
+            None => usize::MAX,
+        };
+        let limit = cap.map_or(os_limit, |cap| os_limit.min(cap));
+        Self::new(limit)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn release_epoch(&self) -> u64 {
+        self.release_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>) -> Option<FdGuard> {
+        self.active
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |active| {
+                (active < self.limit).then_some(active + 1)
+            })
+            .ok()
+            .map(|_| FdGuard {
+                budget: self.clone(),
+            })
+    }
+
+    /// Park without holding a slot while all proxy headroom is in use.
+    pub(crate) async fn wait_available(self: &Arc<Self>) {
+        if self.active.load(Ordering::Acquire) < self.limit {
+            return;
+        }
+        loop {
+            let notified = self.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _waiter = WaiterGuard::enter(&self.waiters);
+            if self.active.load(Ordering::SeqCst) < self.limit {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Wait until a headroom slot is available and claim it atomically.
+    pub(crate) async fn acquire(self: &Arc<Self>) -> FdGuard {
+        if let Some(guard) = self.try_acquire() {
+            return guard;
+        }
+        loop {
+            let notified = self.released.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _waiter = WaiterGuard::enter(&self.waiters);
+            if let Some(guard) = self.try_acquire() {
+                return guard;
+            }
+            notified.await;
+        }
+    }
+
+    /// Wait for any worker to release a descriptor since `epoch`, bounded by
+    /// `fallback` so external `EMFILE`/`ENOBUFS` pressure never spins a core.
+    pub(crate) async fn wait_release_since(self: &Arc<Self>, epoch: u64, fallback: Duration) {
+        let notified = self.released.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let _waiter = WaiterGuard::enter(&self.waiters);
+        if self.release_epoch.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        let _ = tokio::time::timeout(fallback, notified).await;
+    }
+}
+
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        self.budget.release_epoch.fetch_add(1, Ordering::SeqCst);
+        self.budget.active.fetch_sub(1, Ordering::SeqCst);
+        if self.budget.waiters.load(Ordering::SeqCst) > 0 {
+            self.budget.released.notify_waiters();
+        }
     }
 }
 
@@ -309,8 +481,12 @@ async fn expose_tcp(
     let tcp = match tokio::time::timeout(target_timeout(), connect).await {
         Ok(Ok(tcp)) => tcp,
         Ok(Err(error)) => {
+            let code = match kixel_proxy::connect_error(resource_exhausted(&error)) {
+                ConnectRefuse::NoCapacity => RefuseCode::NO_CAPACITY,
+                ConnectRefuse::Refused => RefuseCode::REFUSED,
+            };
             tracing::warn!(%error, path = %incoming.path(), "TCP target setup failed");
-            incoming.refuse(RefuseCode::REFUSED);
+            incoming.refuse(code);
             return;
         }
         Err(_) => {
@@ -323,9 +499,12 @@ async fn expose_tcp(
     bridge_tcp_tunnel(tcp, send, recv).await;
 }
 
-pub(crate) async fn run_expose(runtime: ExposeRuntime, workers: &mut Workers) -> Result<()> {
+pub(crate) async fn run_expose(
+    runtime: ExposeRuntime,
+    budget: Arc<FdBudget>,
+    workers: &mut Workers,
+) -> Result<()> {
     let ExposeRuntime { acceptor, target } = runtime;
-    let permits = Pool::new();
     loop {
         tokio::task::consume_budget().await;
         let incoming = acceptor.accept().await;
@@ -337,7 +516,7 @@ pub(crate) async fn run_expose(runtime: ExposeRuntime, workers: &mut Workers) ->
             incoming.refuse(RefuseCode::UNSUPPORTED_PROTOCOL);
             continue;
         }
-        let Some(permit) = permits.acquire() else {
+        let Some(permit) = budget.try_acquire() else {
             incoming.refuse(RefuseCode::NO_CAPACITY);
             continue;
         };
@@ -455,13 +634,21 @@ async fn run_dial(
     runtime: DialRuntime,
     tunnels: moq_relay::kixel::Tunnels,
     early_budget: usize,
+    budget: Arc<FdBudget>,
     workers: &mut Workers,
 ) -> Result<()> {
     let DialRuntime { listener, path } = runtime;
-    let permits = Pool::new();
+    let mut exhausted_logged = false;
     loop {
+        // Pause accept() whenever the shared FD headroom is full so local
+        // bursts never consume descriptors reserved for control and relay I/O.
+        budget.wait_available().await;
+        let release_epoch = budget.release_epoch();
         let (tcp, _) = match listener.accept().await {
-            Ok(connection) => connection,
+            Ok(connection) => {
+                exhausted_logged = false;
+                connection
+            }
             Err(error) => {
                 match kixel_proxy::accept_error(socket_error(&error), resource_exhausted(&error)) {
                     AcceptAction::Transient => {
@@ -469,8 +656,13 @@ async fn run_dial(
                         continue;
                     }
                     AcceptAction::ResourceExhausted(ms) => {
-                        tracing::warn!(%error, "local dial accept exhausted resources");
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                        if !exhausted_logged {
+                            tracing::warn!(%error, "local dial accept exhausted resources");
+                            exhausted_logged = true;
+                        }
+                        budget
+                            .wait_release_since(release_epoch, Duration::from_millis(ms))
+                            .await;
                         continue;
                     }
                     AcceptAction::Fatal => return Err(error).context("accept local dial"),
@@ -484,10 +676,7 @@ async fn run_dial(
                 continue;
             }
         };
-        let Some(permit) = permits.acquire() else {
-            tracing::warn!("local dial connection limit reached");
-            continue;
-        };
+        let permit = budget.acquire().await;
         let tunnels = tunnels.clone();
         let path = path.clone();
         workers.spawn(async move {
@@ -558,14 +747,22 @@ impl ProxyConfig {
             return Ok(proxies);
         }
         let kixel = cluster.kixel().context("kixel proxies are not enabled")?;
+        let listeners = self.dial.len();
+        let dial_tcp_listeners = self
+            .dial
+            .iter()
+            .filter(|mapping| mapping.protocol == ProxyProtocol::Tcp)
+            .count();
+        let budget = FdBudget::from_process(listeners, dial_tcp_listeners, self.fd_headroom);
         for mapping in self.expose.clone() {
             let shutdown = shutdown.clone();
+            let budget = budget.clone();
             if mapping.protocol == ProxyProtocol::Udp {
-                crate::udp::spawn_expose(mapping, kixel.flows(), shutdown, &mut proxies)?;
+                crate::udp::spawn_expose(mapping, kixel.flows(), budget, shutdown, &mut proxies)?;
             } else {
                 let runtime = prepare_expose(mapping, kixel.tunnels())?;
                 proxies.tasks.spawn(serve(shutdown, async move |workers| {
-                    run_expose(runtime, workers).await
+                    run_expose(runtime, budget, workers).await
                 }));
             }
         }
@@ -578,8 +775,9 @@ impl ProxyConfig {
                 proxies.bound.push(runtime.listener.local_addr()?);
                 let tunnels = kixel.tunnels();
                 let early_budget = early_data_budget(config);
+                let budget = budget.clone();
                 proxies.tasks.spawn(serve(shutdown, async move |workers| {
-                    run_dial(runtime, tunnels, early_budget, workers).await
+                    run_dial(runtime, tunnels, early_budget, budget, workers).await
                 }));
             }
         }
