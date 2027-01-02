@@ -89,7 +89,7 @@ impl Drop for Registration {
 
 struct Client {
     handshake: kio::Mutex<kixel_proxy::Session>,
-    flow: OnceLock<Flow>,
+    flow: OnceLock<Live>,
     activity: Activity,
 }
 
@@ -138,9 +138,10 @@ impl Activity {
 impl Client {
     fn accept(&self, flow: Flow, first: Vec<u8>) -> Result<()> {
         let mut handshake = self.handshake.lock();
-        send_to_flow(&flow, first)?;
+        let flow = Live::new(flow);
+        flow.send(first)?;
         if let Some(next) = handshake.accept() {
-            send_to_flow(&flow, next)?;
+            flow.send(next)?;
         }
         self.activity.touch();
         self.flow.set(flow).expect("one worker per client");
@@ -173,7 +174,7 @@ fn dispatch(
             .flow
             .get()
             .expect("published before unlocking handshake");
-        if let Err(error) = send_to_flow(flow, packet) {
+        if let Err(error) = flow.send(packet) {
             tracing::debug!(%error, client = %addr, "UDP flow closed");
         }
         return None;
@@ -429,10 +430,10 @@ async fn run_expose_flow(flow: Flow, mut target: TargetSocket) -> Result<()> {
     let mut idle = std::pin::pin!(activity.idle());
     let mut pending = None;
     let mut outgoing = Outgoing::default();
-    let max = flow.max_datagram_size();
+    let live = Live::new(flow);
     loop {
         tokio::select! {
-            sent = outgoing.send(&flow, target.socket(), None) => {
+            sent = outgoing.send(&live.flow, target.socket(), None) => {
                 match sent? {
                     None => return Ok(()),
                     Some(Ok(0)) => continue,
@@ -450,10 +451,7 @@ async fn run_expose_flow(flow: Flow, mut target: TargetSocket) -> Result<()> {
                 }
             }
             received = target.socket().receive(|_, packet| {
-                if packet.len() > max {
-                    tracing::warn!(size = packet.len(), max, "UDP packet exceeds opening datagram limit; kixel-net will apply the current path limit");
-                }
-                flow.send(packet.to_vec()).map_err(io::Error::other)
+                live.send(packet.to_vec()).map_err(io::Error::other)
             }) => {
                 if let Err(error) = received {
                     match target.on_error(error).await? {
@@ -559,28 +557,40 @@ async fn run_dial_session(
     bridge_flow_socket(socket, registration).await
 }
 
-fn send_to_flow(flow: &Flow, packet: Vec<u8>) -> Result<()> {
-    let max = flow.max_datagram_size();
-    if packet.len() > max {
-        tracing::warn!(
-            size = packet.len(),
-            max,
-            "UDP packet exceeds opening datagram limit; kixel-net will apply the current path limit"
-        );
+#[derive(Debug)]
+struct Live {
+    flow: Flow,
+    opening_max: usize,
+}
+
+impl Live {
+    fn new(flow: Flow) -> Self {
+        // The opening limit is advisory and fixed. Only the link knows its
+        // current MTU. Avoid taking the send-half lock twice on every packet.
+        let opening_max = flow.max_datagram_size();
+        Self { flow, opening_max }
     }
-    flow.send(packet)
-        .map_err(|error| anyhow::anyhow!(error))
-        .context("send UDP packet to kixel datagram")
+
+    fn send(&self, packet: Vec<u8>) -> Result<(), kixel_net::stream::Error> {
+        if packet.len() > self.opening_max {
+            tracing::warn!(
+                size = packet.len(),
+                max = self.opening_max,
+                "UDP packet exceeds opening datagram limit; kixel-net will apply the current path limit"
+            );
+        }
+        self.flow.send(packet)
+    }
 }
 
 async fn bridge_flow_socket(socket: Arc<Socket>, registration: Registration) -> Result<()> {
     let client = &registration.client;
-    let flow = client.flow.get().expect("accepted");
+    let live = client.flow.get().expect("accepted");
     let mut idle = std::pin::pin!(client.activity.idle());
     let mut outgoing = Outgoing::default();
     loop {
         tokio::select! {
-            sent = outgoing.send(flow, &socket, Some(registration.addr)) => {
+            sent = outgoing.send(&live.flow, &socket, Some(registration.addr)) => {
                 match sent? {
                     None => return Ok(()),
                     Some(Ok(0)) => continue,
