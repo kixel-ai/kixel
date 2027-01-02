@@ -2021,9 +2021,15 @@ async fn revoked_ca_in_mesh_ca_cannot_authorize_fresh_dial_or_renewal() {
             let new = Mesh::direct();
             let mut server = Panel::new(old.clone(), "server").await;
             let mut client = Panel::new(old.clone(), "client").await;
+            let mut steps = client.stepped();
             let mut dialing = client.start(&[]).await;
             let old_client = client.certificate().await;
             client.attempted().await;
+            let (_, scheduled) = steps.scheduled(&old_client).await;
+            // Only the dialer's trust changes. Install both issuers before
+            // binding so the positive control never races a listener reload.
+            let both = format!("{}{}", old.root, new.root);
+            server.snapshot["mesh_ca"] = json!(both);
             server.snapshot["peers"] = json!([client.peer(&old_client)]);
             let mut serving = server.start(&[]).await;
             let old_server = server.certificate().await;
@@ -2034,7 +2040,6 @@ async fn revoked_ca_in_mesh_ca_cannot_authorize_fresh_dial_or_renewal() {
             // Keep BOTH old and new CAs in mesh_ca while revoking old CA.
             // active_mesh_ca must strip old CA from ca.pem and roots so neither
             // a fresh dial nor renewal can accept certs signed by the revoked CA.
-            let both = format!("{}{}", old.root, new.root);
             client.snapshot["mesh_ca"] = json!(both);
             client.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
             // Even if old_server stays listed in cert_hashes, ca.pem no longer trusts old CA.
@@ -2042,11 +2047,17 @@ async fn revoked_ca_in_mesh_ca_cannot_authorize_fresh_dial_or_renewal() {
             dialing.links(0).await;
             // Renewal wakes because client's own cert was signed by revoked old CA,
             // and rejects CSR responses still signed by old CA until authority rotates.
-            let first = client.attempted().await;
+            client.attempted().await;
+            assert!(
+                scheduled.is_closed(),
+                "revocation did not interrupt renewal"
+            );
             client.certificate().await;
-            let second = client.attempted().await;
-            assert!(second - first >= api::backoff(None));
+            let backoff = moq_net::reconnect::Backoff::default();
+            steps.retry(backoff.initial).await.send(()).unwrap();
+            client.attempted().await;
             client.certificate().await;
+            let retry = steps.retry(backoff.initial * backoff.multiplier).await;
             assert_eq!(
                 fingerprint(&fs::read_to_string(client.path("leaf.pem")).unwrap()),
                 old_client["hash"]
@@ -2059,11 +2070,11 @@ async fn revoked_ca_in_mesh_ca_cannot_authorize_fresh_dial_or_renewal() {
             assert_eq!(ca_hashes, vec![fingerprint(&new.root)]);
             // Now rotate CSR authority to unrevoked new CA: renewal succeeds.
             client.authority.send_replace(new.clone());
+            retry.send(()).unwrap();
             let fresh_client = client.certificate().await;
             client.installed(&fresh_client).await;
             // The same server accepts the new client if the dialer trusts
             // both roots. Only the dialer's trust differs below.
-            server.snapshot["mesh_ca"] = json!(both);
             server.snapshot["peers"] = json!([client.peer(&fresh_client)]);
             server.apply(&mut serving).await;
             let positive = client

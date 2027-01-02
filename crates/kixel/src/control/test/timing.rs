@@ -44,12 +44,17 @@ impl Steps {
         self.now.send_replace(Some(to));
     }
 
-    pub async fn renew(&mut self, cert: &Value) {
+    pub async fn scheduled(&mut self, cert: &Value) -> (Wall, Wake) {
         let (wait, wake) = timeout(WAIT, self.csr.recv()).await.unwrap().unwrap();
         let api::Wait::Renewal(at) = wait else {
             panic!("expected scheduled renewal")
         };
         assert!(at > self.at() && at < expiry(cert));
+        (at, wake)
+    }
+
+    pub async fn renew(&mut self, cert: &Value) {
+        let (at, wake) = self.scheduled(cert).await;
         self.advance(at);
         wake.send(()).unwrap();
     }
