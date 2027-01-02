@@ -1299,6 +1299,7 @@ async fn tcp_and_udp_expose_refuse_suffix_paths_with_unroutable() {
     edge_cli
         .peers
         .push(outbound(&fixture, "local", &local, scope));
+    edge_cli.dial.push(dial(suffix, "udp://"));
     let edge = start_node(resolve(edge_cli)).await;
     wait_for_peer(&edge).await;
     sync_tunnels(&local, &edge).await;
@@ -1324,6 +1325,16 @@ async fn tcp_and_udp_expose_refuse_suffix_paths_with_unroutable() {
             .expect_err("UDP suffix path must be refused"),
         stream::Error::Refused(stream::RefuseCode::UNROUTABLE)
     );
+
+    // Also send through a real local UDP --dial mapping. This catches a guard
+    // that refuses the flow after connecting the static UDP target.
+    let client = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind UDP suffix client");
+    client
+        .send_to(b"must not reach suffix target", edge.bound[0])
+        .await
+        .expect("send UDP suffix packet");
 
     stop_node(edge).await;
     stop_node(local).await;

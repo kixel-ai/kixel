@@ -64,12 +64,13 @@ Implementation guidance:
      via `just mir`.
 3. **Eliminate hot-path copies and small-chunk syscalls (hillclimb one
    hypothesis per commit, revert non-wins):**
-   - `proxy_tcp_to_tunnel`: read directly into a reusable `BytesMut` slab
+   - `TcpToTunnel::pump` (currently in `crates/kixel/src/proxy.rs`): read directly into a reusable `BytesMut` slab
      (sized for high BDP / QUIC stream windows instead of hardcoded 16 KiB) and
      hand frozen `Bytes` into `kixel_net::stream::SendStream::poll_write_buf`
      (which already accepts `Bytes` zero-copy via `buf.copy_to_bytes` in
      `kixel-net/src/stream/pipe.rs`) instead of passing `&[u8]` and triggering
-     a memcpy + allocation on every 16 KiB read.
+     a memcpy + allocation on every 16 KiB read. Preserve its pre-accept replay
+     budget and any buffered bytes when changing the copy loop.
    - `proxy_tunnel_to_tcp`: request larger chunks from `RecvStream` and drain
      multiple immediately-ready chunks via `AsyncWrite::poll_write_vectored`
      (`writev`) to cut kernel transitions per megabyte.
