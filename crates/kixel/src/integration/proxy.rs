@@ -538,6 +538,124 @@ async fn tcp_proxy_refuses_expose_connections_when_fd_budget_is_full() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_proxy_handles_256_plus_concurrent_streams_on_one_mapping() {
+    crate::proxy::raise_nofile_limit();
+    const STREAMS: usize = 260;
+    const PAYLOAD_LEN: usize = 4 * 1024;
+
+    let fixture = Fixture::new();
+    let path = "tcp-high-concurrency";
+    let scope = PrefixInput::Many(vec![path.into(), MARKER.into()]);
+
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind high-concurrency target");
+    let target_addr = target.local_addr().expect("target addr");
+
+    let target_task = tokio::spawn(async move {
+        let mut handlers = tokio::task::JoinSet::new();
+        for _ in 0..STREAMS {
+            let (mut socket, _) = target.accept().await.expect("accept target stream");
+            handlers.spawn(async move {
+                let mut buf = vec![0_u8; PAYLOAD_LEN];
+                socket
+                    .read_exact(&mut buf)
+                    .await
+                    .expect("target read payload");
+                let mut eof = [0_u8; 1];
+                assert_eq!(
+                    socket.read(&mut eof).await.expect("target read EOF"),
+                    0,
+                    "expected clean half-close EOF"
+                );
+                socket.write_all(&buf).await.expect("target echo payload");
+                socket.shutdown().await.expect("target half-close");
+            });
+        }
+        while let Some(res) = handlers.join_next().await {
+            res.expect("target stream task");
+        }
+    });
+
+    let mut local_cli = fixture.cli("local");
+    local_cli.expose.push(expose(path, target_addr.to_string()));
+    local_cli
+        .peers
+        .push(inbound(&fixture, "edge", scope.clone()));
+    let mut local_cfg = resolve(local_cli);
+    local_cfg.relay.kixel.peer.tunnels = 512;
+    let local = start_node(local_cfg).await;
+
+    let mut edge_cli = fixture.cli("edge");
+    edge_cli
+        .peers
+        .push(outbound(&fixture, "local", &local, scope));
+    edge_cli.dial.push(dial(path, ""));
+    let mut edge_cfg = resolve(edge_cli);
+    edge_cfg.relay.kixel.peer.tunnels = 512;
+    let edge = start_node(edge_cfg).await;
+    let bind_addr = edge.bound[0];
+
+    wait_for_peer(&edge).await;
+    sync_tunnels(&local, &edge).await;
+
+    // Hold all 260 streams open concurrently before exchanging payloads so the
+    // single mapping genuinely sustains >256 simultaneous tunnels (over 2x the
+    // deleted 128 cap).
+    let mut clients = Vec::with_capacity(STREAMS);
+    for _ in 0..STREAMS {
+        let stream = within(
+            "connect concurrent TCP stream",
+            tokio::net::TcpStream::connect(bind_addr),
+        )
+        .await
+        .expect("connect dial listener");
+        clients.push(stream);
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for (id, mut client) in clients.into_iter().enumerate() {
+        tasks.spawn(async move {
+            let mut payload = vec![0_u8; PAYLOAD_LEN];
+            for (i, chunk) in payload.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let word = ((id as u32) << 16) | (i as u32);
+                *chunk = word.to_le_bytes();
+            }
+            within("write concurrent stream", client.write_all(&payload))
+                .await
+                .expect("write payload");
+            within("half-close concurrent stream", client.shutdown())
+                .await
+                .expect("half-close");
+            let mut echoed = vec![0_u8; PAYLOAD_LEN];
+            within("read concurrent echo", client.read_exact(&mut echoed))
+                .await
+                .expect("read echoed payload");
+            assert_eq!(echoed, payload, "stream {id} payload mismatch");
+            let mut eof = [0_u8; 1];
+            assert_eq!(
+                within("read concurrent EOF", client.read(&mut eof))
+                    .await
+                    .expect("read EOF"),
+                0
+            );
+        });
+    }
+    while let Some(res) = tasks.join_next().await {
+        res.expect("client stream task");
+    }
+    within("target accept task", target_task)
+        .await
+        .expect("target task");
+
+    stop_node(edge).await;
+    tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .expect("dial port released at shutdown");
+    stop_node(local).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_proxy_crosses_two_mtls_kixel_nodes() {
     let fixture = Fixture::new();
 

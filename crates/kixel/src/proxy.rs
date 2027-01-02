@@ -146,6 +146,23 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
+fn process_open_fds() -> usize {
+    #[cfg(target_os = "linux")]
+    let path = "/proc/self/fd";
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let path = "/dev/fd";
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    {
+        std::fs::read_dir(path)
+            .map(|entries| entries.count().saturating_sub(1))
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        0
+    }
+}
+
 impl FdBudget {
     pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -162,8 +179,15 @@ impl FdBudget {
         dial_tcp_listeners: usize,
         cap: Option<usize>,
     ) -> Arc<Self> {
+        const MIN_FREE_FDS: usize = 32;
         let os_limit = match process_nofile_limit() {
-            Some(nofile) => kixel_proxy::fd_headroom(nofile, listeners, dial_tcp_listeners),
+            Some(nofile) => {
+                let proven = kixel_proxy::fd_headroom(nofile, listeners, dial_tcp_listeners);
+                let live_reserved = process_open_fds()
+                    .saturating_add(MIN_FREE_FDS)
+                    .saturating_add(dial_tcp_listeners);
+                proven.min(nofile.saturating_sub(live_reserved))
+            }
             None => usize::MAX,
         };
         let limit = cap.map_or(os_limit, |cap| os_limit.min(cap));
