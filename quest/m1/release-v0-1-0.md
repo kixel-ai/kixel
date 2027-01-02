@@ -39,7 +39,8 @@ live `kixel.ai/install` channel end to end.
 Release procedure:
 
 1. Confirm `crates/kixel/Cargo.toml` version is `0.1.0`, `main` passes
-   `just check` and `nix flake check`, `RELEASE_SIGNING_KEY` is configured
+   `just check` and `nix flake check` (a passing nightly on the commit replaces
+   both once `release.yml` requires one), `RELEASE_SIGNING_KEY` is configured
    in `kixel-ai/kixel` GitHub Actions secrets, and
    `scripts/release-signing.pub` matches the active key(s) in
    `https://kixel.ai/install` before tagging.
