@@ -40,7 +40,19 @@ async fn start_anycast_node_with_limits(
 }
 
 fn anycast_jwt(signing: &SigningKey, push: bool, listen: bool) -> String {
+    anycast_jwt_with_id(signing, push, listen, None)
+}
+
+fn anycast_jwt_with_id(
+    signing: &SigningKey,
+    push: bool,
+    listen: bool,
+    jti: Option<&str>,
+) -> String {
     let mut claims = Claims::default().with_root("tenant-a");
+    if let Some(id) = jti {
+        claims = claims.with_id(id.parse::<moq_auth::TokenId>().expect("valid token id"));
+    }
     if push {
         claims = claims.with_push([Prefix::all()]);
     }
@@ -638,5 +650,167 @@ async fn anycast_push_and_listen_grants_are_directional() {
     ] {
         link.close(CloseCode::NO_ERROR, "done");
     }
+    stop_node(node.running).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn anycast_push_carries_jti_metadata_and_replaces_epoch_across_reconnect() {
+    let node = start_anycast_node().await;
+
+    let (listener_link, _listener_port, listener_switch) =
+        anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
+            .await
+            .expect("listener link");
+    let listener = listener_switch
+        .listen(push::Claim::new(
+            moq_net::Path::new("ingest").expect("listener path"),
+        ))
+        .expect("listener claim");
+    wait_for_listener(&node, "ingest").await;
+
+    // First connection with jti opens an active push track at epoch 1.
+    let jti_jwt = anycast_jwt_with_id(&node.fixture.signing, true, false, Some("caller-1"));
+    let (link1, port1, _switch1) = anycast_link(&node, &jti_jwt).await.expect("pusher 1 link");
+    let identity = moq_net::Identity::random();
+    let source1 = moq_net::broadcast::Info::new()
+        .produce()
+        .create_track(
+            "video",
+            Info::default()
+                .with_timescale(moq_net::Timescale::MILLI)
+                .with_max_age(None),
+        )
+        .expect("epoch 1 source");
+    finish_group(
+        source1
+            .append_group(Frame::new(moq_net::Timestamp::ZERO, b"epoch-1".as_slice()))
+            .expect("epoch 1 group"),
+    );
+    let offer1 = push::Offer::new(
+        moq_net::Path::new("ingest/cam").expect("offer 1 path"),
+        source1.name(),
+    )
+    .with_identity(identity.clone())
+    .with_epoch(1);
+    let publish1 = port1.publish(offer1, &source1).expect("publish epoch 1");
+    let incoming1 = within("epoch 1 listener", listener.accept()).await;
+    let offer1_seen = incoming1.offer().clone();
+    assert_eq!(offer1_seen.epoch, 1);
+    assert_eq!(offer1_seen.metadata.get("jti"), Some("caller-1"));
+    let mut sub1 = incoming1.accept(push::Tune::default());
+    let mut group1 = sub1
+        .recv_group()
+        .await
+        .expect("epoch 1 group")
+        .expect("epoch 1 group some");
+    let frame1 = group1
+        .read_frame()
+        .await
+        .expect("epoch 1 frame")
+        .expect("epoch 1 frame some");
+    assert_eq!(&frame1.payload[..], b"epoch-1");
+
+    // Reconnect with the same jti and offer epoch 2 for the same identity:
+    // the relay carries identical non-empty metadata across reconnect so the
+    // listener authenticates Offer::epoch replacement (per push.rs:106-109).
+    let (link2, port2, _switch2) = anycast_link(&node, &jti_jwt).await.expect("pusher 2 link");
+    let (source2, _finished2) = anycast_source(b"epoch-2");
+    let offer2 = push::Offer::new(
+        moq_net::Path::new("ingest/cam").expect("offer 2 path"),
+        source2.name(),
+    )
+    .with_identity(identity.clone())
+    .with_epoch(2);
+    let publish2 = port2.publish(offer2, &source2).expect("publish epoch 2");
+    let incoming2 = within("epoch 2 listener", listener.accept()).await;
+    let offer2_seen = incoming2.offer().clone();
+    assert_eq!(offer2_seen.identity, offer1_seen.identity);
+    assert_eq!(offer2_seen.epoch, 2);
+    assert!(!offer2_seen.metadata.is_empty());
+    assert_eq!(offer2_seen.metadata, offer1_seen.metadata);
+    assert_eq!(offer2_seen.metadata.get("jti"), Some("caller-1"));
+    // Listener authorizes epoch replacement because non-empty metadata matches and epoch increased.
+    drop(group1);
+    drop(sub1);
+    let replaced = within("epoch 1 replacement", publish1.closed()).await;
+    assert!(
+        matches!(replaced, Err(push::Error::Reset(_))),
+        "epoch 1 should reset after listener replacement, got {replaced:?}"
+    );
+    let mut sub2 = incoming2.accept(push::Tune::default());
+    let mut group2 = sub2
+        .recv_group()
+        .await
+        .expect("epoch 2 group")
+        .expect("epoch 2 group some");
+    let frame2 = group2
+        .read_frame()
+        .await
+        .expect("epoch 2 frame")
+        .expect("epoch 2 frame some");
+    assert_eq!(&frame2.payload[..], b"epoch-2");
+    assert!(
+        group2
+            .read_frame()
+            .await
+            .expect("epoch 2 group end")
+            .is_none()
+    );
+    assert!(
+        sub2.recv_group()
+            .await
+            .expect("epoch 2 track end")
+            .is_none()
+    );
+    within("epoch 2 completion", publish2.closed())
+        .await
+        .expect("epoch 2 completion");
+    drop(source1);
+    link1.close(CloseCode::NO_ERROR, "done");
+    link2.close(CloseCode::NO_ERROR, "done");
+
+    // A JWT without jti carries empty metadata (cannot authenticate epoch replacement).
+    let anon_jwt = anycast_jwt_with_id(&node.fixture.signing, true, false, None);
+    let (link3, port3, _switch3) = anycast_link(&node, &anon_jwt).await.expect("anon link");
+    let (source3, _finished3) = anycast_source(b"no-jti");
+    let offer3 = push::Offer::new(
+        moq_net::Path::new("ingest/anon").expect("offer 3 path"),
+        source3.name(),
+    )
+    .with_identity(identity)
+    .with_epoch(3);
+    let publish3 = port3.publish(offer3, &source3).expect("publish no-jti");
+    let incoming3 = within("no-jti listener", listener.accept()).await;
+    assert!(
+        incoming3.offer().metadata.is_empty(),
+        "expected empty metadata without jti, got {:?}",
+        incoming3.offer().metadata
+    );
+    assert_ne!(incoming3.offer().metadata, offer2_seen.metadata);
+    let mut sub3 = incoming3.accept(push::Tune::default());
+    let mut group3 = sub3
+        .recv_group()
+        .await
+        .expect("no-jti group")
+        .expect("no-jti group some");
+    let frame3 = group3
+        .read_frame()
+        .await
+        .expect("no-jti frame")
+        .expect("no-jti frame some");
+    assert_eq!(&frame3.payload[..], b"no-jti");
+    assert!(
+        group3
+            .read_frame()
+            .await
+            .expect("no-jti group end")
+            .is_none()
+    );
+    assert!(sub3.recv_group().await.expect("no-jti track end").is_none());
+    within("no-jti completion", publish3.closed())
+        .await
+        .expect("no-jti completion");
+    link3.close(CloseCode::NO_ERROR, "done");
+    listener_link.close(CloseCode::NO_ERROR, "done");
     stop_node(node.running).await;
 }

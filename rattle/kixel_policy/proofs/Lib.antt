@@ -1,6 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
 from Rattle.kixel_policy.crate.needs use
     client-filter_subscribe-returns-goal, engine-replace_rules-returns-goal
 from Rattle.kixel_policy.specs use Events, NoKixelSubscribe
@@ -10,7 +11,7 @@ from std.Path use subst
 pub client-filter_subscribe-returns {𝓁} : client-filter_subscribe-returns-goal {𝓁}
 client-filter_subscribe-returns known =
     subst NoKixelSubscribe (append-nil known.sub.allowed)
-      (known.sub.invariant [] (grind (known.next.ensures.value, known.in-None.is)))
+      (known.sub.invariant.0 [] (grind (known.next.ensures.value, known.in-None.is)))
 
 pub engine-replace_rules-returns {𝓁} : engine-replace_rules-returns-goal {𝓁}
 engine-replace_rules-returns known =
@@ -18,4 +19,4 @@ engine-replace_rules-returns known =
       (append-nil known.leases.events)
       (known.leases.invariant [] (grind (known.next.ensures.value, known.in-None.is)))
 
-pub ruleset default_tactic = (auto, append_assoc, append-nil)
+pub ruleset default_tactic = (auto, append_assoc, append-nil, text_eq-eq)

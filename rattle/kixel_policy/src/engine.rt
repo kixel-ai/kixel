@@ -167,6 +167,7 @@ struct Lease {
     id: u64,
     peer: String,
     cert: Certificate,
+    path: String,
     root: Option<String>,
     directions: Directions,
 }
@@ -202,11 +203,28 @@ fn clear(rules: &Rules, cert: &Certificate) -> bool
     true
 }
 
+fn is_disabled(d: &Directions) -> bool
+    ensures { result ≡ true → specs.Disabled d.now }
+{
+    d.dial.is_empty() && d.accept.is_empty() && d.push.is_empty() && d.listen.is_empty()
+}
+
+fn same_root(a: &Option<String>, b: &Option<String>) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
 /// The relay uses the requested path only when the grant omits a root.
 /// Outbound links pass their local mount as the root and no request path.
 pub fn peer_subscribe(root: Option<String>, path: &str, prefixes: Prefixes) -> Prefixes
     ensures { specs.NoKixelSubscribe result }
     ensures reserved { specs.RootHasKixel root path.now ≡ true → result ≡ [] }
+    ensures exact { result ≡ specs.effective_subscribe root path.now prefixes }
 {
     let reserved = match &root {
         Some(value) => has_kixel(value.as_bytes()),
@@ -217,7 +235,13 @@ pub fn peer_subscribe(root: Option<String>, path: &str, prefixes: Prefixes) -> P
 
 fn peer_grant(rules: &Rules, peer: &Peer, expires: Option<u64>, path: &str) -> Grant
     ensures { result.peer ≡ true }
+    ensures root { result.root ≡ peer.now.root }
+    ensures tier { result.tier ≡ rules.now.tier }
+    ensures publish { result.publish ≡ peer.now.publish }
+    ensures sub_exact { result.subscribe ≡ specs.effective_subscribe peer.now.root path.now peer.now.subscribe }
+    ensures dirs_exact { specs.EffectiveDirections rules.now.kixel peer.now.directions result.directions }
     ensures expiry { specs.Bounded result.expires }
+    ensures deadline { elim peer.now.deadline [ None ↦ ⊤ | Some _ ↦ specs.BoundedSome result.expires ] }
     ensures off { rules.now.kixel ≡ false → specs.Disabled result.directions }
     ensures subscribe { specs.PeerSubscribeSafe path.now result }
 {
@@ -235,9 +259,12 @@ fn peer_grant(rules: &Rules, peer: &Peer, expires: Option<u64>, path: &str) -> G
         } else {
             disabled()
         },
-        expires: match peer.deadline.or(expires) {
-            None => None,
+        expires: match peer.deadline {
             Some(end) => Some(wire_expiry(end)),
+            None => match expires {
+                Some(end) => Some(wire_expiry(end)),
+                None => None,
+            },
         },
     }
 }
@@ -277,6 +304,7 @@ pub fn admit_peer(
                 id,
                 peer: peer.id.clone(),
                 cert,
+                path: path.to_string(),
                 root: grant.root.clone(),
                 directions: grant.directions.clone(),
             });
@@ -292,10 +320,10 @@ pub fn admit_client(engine: &PolicyEngine, claims: Claims, path: &str) -> Result
     project(claims, path, engine.rules.kixel)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Drop)]
 pub enum Action {
     Revoke,
-    Renew(u64),
+    Update(Grant),
 }
 
 fn action(rules: &Rules, lease: &Lease, now: u64) -> Action
@@ -312,11 +340,14 @@ fn action(rules: &Rules, lease: &Lease, now: u64) -> Action
             {
                 return Action::Revoke;
             }
-            if peer.root != lease.root || peer.directions != lease.directions {
+            if !same_root(&peer.root, &lease.root) {
                 return Action::Revoke;
             }
-            if let Some(end) = peer.deadline {
-                return Action::Renew(wire_expiry(end));
+            if !rules.kixel && !is_disabled(&lease.directions) {
+                return Action::Revoke;
+            }
+            if peer.deadline.is_some() {
+                return Action::Update(peer_grant(rules, peer, None, &lease.path));
             }
             return Action::Revoke;
         }
@@ -328,10 +359,22 @@ pub fn replace_rules(engine: &mut PolicyEngine, rules: Rules, now: u64) -> Vec<(
     ensures { specs.Events rules now engine.old.active result }
     ensures installed { engine.new.rules ≡ rules }
 {
+    let active = std::mem::replace(&mut engine.active, Vec::new());
     let mut events = Vec::new();
-    'leases: for lease in engine.active.iter() {
-        events.push((lease.id, action(&rules, lease, now)));
+    let mut kept = Vec::new();
+    'leases: for mut lease in active {
+        let id = lease.id;
+        let act = action(&rules, &lease, now);
+        match &act {
+            Action::Update(grant) => {
+                lease.directions = grant.directions.clone();
+            }
+            Action::Revoke => {}
+        }
+        events.push((id, act));
+        kept.push(lease);
     }
+    engine.active = kept;
     engine.rules = rules;
     events
 }

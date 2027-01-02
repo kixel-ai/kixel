@@ -62,8 +62,7 @@ Implementation guidance:
    - **Accepted control-mode mTLS peers (`policy.rs`):** in control mode
      (where node reports exist and every peer subscribes to `Prefixes::all()`),
      set a **constant `Grant::subscribe.exclude_hidden = [""]`** on accepted
-     peer grants so live peer `subscribe` updates in
-     [live-peer-grants-and-client-metadata.md](/quest/m2/live-peer-grants-and-client-metadata.md)
+     peer grants so live peer `subscribe` updates
      never mutate `exclude_hidden`. Leave static mTLS peers (which have no node
      reports) unblocked for non-`.kixel` user hidden routes (explicit `.kixel`
      subscribe entries are already refused by `rattle/kixel_policy`).
@@ -109,5 +108,4 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 ## Related
 
 - [Adopt totals-only moq_stats::Producer and single mounted report broadcast](/quest/m2/adopt-moq-stats-producer.md) - relies on this `.kixel/` isolation for its `.kixel/self/node/<id>` internal report path
-- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - adds `Grant::publish.exclude_hidden` on wildcard client JWTs with matching constant-exclusion in-band refresh semantics
 - [Close remaining kixel_policy and kixel_hash AnTT proof gaps](/quest/m3/harden-kixel-policy-proofs.md) - extends `kixel_policy`'s remaining AnTT theorems

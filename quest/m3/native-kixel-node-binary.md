@@ -103,6 +103,5 @@ Linux (`x86_64`, `aarch64`) and macOS (`aarch64`), and `just ci`.
 ## Related
 
 - [Align MoQ upstream priority, standby failover defaults, implementation tag, and two-phase drain](/quest/m2/moq-routing-and-relay-lifecycle.md) - sets upstream priority, standby failover, implementation tag, and two-phase drain parity
-- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - sets live peer grant, `jti` metadata, and hidden-publish exclusion parity
 - [Adopt totals-only moq_stats::Producer and single mounted report broadcast](/quest/m2/adopt-moq-stats-producer.md) - sets single-mounted totals-only telemetry parity
 - [Fix wildcard LAN bridge exclusion, ambiguous renewal, and event-driven roam](/quest/m2/event-driven-lan-selection-and-renewal.md) - sets the bridge-exclusion, sticky-renewal, and event-driven roam contract carried into `lan_io.rt`

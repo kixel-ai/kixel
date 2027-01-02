@@ -36,10 +36,10 @@ Implementation guidance:
    - `engine.rt:admit_peer`: prove `Ok((id, grant))` came from a matching peer
      in `engine.old.rules.peers`, preserves that peer's scopes/root/tier, and
      advances `engine.next` monotonically so active lease IDs stay unique.
-   - `engine.rt:action` / `specs.Sound`: prove `Action::Renew(end)` implies
-     `peer.root == lease.root`, effective `directions == lease.directions`, and
-     `end == wire_expiry(peer.deadline)` (building on
-     [policy-kixel-off-revocation.md](/quest/m2/policy-kixel-off-revocation.md)).
+   - `engine.rt:action` / `specs.Sound`: prove `Action::Update(grant)` requires
+     `peer.deadline == Some(end)` and `grant.expires == Some(wire_expiry(end))`.
+     Prove `replace_rules` stores the updated grant's effective directions on
+     the lease for the next replacement.
    - `engine.rt:release`: prove every released ID is removed from `active` and
      every non-released ID is retained.
    - `client.rt:client_token` and `project` / `admit_client`: prove
@@ -66,6 +66,5 @@ Linux `nix flake check`.
 ## Related
 
 - [Enforce fail-closed tunnel revocation in kixel_policy when kixel is disabled](/quest/m2/policy-kixel-off-revocation.md) - owns `#53` (`kixel: false` effective-direction normalization and `Sound` theorem extension)
-- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - extends `kixel_policy` for in-place accepted peer scope updates
 - [kixel-ai/snek#994](https://github.com/kixel-ai/snek/issues/994) - upstream shared runtime deduplication
 - [kixel-ai/snek#995](https://github.com/kixel-ai/snek/issues/995) - upstream panic/trap default for `rt::must`
