@@ -235,28 +235,31 @@ async fn second_sigterm_exits_immediately_in_static_mode() {
     exercise_second_sigterm(child, public, &ca_path, &jwt).await;
 }
 
-fn find_private_ipv4() -> Option<IpAddr> {
-    if_addrs::get_if_addrs()
-        .ok()?
-        .into_iter()
-        .find_map(|iface| {
-            let IpAddr::V4(ip) = iface.ip() else {
-                return None;
-            };
-            if ip.is_private() && !ip.is_loopback() {
-                Some(IpAddr::V4(ip))
-            } else {
-                None
-            }
-        })
+fn is_private_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || (a == 100 && (64..=127).contains(&b))
 }
 
+fn find_private_ipv4() -> IpAddr {
+    if_addrs::get_if_addrs()
+        .expect("list network interfaces")
+        .into_iter()
+        .find_map(|iface| match iface.ip() {
+            IpAddr::V4(ip) if !ip.is_loopback() && is_private_lan_ipv4(ip) => Some(IpAddr::V4(ip)),
+            _ => None,
+        })
+        .expect("test needs a private LAN interface")
+}
+
+/// Pick an unused port below the OS ephemeral range so another concurrent test
+/// socket cannot steal it before the child process binds `--cluster-listen`.
 fn free_port(ip: IpAddr) -> u16 {
-    UdpSocket::bind(SocketAddr::new(ip, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    (10_000..30_000)
+        .find(|&port| {
+            let addr = SocketAddr::new(ip, port);
+            std::net::TcpListener::bind(addr).is_ok() && UdpSocket::bind(addr).is_ok()
+        })
+        .expect("no free port below ephemeral range")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -264,10 +267,7 @@ async fn second_sigterm_exits_immediately_in_control_mode() {
     moq_tokio::crypto::install_default();
     kio::clock::host_time();
 
-    let Some(lan_ip) = find_private_ipv4() else {
-        // Control mode requires a private LAN interface for mTLS identity CSRs.
-        return;
-    };
+    let lan_ip = find_private_ipv4();
     let dir = tempfile::tempdir().unwrap();
     let (ca_path, cert_path, key_path) = generate_certs(dir.path());
     let signing = SigningKey::generate(Algorithm::EdDSA, None).unwrap();

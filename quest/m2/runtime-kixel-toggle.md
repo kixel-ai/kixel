@@ -32,13 +32,14 @@ staying on the pre-flip lease).
    - Remove `incoming.kixel != enabled` as a rebuild trigger in `serve()`.
      Retain the relay rebuild when the last active mesh CA disappears or
      trust returns.
-   - Decouple proxy tasks from `run_node`'s node-scoped `JoinSet` in
-     `crates/kixel/src/lib.rs:73-81` (where any task exit calls
-     `trigger.start()` and drains the whole relay): run control-mode proxies in
-     their own stoppable task set / cancellation scope so intentionally
-     stopping `--expose`/`--dial` proxy tasks on `kixel: false` cleanly closes
-     proxy listeners and workers without triggering relay drain (while
-     unexpected fatal proxy errors still fail the node cleanly).
+   - Decouple proxy tasks from `run_node`'s `proxies.join_next()` arm in
+     `crates/kixel/src/lib.rs` (where any unexpected proxy exit calls
+     `start_all`, firing both `trigger` and `cluster_trigger` and draining the
+     whole relay): run control-mode proxies in their own stoppable task set /
+     cancellation scope so intentionally stopping `--expose`/`--dial` proxy
+     tasks on `kixel: false` cleanly closes proxy listeners and workers without
+     triggering either relay drain (while unexpected fatal proxy errors still
+     fail the node cleanly).
    - Toggle `Relay`'s runtime `kixel` handle in place, stopping local
      `--expose`/`--dial` proxy tasks when `kixel` flips `true -> false` and
      spawning them again when `kixel` flips `false -> true`.

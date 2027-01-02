@@ -137,8 +137,10 @@ impl Plan {
         Ok(())
     }
 
-    // Public clients still authenticate to receive GOAWAY. Neither peer
-    // links nor new tunnel grants may start on the retiring generation.
+    // Keep public keys for sessions already admitted or mid-admission while
+    // `with_cluster_shutdown` refuses new external connections at the transport
+    // layer. Neither peer links nor new tunnel grants may start on the retiring
+    // generation.
     pub fn draining_rules(&self) -> Rules {
         Rules {
             keys: self.rules.keys.clone(),
