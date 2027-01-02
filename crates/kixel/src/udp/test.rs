@@ -34,8 +34,9 @@ async fn oversized_packets_are_dropped_before_flow_send() {
     let dialed = kio::wait(|waiter| dialing.poll_accepted(waiter))
         .await
         .expect("accepted");
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
-    let client = socket.local_addr().expect("client address");
+    let socket =
+        Arc::new(Socket::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket")).unwrap());
+    let client = socket.io.local_addr().expect("client address");
     let (_guards, mut warnings) = crate::test::UdpWarnings::collect();
     let sessions = Sessions::default();
     let (receive, first) = dispatch(&sessions, client, vec![]).unwrap();
@@ -56,9 +57,13 @@ async fn oversized_packets_are_dropped_before_flow_send() {
         .try_recv()
         .expect("oversized packet was not dropped");
     assert!(warning.contains("dropping oversized UDP datagram"));
-    socket.send_to(b"marker", client).await.expect("marker");
+    socket.io.send_to(b"marker", client).await.expect("marker");
     let mut packet = [0; 128];
-    let (size, _) = socket.recv_from(&mut packet).await.expect("receive marker");
+    let (size, _) = socket
+        .io
+        .recv_from(&mut packet)
+        .await
+        .expect("receive marker");
     assert_eq!(
         &packet[..size],
         b"marker",
@@ -88,7 +93,8 @@ async fn idle_flow_is_evicted_without_local_traffic() {
     let dialed = kio::wait(|waiter| dialing.poll_accepted(waiter))
         .await
         .expect("accepted");
-    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
+    let socket =
+        Arc::new(Socket::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket")).unwrap());
     let client = "127.0.0.1:1".parse().unwrap();
     let sessions = Sessions::default();
     let (receive, first) = dispatch(&sessions, client, vec![]).unwrap();
@@ -210,7 +216,7 @@ async fn target_never_revisits_a_refused_address_or_switches_after_a_reply() {
         target.on_error(refused()).await.unwrap(),
         PacketAction::Retry(_)
     ));
-    assert_eq!(target.socket.peer_addr().unwrap(), second);
+    assert_eq!(target.socket().io.peer_addr().unwrap(), second);
     assert!(target.send(b"next").await.unwrap());
     assert!(matches!(
         target.on_error(refused()).await.unwrap(),
@@ -237,7 +243,7 @@ async fn target_never_revisits_a_refused_address_or_switches_after_a_reply() {
     assert!(transient_packet(&io::Error::from_raw_os_error(
         libc::EMSGSIZE
     )));
-    assert_eq!(target.socket.peer_addr().unwrap(), first);
+    assert_eq!(target.socket().io.peer_addr().unwrap(), first);
     assert!(
         target
             .on_error(io::ErrorKind::PermissionDenied.into())
@@ -271,7 +277,7 @@ async fn dual_stack_exhaustion_ends_flow_and_next_flow_replays_to_live_service()
         let target = TargetSocket::connect([first, last].into_iter())
             .await
             .unwrap();
-        assert_eq!(target.socket.peer_addr().unwrap(), first);
+        assert_eq!(target.socket().io.peer_addr().unwrap(), first);
         let task = tokio::spawn(run_expose_flow(incoming.accept(), target));
         let flow = kio::wait(|w| dialing.poll_accepted(w)).await.unwrap();
         flow.send(b"ping".to_vec()).unwrap();
@@ -340,4 +346,72 @@ proptest::proptest! {
         }
         proptest::prop_assert_eq!(actual.next_target().map(decode), expected.next());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn socket_batches_preserve_gro_segments_empty_packets_and_mixed_sizes() {
+    for bind in ["127.0.0.1:0", "[::1]:0"] {
+        let rx = Socket::new(UdpSocket::bind(bind).await.unwrap()).unwrap();
+        let tx = Socket::new(UdpSocket::bind(bind).await.unwrap()).unwrap();
+        let src = tx.io.local_addr().unwrap();
+        let dst = rx.io.local_addr().unwrap();
+        for connected in [false, true] {
+            if connected {
+                tx.io.connect(dst).await.unwrap();
+            }
+            for sizes in [vec![64; WIDTH], vec![0, 1, 0, 1500, 7], vec![1200; WIDTH]] {
+                let packets: Vec<_> = sizes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, size)| Bytes::from(vec![i as u8; size]))
+                    .collect();
+                assert_eq!(
+                    tx.send(&packets, (!connected).then_some(dst))
+                        .await
+                        .unwrap(),
+                    packets.len()
+                );
+                let mut received = Vec::new();
+                time::timeout(PROXY_DIAL_TIMEOUT, async {
+                    while received.len() < packets.len() {
+                        rx.receive(|addr, packet| {
+                            assert_eq!(addr, src);
+                            received.push(packet.to_vec());
+                            Ok(())
+                        })
+                        .await
+                        .unwrap();
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(received, packets);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn local_ipv6_oversize_never_becomes_a_truncated_valid_packet() {
+    let rx = Socket::new(UdpSocket::bind("[::1]:0").await.unwrap()).unwrap();
+    let tx = UdpSocket::bind("[::1]:0").await.unwrap();
+    tx.connect(rx.io.local_addr().unwrap()).await.unwrap();
+    tx.send(&vec![0; UDP_MAX_PACKET + 1]).await.unwrap();
+    tx.send(b"marker").await.unwrap();
+    let mut saw_marker = false;
+    time::timeout(PROXY_DIAL_TIMEOUT, async {
+        while !saw_marker {
+            rx.receive(|_, packet| {
+                assert_eq!(packet, b"marker");
+                saw_marker = true;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+    })
+    .await
+    .unwrap();
 }
