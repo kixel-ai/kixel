@@ -331,13 +331,13 @@ impl Dials {
                             });
                         kixel_control::pin_transition(
                             true,
-                            history_revoked || pin.authorities.is_empty(),
+                            false,
                             pin.expires
                                 .saturating_duration_since(Wall::UNIX_EPOCH)
                                 .as_secs(),
                             now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                             rules.revoked.contains(*hash),
-                            false,
+                            history_revoked || pin.authorities.is_empty(),
                         ) != 0
                     })
                     .map(|(hash, _)| hash.clone())
@@ -373,7 +373,7 @@ impl Dials {
                                     .as_secs(),
                                 now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                                 rules.revoked.contains(hash),
-                                !pin.authorities.is_disjoint(&rules.revoked),
+                                false,
                             ) == 0
                             {
                                 return false;
