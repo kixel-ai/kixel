@@ -887,20 +887,19 @@ async fn revoked_issuer_during_lan_loss_keeps_watching_across_both_rebuilds() {
             let original = panel.certificate().await;
             panel.attempted().await;
 
-            // With the LAN down, revoking the only issuer forces replacement
-            // to re-detect, then wait for the original interface to return.
+            // With the LAN down, revoking the only issuer forces replacement,
+            // which waits for a trusted CA.
             network.change(&[]).await;
-            let mut seen = network.seen.subscribe();
             let mut shutdown = node.live.shutdown.clone();
             panel.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
             panel.apply(&mut node).await;
             timeout(WAIT, shutdown.started()).await.unwrap();
-            timeout(WAIT, seen.changed()).await.unwrap().unwrap();
             assert!(node.live.roots.borrow().is_empty());
-            assert!(panel.attempts.try_recv().is_err());
 
-            // Restore trust while replacement is blocked. The old CA is
-            // still listed and still answering CSRs, but is no longer trusted.
+            // Restoring trust makes replacement re-detect, then wait for the
+            // original interface to return. The old CA is still listed and
+            // still answering CSRs, but is no longer trusted.
+            let mut seen = network.seen.subscribe();
             let mut shutdown = node.live.shutdown.clone();
             panel.snapshot["mesh_ca"] = json!(format!("{}{}", old.root, new.root));
             panel.apply(&mut node).await;
@@ -909,6 +908,8 @@ async fn revoked_issuer_during_lan_loss_keeps_watching_across_both_rebuilds() {
                 fingerprint(&node.live.roots.borrow()),
                 fingerprint(&new.root)
             );
+            timeout(WAIT, seen.changed()).await.unwrap().unwrap();
+            assert!(panel.attempts.try_recv().is_err());
             panel.expected_ip.send_replace(second);
             network.change(&[second]).await;
             panel.certificate().await;
