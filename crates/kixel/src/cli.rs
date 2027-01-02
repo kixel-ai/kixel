@@ -112,152 +112,92 @@ impl Cli {
     where
         I: IntoIterator<Item = OsString>,
     {
-        use kixel_config::CliError;
-        use usage_rs::Error;
-
         let args: Vec<_> = args.into_iter().collect();
-        let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
-        let unknown = unknown_variables();
-        let render = |error| {
-            usage_rs::render_failure(UsageCli::spec(), &refs, &error)
-                .trim_end()
-                .to_owned()
-        };
-        let bytes = refs
-            .iter()
-            .map(|arg| arg.as_encoded_bytes().to_vec())
-            .collect();
-        let parsed = match kixel_config::parse_args(bytes, !unknown.is_empty()) {
-            Ok(fields) => UsageCli::from_fields(fields).map_err(render)?,
-            Err(CliError::Token) => return Err("error: unrecognized argument: --token".into()),
-            Err(CliError::ControlToken) => {
-                return Err("error: unrecognized argument: --control-token".into());
+        // Never let diagnostics for another argument include an inline credential.
+        for flag in ["--token", "--control-token"] {
+            if args.iter().any(|arg| {
+                arg.as_encoded_bytes()
+                    .strip_prefix(flag.as_bytes())
+                    .is_some_and(|rest| rest.starts_with(b"="))
+            }) {
+                return Err(format!("unrecognized argument: {flag}"));
             }
-            Err(CliError::Help(long)) => {
-                let text = usage_rs::help::render(UsageCli::spec(), UsageCli::command(), long)
+        }
+        // `usage-rs` ignores attached `=...` values on built-in `--help` and
+        // `--version` flags; reject them without echoing the attached value.
+        for flag in ["--help", "--version"] {
+            if args
+                .iter()
+                .take_while(|arg| arg.as_encoded_bytes() != b"--")
+                .any(|arg| {
+                    arg.as_encoded_bytes()
+                        .strip_prefix(flag.as_bytes())
+                        .is_some_and(|rest| rest.starts_with(b"="))
+                })
+            {
+                return Err(format!("unexpected value for {flag}"));
+            }
+        }
+        // None of `UsageCli`'s flags set `allow_hyphen_values`, so a flag-like
+        // `--token-file` token before `--` is always the flag itself.
+        let explicit_token_file = args
+            .iter()
+            .take_while(|arg| arg.as_encoded_bytes() != b"--")
+            .any(|arg| {
+                let bytes = arg.as_encoded_bytes();
+                bytes == b"--token-file" || bytes.starts_with(b"--token-file=")
+            });
+        let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+        let parsed = match UsageCli::parse_from(&refs) {
+            Ok(parsed) => parsed,
+            Err(usage_rs::Error::Help { cmd, long }) => {
+                let text = usage_rs::help::render(UsageCli::spec(), cmd, long)
                     .unwrap_or_else(|| "kixel help unavailable".to_owned());
                 return Ok(Parsed::Answer(text));
             }
-            Err(CliError::Version) => {
+            Err(usage_rs::Error::Version { .. }) => {
                 return Ok(Parsed::Answer(format!(
                     "kixel {}",
                     env!("CARGO_PKG_VERSION")
                 )));
             }
-            Err(CliError::Unknown(name)) => {
-                return Err(format!(
-                    "error: unrecognized argument: {}",
-                    String::from_utf8_lossy(&name)
-                ));
+            Err(usage_rs::Error::UnknownFlag { token }) => {
+                let token = String::from_utf8_lossy(token);
+                let name = token
+                    .split_once('=')
+                    .map_or(token.as_ref(), |(name, _)| name);
+                return Err(format!("unrecognized argument: {name}"));
             }
-            Err(CliError::Unexpected(token)) => {
-                return Err(render(Error::UnexpectedArg { token: &token }));
-            }
-            Err(CliError::Missing(flag)) => {
-                return Err(render(Error::MissingFlagValue {
-                    flag: UsageCli::command().flags[flag as usize],
-                }));
-            }
-            Err(CliError::Duplicate(flag)) => {
-                return Err(render(Error::DuplicateFlag {
-                    name: UsageCli::command().flags[flag as usize].name,
-                }));
-            }
-            Err(CliError::Environment) => {
-                return Err(render(Error::UnknownEnv(Box::new(usage_rs::UnknownEnv {
-                    prefix: "KIXEL_",
-                    names: unknown,
-                }))));
+            Err(error) => {
+                let rendered = usage_rs::render_failure_plain(UsageCli::spec(), &refs, &error);
+                let trimmed = rendered.trim_end();
+                return Err(trimmed
+                    .strip_prefix("error: ")
+                    .unwrap_or(trimmed)
+                    .to_owned());
             }
         };
         parsed
-            .into_cli(std::env::var_os("KIXEL_TOKEN_FILE"))
+            .into_cli(explicit_token_file, std::env::var_os("KIXEL_TOKEN_FILE"))
             .map(Box::new)
             .map(Parsed::Run)
     }
 }
 
-// Environment values never enter the parser. On Windows names are case-insensitive.
-fn unknown_variables() -> Vec<String> {
-    let mut names: Vec<_> = std::env::vars_os()
-        .map(|(name, _)| name.to_string_lossy().into_owned())
-        .filter(|name| kixel_config::unknown_env(&fold(name)))
-        .collect();
-    names.sort_by_cached_key(|name| fold(name).into_owned());
-    names
-}
-
-fn fold(name: &str) -> std::borrow::Cow<'_, str> {
-    if cfg!(windows) {
-        name.chars()
-            .map(|c| {
-                let mut upper = c.to_uppercase();
-                match (upper.next(), upper.next()) {
-                    (Some(one), None) => one,
-                    _ => c,
-                }
-            })
-            .collect::<String>()
-            .into()
-    } else {
-        name.into()
-    }
-}
-
-// Keep usage-rs's platform conversions, command metadata and diagnostic renderer.
-// Parsing, including flag precedence and refusals, belongs to kixel_config.
 impl UsageCli {
-    fn from_fields(
-        args: kixel_config::Arguments,
-    ) -> Result<Self, usage_rs::Error<'static, 'static>> {
-        let path = |raw: Option<Vec<u8>>, name| {
-            raw.map(|bytes| {
-                usage_rs::os_string_from_bytes(bytes)
-                    .map(PathBuf::from)
-                    .map_err(|bad| usage_rs::invalid_os_value(name, bad))
-            })
-            .transpose()
-        };
-        let text = |raw: Option<Vec<u8>>, name| {
-            raw.map(|bytes| {
-                String::from_utf8(bytes).map_err(|bad| usage_rs::invalid_utf8_value(name, bad))
-            })
-            .transpose()
-        };
-        Ok(Self {
-            config: path(args.config, "config")?,
-            listen: text(args.listen, "listen")?,
-            listen_cert: path(args.listen_cert, "listen-cert")?,
-            listen_key: path(args.listen_key, "listen-key")?,
-            cluster_listen: text(args.cluster_listen, "cluster-listen")?,
-            control: text(args.control, "control")?,
-            control_token_file: path(args.control_token_file, "control-token-file")?,
-            auth_key: path(args.auth_key, "auth-key")?,
-            mesh_ca: usage_rs::os_values(args.mesh_ca, "mesh-ca")?,
-            peer_cert: path(args.peer_cert, "peer-cert")?,
-            peer_key: path(args.peer_key, "peer-key")?,
-            token_file: path(args.token_file, "token-file")?,
-            kixel: text(args.kixel, "kixel")?,
-            upstream: usage_rs::utf8_values(args.upstream, "upstream")?,
-            peer: usage_rs::utf8_values(args.peer, "peer")?,
-            revoked_cert: usage_rs::utf8_values(args.revoked_cert, "revoked-cert")?,
-            expose: usage_rs::utf8_values(args.expose, "expose")?,
-            dial: usage_rs::utf8_values(args.dial, "dial")?,
-            allow_non_loopback: text(args.allow_non_loopback, "allow-non-loopback")?,
-        })
-    }
-
-    fn into_cli(self, env_token: Option<OsString>) -> Result<Cli, String> {
-        use kixel_config::TokenSource;
-        let token_file = match kixel_config::token_file(
+    fn into_cli(
+        self,
+        explicit_token_file: bool,
+        env_token: Option<OsString>,
+    ) -> Result<Cli, String> {
+        // An empty variable means unset, while an explicit empty `--token-file=""`
+        // flag must stay empty and fail loudly when read. Read `env_token` directly
+        // when no flag was passed so non-UTF-8 paths are preserved.
+        let empty_env = env_token.as_ref().is_some_and(|path| path.is_empty());
+        let token_file = if explicit_token_file {
             self.token_file
-                .as_ref()
-                .map(|path| !path.as_os_str().is_empty()),
-            env_token.as_ref().map(|path| !path.is_empty()),
-        ) {
-            TokenSource::Flag => self.token_file,
-            TokenSource::Environment => env_token.map(PathBuf::from),
-            TokenSource::File => None,
+        } else {
+            env_token.filter(|_| !empty_env).map(PathBuf::from)
         };
         let allow_non_loopback = self
             .allow_non_loopback
@@ -267,7 +207,9 @@ impl UsageCli {
             .expose
             .into_iter()
             .map(|mapping| {
-                let (path, target) = kixel_config::mapping(&mapping, true)
+                let (path, target) = mapping
+                    .rsplit_once('=')
+                    .filter(|(path, target)| !path.is_empty() && !target.is_empty())
                     .ok_or_else(|| "--expose needs PATH=HOST:PORT".to_owned())?;
                 Ok(ExposeMappingFile {
                     protocol: None,
@@ -280,7 +222,9 @@ impl UsageCli {
             .dial
             .into_iter()
             .map(|mapping| {
-                let (bind, path) = kixel_config::mapping(&mapping, false)
+                let (bind, path) = mapping
+                    .split_once('=')
+                    .filter(|(bind, path)| !bind.is_empty() && !path.is_empty())
                     .ok_or_else(|| "--dial needs BIND_ADDR=PATH".to_owned())?;
                 Ok(DialMappingFile {
                     protocol: None,
@@ -327,6 +271,3 @@ impl UsageCli {
 
 #[cfg(test)]
 mod test;
-
-#[cfg(test)]
-mod parity;

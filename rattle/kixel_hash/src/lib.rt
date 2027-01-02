@@ -1,10 +1,8 @@
-//! Certificate fingerprints and the address ranges allowed for LAN peering.
+//! Certificate fingerprint normalization shared by Rattle cores.
 
 #![never_panics]
 #![total]
 
 mod fingerprint;
-mod lan;
 
 pub use fingerprint::{HashError, normalize_hash};
-pub use lan::{is_private_ipv4, is_private_ipv6};

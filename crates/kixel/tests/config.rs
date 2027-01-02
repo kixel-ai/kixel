@@ -17,6 +17,7 @@ fn refuse(args: &[&str]) -> String {
     assert!(output.stdout.is_empty());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(!error.contains(SECRET), "{error}");
+    assert!(!error.starts_with("Error: error:"), "{error}");
     error
 }
 
@@ -27,9 +28,35 @@ fn inline_tokens_preempt_other_diagnostics_and_help() {
         for first in ["--", "--listen", "unexpected", "--help", "--version"] {
             assert_eq!(
                 refuse(&[first, &token]),
-                format!("Error: error: unrecognized argument: {flag}\n")
+                format!("Error: unrecognized argument: {flag}\n")
             );
         }
+    }
+}
+
+#[test]
+fn help_and_version_reject_attached_values_without_echoing_secrets() {
+    for flag in ["--help", "--version"] {
+        for attached in [format!("{flag}={SECRET}"), format!("{flag}=")] {
+            assert_eq!(
+                refuse(&[&attached]),
+                format!("Error: unexpected value for {flag}\n")
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_diagnostics_never_double_prefix_error() {
+    for args in [
+        &["--unknown"][..],
+        &["--listen"],
+        &["unexpected"],
+        &["--listen=127.0.0.1:0", "--listen=127.0.0.1:1"],
+        &["--kixel=maybe"],
+    ] {
+        let error = refuse(args);
+        assert!(error.starts_with("Error: "), "{args:?}: {error}");
     }
 }
 

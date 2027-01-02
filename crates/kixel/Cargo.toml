@@ -8,8 +8,6 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
-kixel_hash = { path = "../../rattle/kixel_hash" }
-kixel_config = { path = "../../rattle/kixel_config" }
 kixel_policy = { path = "../../rattle/kixel_policy" }
 kixel_proxy = { path = "../../rattle/kixel_proxy" }
 if-addrs = "0.15"

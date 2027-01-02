@@ -27,7 +27,9 @@ fn refusal<V: AsRef<OsStr>>(env: &[(&str, V)], args: &[&str]) -> String {
     let output = kixel(env, args);
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
-    String::from_utf8(output.stderr).unwrap()
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(!error.starts_with("Error: error:"), "{error}");
+    error
 }
 
 /// The error from a node whose upstream needs the configured token file.
@@ -159,10 +161,18 @@ fn token_file_precedence_is_flag_then_environment_then_config() {
         assert!(error.contains(&expected), "{error}");
     }
     assert!(read("", &[]).contains("needs token_file or KIXEL_TOKEN_FILE"));
-    // An empty flag is a mistake, not a way to ask for the environment or file.
-    let error = read("/missing/env", &["--token-file=", &config]);
-    assert!(error.contains("failed to read token file"), "{error}");
-    assert!(!error.contains("/missing"), "{error}");
+    // An empty flag is a mistake, not a way to ask for the environment or file,
+    // even when KIXEL_TOKEN_FILE is itself empty.
+    for env in ["/missing/env", ""] {
+        for args in [
+            &["--token-file=", &config][..],
+            &["--token-file", "", &config],
+        ] {
+            let error = read(env, args);
+            assert!(error.contains("failed to read token file"), "{error}");
+            assert!(!error.contains("/missing"), "{error}");
+        }
+    }
 }
 
 proptest! {

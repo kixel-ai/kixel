@@ -1294,8 +1294,6 @@ dependencies = [
  "if-addrs",
  "kio",
  "kixel-net",
- "kixel_config",
- "kixel_hash",
  "kixel_policy",
  "kixel_proxy",
  "libc",
@@ -1354,14 +1352,6 @@ dependencies = [
  "tokio",
  "url",
 ]
-
-[[package]]
-name = "kixel_config"
-version = "0.0.0"
-
-[[package]]
-name = "kixel_hash"
-version = "0.0.0"
 
 [[package]]
 name = "kixel_policy"
