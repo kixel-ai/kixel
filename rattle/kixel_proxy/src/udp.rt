@@ -1,0 +1,252 @@
+//! A listener owns membership. Each registered client has a single queue,
+//! exclusively borrowed by the listener or its worker for one transition.
+ghost { from native.List use get_elem? };
+
+use crate::tcp::SocketError;
+use std::collections::{HashSet, VecDeque};
+
+#[derive(Drop)]
+pub struct Sessions {
+    members: HashSet<Address>,
+    ghost bounded: { length members ≤ 128 },
+}
+
+#[derive(Drop)]
+pub struct Session {
+    client: Address,
+    packets: VecDeque<Vec<u8>>,
+    closed: bool,
+    ghost bounded: { length packets ≤ 64 },
+    ghost empty: { closed ≡ true → packets ≡ [] },
+}
+
+#[derive(Drop)]
+pub enum Dispatch {
+    Queued,
+    Full,
+    Restart(Vec<u8>),
+}
+
+impl Sessions {
+    pub fn new() -> Sessions
+        ensures { result.members ≡ [] }
+    {
+        Sessions {
+            members: HashSet::new(),
+        }
+    }
+
+    pub fn full(&self) -> bool
+        ensures { result ≡ true ↔ length self.now.members ≡ 128 }
+    {
+        self.members.len() == 128
+    }
+
+    /// The first packet travels with the worker, outside the FIFO.
+    pub fn open(&mut self, client: Address) -> Option<Session>
+        ensures { length self.new.members ≤ 128 }
+        ensures added {
+            elim result [
+              | Some session ↦ (session.client ≡ client) × (session.closed ≡ false) × (session.packets ≡ [])
+                × (length self.new.members ≡ length self.old.members + 1)
+                × (specs.visited self.new.members client ≡ true)
+              | None ↦ (self.new ≡ self.old) × ((length self.old.members ≡ 128) ⊎ (specs.visited self.old.members client ≡ true))
+            ]
+        }
+    {
+        if self.full() || self.members.contains(&client) {
+            return None;
+        }
+        self.members.insert(client);
+        Some(Session {
+            client,
+            packets: VecDeque::new(),
+            closed: false,
+        })
+    }
+
+    /// Remove only an expired registration. A delayed sweep never tears
+    /// down a session that resumed on the same socket address.
+    pub fn reap(&mut self, session: &Session) -> bool
+        ensures { length self.new.members ≤ length self.old.members }
+        ensures removed {
+            result ≡ true → (session.now.closed ≡ true)
+              × (length self.new.members + 1 ≡ length self.old.members)
+              × (specs.visited self.new.members session.now.client ≡ false)
+        }
+    {
+        session.closed && self.members.remove(&session.client)
+    }
+}
+
+impl Session {
+    /// Restart in place if the previous worker exited between sweeps.
+    #[inline]
+    pub fn dispatch(&mut self, packet: Vec<u8>) -> Dispatch
+        ensures { (length self.new.packets ≤ 64) × (self.old.client ≡ self.new.client) × (self.new.closed ≡ false) }
+        ensures sent {
+            elim result [
+              | types.udp-Dispatch.Restart first ↦ (self.old.closed ≡ true) × (first ≡ packet) × (self.new.packets ≡ [])
+              | types.udp-Dispatch.Full ↦ (length self.old.packets ≡ 64) × (self.new ≡ self.old)
+              | types.udp-Dispatch.Queued ↦ self.new.packets ≡ self.old.packets ++ [ packet ]
+            ]
+        }
+    {
+        if self.closed {
+            self.closed = false;
+            return Dispatch::Restart(packet);
+        }
+        if self.packets.len() == 64 {
+            return Dispatch::Full;
+        }
+        self.packets.push_back(packet);
+        Dispatch::Queued
+    }
+
+    #[inline]
+    pub fn receive(&mut self) -> Option<Vec<u8>>
+        ensures { (self.new.packets ≡ drop 1 self.old.packets) × (length self.new.packets ≤ 64) }
+        ensures first { result ≡ get_elem? self.old.packets 0 }
+        ensures same { (self.new.client ≡ self.old.client) × (self.new.closed ≡ self.old.closed) }
+    {
+        self.packets.pop_front()
+    }
+
+    /// The idle timer, cancellation and all other worker exits expire the
+    /// queue. No stale packets may leak into the next flow.
+    pub fn expire(&mut self)
+        ensures { (self.new.closed ≡ true) × (self.new.packets ≡ []) × (self.new.client ≡ self.old.client) }
+    {
+        self.packets.clear();
+        self.closed = true;
+    }
+}
+
+pub fn supports_udp(protocol: &[u8]) -> bool
+    ensures { result ≡ true ↔ protocol.now ≡ [ 117, 100, 112 ] }
+{
+    protocol == b"udp"
+}
+
+pub fn idle_seconds() -> u64
+    ensures { result ≡ 60 }
+{
+    60
+}
+
+const MAX_PACKET: usize = 65_507;
+
+pub fn max_packet() -> usize
+    ensures { result ≡ 65507 }
+{
+    MAX_PACKET
+}
+
+/// The tunnel may allow a larger datagram than the local UDP socket.
+#[inline]
+pub fn fits_packet(size: usize) -> bool
+    ensures { result ≡ true ↔ size ≤ 65507 }
+{
+    size <= MAX_PACKET
+}
+
+#[derive(Clone, Copy)]
+pub enum PacketAction {
+    Retry(Address),
+    Drop,
+    End,
+}
+
+pub fn transient(kind: SocketError, oversized: bool) -> bool {
+    match kind {
+        SocketError::Interrupted
+        | SocketError::WouldBlock
+        | SocketError::HostUnreachable
+        | SocketError::NetworkUnreachable
+        | SocketError::Reset
+        | SocketError::Refused => true,
+        _ => oversized,
+    }
+}
+
+/// All components of SocketAddr, including the address family and IPv6 zone.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Address {
+    pub ip: u128,
+    pub port: u16,
+    pub flow: u32,
+    pub scope: u32,
+    pub family: u8,
+}
+
+/// DNS results come from the mapping's configured target. Each attempt
+/// consumes an address, even if the subsequent bind or connect fails.
+#[derive(Drop)]
+pub struct Targets {
+    pending: Vec<Address>,
+    seen: HashSet<Address>,
+    replied: bool,
+}
+
+impl Targets {
+    pub fn new(mut addresses: Vec<Address>) -> Targets
+        ensures { (length result.pending ≡ length addresses) × (result.seen ≡ []) × (result.replied ≡ false) }
+    {
+        addresses.reverse();
+        Targets {
+            pending: addresses,
+            seen: HashSet::new(),
+            replied: false,
+        }
+    }
+
+    pub fn next_target(&mut self) -> Option<Address>
+        ensures { specs.Advances self.old result self.new }
+        ensures reply { self.new.replied ≡ self.old.replied }
+    {
+        'search: while let Some(address) = self.pending.pop() {
+            if self.seen.insert(address) {
+                return Some(address);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn awaiting_reply(&self) -> bool
+        ensures { result ≡ true ↔ self.now.replied ≡ false }
+    {
+        !self.replied
+    }
+
+    #[inline]
+    pub fn reply(&mut self)
+        ensures { self.new ≡ record self.old { replied = true } }
+    {
+        self.replied = true;
+    }
+
+    /// Connected sockets report ICMP errors on both send and receive.
+    /// None propagates a fatal socket error to the caller.
+    pub fn packet_error(&mut self, kind: SocketError, oversized: bool) -> Option<PacketAction>
+        ensures {
+            elim result [
+            | Some (types.udp-PacketAction.Retry a) ↦ (self.old.replied ≡ false) × specs.Advances self.old (Some a) self.new
+            | Some types.udp-PacketAction.End ↦ (self.old.replied ≡ false) × specs.Advances self.old None self.new
+            | _ ↦ self.new ≡ self.old
+            ]
+        }
+    {
+        if !self.replied && matches!(kind, SocketError::Reset | SocketError::Refused) {
+            return Some(match self.next_target() {
+                Some(address) => PacketAction::Retry(address),
+                None => PacketAction::End,
+            });
+        }
+        if transient(kind, oversized) {
+            Some(PacketAction::Drop)
+        } else {
+            None
+        }
+    }
+}

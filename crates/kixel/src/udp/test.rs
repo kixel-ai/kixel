@@ -1,4 +1,17 @@
 use super::*;
+use crate::proxy::PROXY_DIAL_TIMEOUT;
+
+const UDP_SESSION_QUEUE: usize = 64;
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const UDP_MAX_PACKET: usize = 65_507;
+
+#[test]
+fn udp_budgets_match_the_socket_contract() {
+    assert_eq!(idle_timeout(), UDP_IDLE_TIMEOUT);
+    assert_eq!(max_packet(), UDP_MAX_PACKET);
+    assert!(fits_packet(UDP_MAX_PACKET));
+    assert!(!fits_packet(UDP_MAX_PACKET + 1));
+}
 
 #[tokio::test]
 async fn oversized_packets_are_dropped_before_flow_send() {
@@ -25,14 +38,9 @@ async fn oversized_packets_are_dropped_before_flow_send() {
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
     let client = socket.local_addr().expect("client address");
     let (_guards, mut warnings) = crate::test::UdpWarnings::collect();
-    let (_send, receive) = mpsc::channel(1);
-    let bridge = tokio::spawn(bridge_flow_socket(
-        dialed,
-        socket.clone(),
-        client,
-        receive,
-        Duration::from_secs(1),
-    ));
+    let mut sessions = Sessions::default();
+    let (_, receive) = sessions.dispatch(client, vec![]).unwrap();
+    let bridge = tokio::spawn(bridge_flow_socket(dialed, socket.clone(), client, receive));
     accepted
         .send(vec![0_u8; UDP_MAX_PACKET + 1])
         .expect("queue oversized packet");
@@ -81,19 +89,49 @@ async fn idle_flow_is_evicted_without_local_traffic() {
         .await
         .expect("accepted");
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind socket"));
-    let (_send, receive) = mpsc::channel(1);
+    let client = "127.0.0.1:1".parse().unwrap();
+    let mut sessions = Sessions::default();
+    let (_, receive) = sessions.dispatch(client, vec![]).unwrap();
     let start = Instant::now();
-    bridge_flow_socket(
-        dialed,
-        socket,
-        "127.0.0.1:1".parse().expect("client address"),
-        receive,
-        UDP_IDLE_TIMEOUT,
-    )
-    .await
-    .expect("idle flow closes cleanly");
+    bridge_flow_socket(dialed, socket, client, receive)
+        .await
+        .expect("idle flow closes cleanly");
     assert!(start.elapsed() >= UDP_IDLE_TIMEOUT);
+    let (first, _) = sessions.dispatch(client, vec![1]).unwrap();
+    assert_eq!(first, [1]);
     drop(accepted);
+}
+
+#[test]
+fn dispatch_wakes_only_the_current_worker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct WakeCount(AtomicUsize);
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let client = "127.0.0.1:1".parse().unwrap();
+    let mut sessions = Sessions::default();
+    let (_, mut worker) = sessions.dispatch(client, vec![1]).unwrap();
+    let stale = Arc::new(WakeCount::default());
+    let current = Arc::new(WakeCount::default());
+    assert!(worker.poll_recv(&stale.clone().into()).is_pending());
+    assert!(worker.poll_recv(&current.clone().into()).is_pending());
+    assert!(sessions.dispatch(client, vec![2]).is_none());
+    assert_eq!(stale.0.load(Ordering::Relaxed), 0);
+    assert_eq!(current.0.load(Ordering::Relaxed), 1);
+    assert_eq!(worker.poll_recv(Waker::noop()), Poll::Ready(vec![2]));
+
+    assert!(worker.poll_recv(&current.clone().into()).is_pending());
+    drop(worker);
+    let (_, mut replacement) = sessions.dispatch(client, vec![3]).unwrap();
+    assert!(sessions.dispatch(client, vec![4]).is_none());
+    assert_eq!(current.0.load(Ordering::Relaxed), 1);
+    assert_eq!(replacement.poll_recv(Waker::noop()), Poll::Ready(vec![4]));
 }
 
 #[tokio::test]
@@ -107,6 +145,11 @@ async fn sessions_reuse_every_slot_after_close_or_panic_and_keep_the_first_packe
     assert!(
         sessions
             .dispatch(client(UDP_MAX_SESSIONS), vec![2])
+            .is_none()
+    );
+    assert!(
+        sessions
+            .dispatch(client(UDP_MAX_SESSIONS - 1), vec![9])
             .is_none()
     );
     let rx = receivers.pop().unwrap();
@@ -133,12 +176,9 @@ async fn sessions_reuse_every_slot_after_close_or_panic_and_keep_the_first_packe
             .is_none()
     );
     for _ in 0..UDP_SESSION_QUEUE {
-        assert_eq!(replacement.try_recv().unwrap(), [4]);
+        assert_eq!(replacement.poll_recv(Waker::noop()), Poll::Ready(vec![4]));
     }
-    assert!(matches!(
-        replacement.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
+    assert!(replacement.poll_recv(Waker::noop()).is_pending());
     drop(receivers);
     assert_eq!(
         sessions
@@ -186,7 +226,7 @@ async fn target_never_revisits_a_refused_address_or_switches_after_a_reply() {
     let refused = || io::Error::from(io::ErrorKind::ConnectionRefused);
     assert!(matches!(
         target.on_error(refused()).await.unwrap(),
-        PacketAction::Retry
+        PacketAction::Retry(_)
     ));
     assert_eq!(target.socket.peer_addr().unwrap(), second);
     assert!(target.send(b"next").await.unwrap());
@@ -197,7 +237,7 @@ async fn target_never_revisits_a_refused_address_or_switches_after_a_reply() {
     let mut target = TargetSocket::connect([first, second].into_iter())
         .await
         .unwrap();
-    target.replied = true;
+    target.targets.reply();
     for kind in [
         io::ErrorKind::Interrupted,
         io::ErrorKind::WouldBlock,
@@ -271,5 +311,51 @@ async fn dual_stack_exhaustion_ends_flow_and_next_flow_replays_to_live_service()
         .unwrap();
         drop(flow);
         task.await.unwrap().unwrap();
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn packet_bound_and_protocol_match(
+        bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..8),
+        size in 0..=2*UDP_MAX_PACKET
+    ) {
+        proptest::prop_assert_eq!(kixel_proxy::fits_packet(size), size <= UDP_MAX_PACKET);
+        proptest::prop_assert_eq!(kixel_proxy::supports_udp(&bytes), bytes == b"udp");
+    }
+
+    #[test]
+    fn failover_follows_first_occurrences(
+        ip in proptest::num::u128::ANY,
+        peers in proptest::collection::vec((0..2u8,0..3u16,0..2u32,0..2u32), 0..128),
+        reply in 0..16usize,
+    ) {
+        use kixel_proxy::{PacketAction as Action, SocketError};
+        let addresses: Vec<_> = peers.into_iter().map(|(family, port, flow, scope)| {
+            if family == 0 {
+                SocketAddr::from(((ip as u32).to_be_bytes(), port))
+            } else {
+                std::net::SocketAddrV6::new(ip.into(), port, flow, scope).into()
+            }
+        }).collect();
+        let mut actual = Targets::new(addresses.iter().copied().map(encode).collect());
+        let mut seen = std::collections::HashSet::new();
+        let mut expected = addresses.into_iter().filter(|addr| seen.insert(*addr));
+        proptest::prop_assert_eq!(actual.next_target().map(decode), expected.next());
+        for i in 0..=reply {
+            proptest::prop_assert!(actual.awaiting_reply());
+            let kind = if i % 2 == 0 {SocketError::Refused} else {SocketError::Reset};
+            let action = actual.packet_error(kind, false).unwrap();
+            match expected.next() {
+                Some(addr) => proptest::prop_assert_eq!(action, Action::Retry(encode(addr))),
+                None => proptest::prop_assert_eq!(action, Action::End),
+            }
+        }
+        actual.reply();
+        proptest::prop_assert!(!actual.awaiting_reply());
+        for kind in [SocketError::Refused, SocketError::Reset] {
+            proptest::prop_assert_eq!(actual.packet_error(kind, false), Some(Action::Drop));
+        }
+        proptest::prop_assert_eq!(actual.next_target().map(decode), expected.next());
     }
 }

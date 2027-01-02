@@ -1295,6 +1295,7 @@ dependencies = [
  "kio",
  "kixel-net",
  "kixel_hash",
+ "kixel_proxy",
  "libc",
  "moq-auth",
  "moq-crypto",
@@ -1354,6 +1355,10 @@ dependencies = [
 
 [[package]]
 name = "kixel_hash"
+version = "0.0.0"
+
+[[package]]
+name = "kixel_proxy"
 version = "0.0.0"
 
 [[package]]
