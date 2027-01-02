@@ -1,0 +1,18 @@
+//! Enrollment and generation lifecycle decisions.
+
+/// Renewal is due at half-life, on trust-root change, or after an IP roam.
+pub fn renewal_due(now: u64, deadline: u64, ca_changed: bool, ip_changed: bool) -> bool {
+    ca_changed || ip_changed || now >= deadline
+}
+
+/// A generation change enters drain when the tunnel switch changes. A pending
+/// drain hands off only after the old generation has been withdrawn.
+pub fn generation_change(kixel_changed: bool, draining: bool) -> u8 {
+    if draining {
+        3
+    } else if kixel_changed {
+        2
+    } else {
+        1
+    }
+}

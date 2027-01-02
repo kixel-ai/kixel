@@ -28,8 +28,12 @@ pub(super) fn path(root: &str, id: &str) -> Result<Path> {
     let node = Path::new(".kixel/node")?.join(&Path::new(id)?)?;
     let path = Path::new(root)?.join(&node)?;
     ensure!(
-        !path.as_str().contains(|c: char| c == '*' || c.is_control())
-            && !path.parts().any(|part| matches!(part, "." | "..")),
+        path.parts()
+            .all(|part| kixel_control::valid_component(part.as_bytes())),
+        "uplink root and node id cannot name a report"
+    );
+    ensure!(
+        !path.as_str().contains(|c: char| c == '*' || c.is_control()),
         "uplink root and node id cannot name a report"
     );
     Ok(path)

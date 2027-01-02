@@ -27,9 +27,9 @@ pub(super) fn private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, ..] = ip.octets();
-            kixel_hash::is_private_ipv4(a, b)
+            kixel_control::is_private_ipv4(a, b)
         }
-        IpAddr::V6(ip) => kixel_hash::is_private_ipv6(ip.octets()[0]),
+        IpAddr::V6(ip) => kixel_control::is_private_ipv6(ip.octets()[0]),
     }
 }
 

@@ -1,0 +1,10 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.kixel_control.specs use Bounded
+from RattleGenerated.Prelude use ℕ
+
+pub line-bound : (n : ℕ) → Bounded n → Bounded n
+line-bound n h = h
+
+pub ruleset default_tactic = (auto, line-bound)

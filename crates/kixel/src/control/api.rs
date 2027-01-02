@@ -44,6 +44,10 @@ impl Api {
                 && base.fragment().is_none(),
             "--control cannot carry credentials, a query or a fragment"
         );
+        ensure!(
+            kixel_control::valid_control_path(base.path().as_bytes()),
+            "--control must end in /v1/projects/<project>/sites/<site>/nodes/<node>"
+        );
         let parts: Vec<_> = base
             .path_segments()
             .context("missing control URL path")?
@@ -57,7 +61,8 @@ impl Api {
         );
         let id = node.to_string();
         ensure!(
-            !token.is_empty() && header::HeaderValue::from_str(&token).is_ok(),
+            kixel_control::valid_token(token.as_bytes())
+                && header::HeaderValue::from_str(&token).is_ok(),
             "invalid control token"
         );
         let http = Client::builder()
@@ -146,16 +151,7 @@ pub(super) enum Phase {
 
 impl Phase {
     fn retry_status(self, status: StatusCode) -> bool {
-        match self {
-            Self::Startup => {
-                status.is_server_error()
-                    || matches!(
-                        status,
-                        StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
-                    )
-            }
-            Self::Running => !matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
-        }
+        kixel_control::retry_status(matches!(self, Self::Startup), status.as_u16())
     }
 
     pub fn retry(
@@ -207,10 +203,10 @@ impl Event {
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
         let value = value.strip_prefix(' ').unwrap_or(value);
         match field {
-            "event" => self.snapshot = value == "snapshot",
+            "event" => self.snapshot = kixel_control::line_kind(line.as_bytes()) == 1,
             "data" => {
                 ensure!(
-                    self.data.len() + value.len() < MAX_DOCUMENT,
+                    kixel_control::data_fits(self.data.len(), value.len() + 1),
                     "oversize snapshot"
                 );
                 self.data.push_str(value);
@@ -246,7 +242,7 @@ impl Stream {
             }
             self.buffer.drain(..consumed);
             scanned = self.buffer.len();
-            ensure!(scanned <= MAX_DOCUMENT, "oversize SSE line");
+            ensure!(kixel_control::line_fits(scanned), "oversize SSE line");
             let Some(chunk) = self.response.chunk().await? else {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             };
@@ -317,9 +313,13 @@ impl Feed {
 
 // Use the same initial delay, growth and cap as the node's MoQ dials.
 pub(super) fn backoff(previous: Option<Duration>) -> Duration {
-    let policy = moq_net::reconnect::Backoff::default();
-    previous.map_or(policy.initial, |last| {
-        last.saturating_mul(policy.multiplier)
-            .min(policy.max.unwrap_or(Duration::MAX))
-    })
+    let millis = match previous {
+        None => kixel_control::backoff_millis(0),
+        Some(last) if last.is_zero() => 0,
+        Some(last) => {
+            let millis = u64::try_from(last.as_millis()).unwrap_or(u64::MAX);
+            kixel_control::backoff_millis(millis)
+        }
+    };
+    Duration::from_millis(millis)
 }

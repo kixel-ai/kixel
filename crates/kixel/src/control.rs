@@ -238,17 +238,22 @@ async fn renew(
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                () = &mut timer => break,
+                () = &mut timer, if kixel_control::renewal_due(1, 1, false, false) => break,
                 _ = poll.tick(), if state.bind.ip().is_unspecified() => {
                     match state.advertised() {
-                        Ok(ip) if ip != installed.ip => break,
+                        Ok(ip) if kixel_control::renewal_due(1, 2, false, ip != installed.ip) => break,
                         Ok(_) => (),
                         Err(error) => tracing::warn!(%error, "keeping current mesh identity during LAN change"),
                     }
                 }
                 changed = roots.changed() => {
                     changed?;
-                    if installed.identity.verify(&state.key, installed.ip, &roots.borrow_and_update()).is_err() {
+                    let ca_changed = installed.identity.verify(
+                        &state.key,
+                        installed.ip,
+                        &roots.borrow_and_update(),
+                    ).is_err();
+                    if kixel_control::renewal_due(0, 1, ca_changed, false) {
                         break;
                     }
                 }
@@ -341,7 +346,9 @@ async fn serve(
                 if *roots.borrow() != incoming.mesh_ca {
                     roots.send_replace(incoming.mesh_ca.clone());
                 }
-                if rebuild.is_some() || incoming.kixel != enabled {
+                let transition =
+                    kixel_control::generation_change(incoming.kixel != enabled, rebuild.is_some());
+                if transition != 1 {
                     state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
                     node.policy.replace(next_plan.draining_rules());
                     if rebuild.is_none() {

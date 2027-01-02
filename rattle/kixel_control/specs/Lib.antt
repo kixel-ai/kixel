@@ -1,0 +1,4 @@
+from RattleGenerated.Prelude use List, [], ℕ, ◌∷◌, ◌≤◌
+
+abbrev pub Bounded : ℕ → Type 0
+Bounded n = n ≤ 2097152

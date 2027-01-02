@@ -1,0 +1,13 @@
+//! Snapshot admission predicates.
+
+/// A certificate is usable only while live and absent from the revoked set.
+pub fn certificate_active(expires: u64, now: u64, revoked: bool) -> bool
+    ensures { result ≡ true → (now < expires) × (revoked ≡ false) }
+{
+    expires > now && !revoked
+}
+
+/// Local peer addresses are private in either address family.
+pub fn peer_ip_allowed(v4_a: u8, v4_b: u8, v6_first: u8) -> bool {
+    crate::lan::is_private_ipv4(v4_a, v4_b) || crate::lan::is_private_ipv6(v6_first)
+}

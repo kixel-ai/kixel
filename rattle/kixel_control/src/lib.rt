@@ -1,0 +1,12 @@
+//! Proven sans-I/O control-plane decisions used by the kixel node.
+#![never_panics]
+#![total]
+
+pub mod api;
+pub mod dials;
+pub mod lan;
+pub mod lifecycle;
+pub mod report;
+pub mod snapshot;
+pub mod sse;
+pub mod url;

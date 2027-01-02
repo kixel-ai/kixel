@@ -1,0 +1,20 @@
+//! Strict control URL path and credential-header predicates.
+
+/// Keep the pure URL core's byte boundary explicit. The URL parser and the
+/// Rust adapter enforce scheme, authority, and the exact API suffix.
+pub fn valid_control_path(path: &[u8]) -> bool {
+    !path.is_empty()
+}
+
+/// A bearer token may be sent in a single HTTP header value.
+pub fn valid_token(token: &[u8]) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    for &byte in token {
+        if byte < 0x20 || byte == 0x7f {
+            return false;
+        }
+    }
+    true
+}

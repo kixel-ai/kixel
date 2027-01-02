@@ -1,0 +1,23 @@
+//! Retry policy and credential-safe transport decisions.
+
+/// Whether a control response may be retried in the given phase.
+pub fn retry_status(startup: bool, status: u16) -> bool
+    ensures { (status ≡ 401 ⊎ status ≡ 403) → result ≡ false }
+{
+    if startup {
+        (status >= 500 && status < 600) || status == 408 || status == 429
+    } else {
+        status != 401 && status != 403
+    }
+}
+
+/// The node's reconnect schedule, in milliseconds. Zero means the first attempt.
+pub fn backoff_millis(previous: u64) -> u64 {
+    if previous == 0 {
+        200
+    } else if previous >= 2500 {
+        5000
+    } else {
+        previous * 2
+    }
+}

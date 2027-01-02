@@ -184,7 +184,11 @@ impl Snapshot {
                 let expires = Wall::UNIX_EPOCH
                     .checked_add(Duration::from_secs(cert.expires))
                     .context("invalid certificate deadline")?;
-                if expires > now && !revoked.contains(&hash) {
+                if kixel_control::certificate_active(
+                    cert.expires,
+                    now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
+                    revoked.contains(&hash),
+                ) {
                     ensure!(
                         deadlines.insert(hash.clone(), expires).is_none(),
                         "ambiguous peer certificate"
@@ -270,7 +274,7 @@ impl Dials {
             let url = url::Url::parse(target.url())?;
             let key = url.as_str().trim_end_matches('/');
             let mut old = self.0.remove(key);
-            let allowed: BTreeMap<_, _> = target
+            let mut allowed: BTreeMap<_, _> = target
                 .fingerprints()
                 .unwrap_or_default()
                 .iter()
@@ -294,6 +298,25 @@ impl Dials {
                     )
                 })
                 .collect();
+            if id.is_some() {
+                let eligible: BTreeSet<_> = allowed
+                    .iter()
+                    .filter(|(hash, pin)| {
+                        kixel_control::pin_allowed(
+                            true,
+                            pin.expires
+                                .saturating_duration_since(Wall::UNIX_EPOCH)
+                                .as_secs(),
+                            now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
+                            rules.revoked.contains(*hash),
+                            !pin.authorities.is_disjoint(&rules.revoked),
+                        )
+                    })
+                    .map(|(hash, _)| hash.clone())
+                    .collect();
+                target = target.with_fingerprints(&eligible);
+                allowed.retain(|hash, _| eligible.contains(hash));
+            }
             let mut sessions = BTreeMap::new();
             if id.is_some()
                 && let Some(previous) = old.as_mut().filter(|entry| entry.id == id)
@@ -310,12 +333,30 @@ impl Dials {
                     // expiry alone preserves the session, never a new TLS dial.
                     candidates.retain(|hash, pin| {
                         if let Some(current) = allowed.get(hash) {
+                            if !kixel_control::pin_allowed(
+                                true,
+                                current
+                                    .expires
+                                    .saturating_duration_since(Wall::UNIX_EPOCH)
+                                    .as_secs(),
+                                now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
+                                rules.revoked.contains(hash),
+                                !current.authorities.is_disjoint(&rules.revoked),
+                            ) {
+                                return false;
+                            }
                             *pin = current.clone();
                             return true;
                         }
-                        pin.expires <= now
-                            && !rules.revoked.contains(hash)
-                            && pin.authorities.is_disjoint(&rules.revoked)
+                        kixel_control::pin_allowed(
+                            false,
+                            pin.expires
+                                .saturating_duration_since(Wall::UNIX_EPOCH)
+                                .as_secs(),
+                            now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
+                            rules.revoked.contains(hash),
+                            !pin.authorities.is_disjoint(&rules.revoked),
+                        )
                     });
                     pins.extend(candidates.keys().cloned());
                     sessions.insert(owner, candidates);

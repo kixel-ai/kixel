@@ -1,0 +1,20 @@
+//! Session-pin retention predicates.
+
+/// A retained pin must be listed, or be a naturally expired pin from a live
+/// session. Revoked leaves and issuers always win over session retention.
+pub fn pin_allowed(
+    listed: bool,
+    expires: u64,
+    now: u64,
+    leaf_revoked: bool,
+    issuer_intersects_revoked: bool,
+) -> bool
+    ensures {
+        (leaf_revoked ≡ true ⊎ issuer_intersects_revoked ≡ true) → result ≡ false
+    }
+{
+    if leaf_revoked || issuer_intersects_revoked {
+        return false;
+    }
+    listed || expires <= now
+}

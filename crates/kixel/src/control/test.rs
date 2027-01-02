@@ -30,6 +30,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+mod core;
 mod reports;
 mod roam;
 

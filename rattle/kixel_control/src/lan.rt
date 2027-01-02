@@ -1,0 +1,33 @@
+//! Address-family and candidate decisions for control-plane advertisements.
+
+/// RFC 1918 and RFC 6598 private IPv4 ranges.
+pub fn is_private_ipv4(a: u8, b: u8) -> bool {
+    a == 10
+        || (a == 172 && b >= 16 && b < 32)
+        || (a == 192 && b == 168)
+        || (a == 100 && b >= 64 && b < 128)
+}
+
+/// IPv6 unique-local addresses. Mapped IPv4 remains in the IPv6 domain.
+pub fn is_private_ipv6(first: u8) -> bool {
+    first == 0xfc || first == 0xfd
+}
+
+/// Select a route-probe result when it is in the filtered candidate set.
+/// Otherwise accept one deterministic candidate and reject ambiguity with 0.
+pub fn select_candidate(candidates: &[u8], route: u8) -> u8 {
+    for &candidate in candidates {
+        if candidate == route {
+            return candidate;
+        }
+    }
+    let Some(&first) = candidates.first() else {
+        return 0
+    };
+    for &candidate in candidates {
+        if candidate != first {
+            return 0;
+        }
+    }
+    first
+}

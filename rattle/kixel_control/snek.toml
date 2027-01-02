@@ -1,0 +1,20 @@
+[rs]
+exports = [
+    "kixel_control::api::retry_status",
+    "kixel_control::api::backoff_millis",
+    "kixel_control::lan::is_private_ipv4",
+    "kixel_control::lan::is_private_ipv6",
+    "kixel_control::lan::select_candidate",
+    "kixel_control::report::valid_component",
+    "kixel_control::snapshot::certificate_active",
+    "kixel_control::snapshot::peer_ip_allowed",
+    "kixel_control::dials::pin_allowed",
+    "kixel_control::lifecycle::renewal_due",
+    "kixel_control::lifecycle::generation_change",
+    "kixel_control::sse::line_kind",
+    "kixel_control::sse::data_fits",
+    "kixel_control::sse::line_fits",
+    "kixel_control::url::valid_control_path",
+    "kixel_control::url::valid_token",
+]
+no-interp-reason = "The node tests the typed exports against the existing control implementation and independent hostile-input cases."

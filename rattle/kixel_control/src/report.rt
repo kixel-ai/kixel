@@ -1,0 +1,17 @@
+//! Report-path component validation.
+
+/// A report component must not contain wildcard, control, or dot segments.
+pub fn valid_component(value: &[u8]) -> bool {
+    if value.is_empty()
+        || (value.len() == 1 && value[0] == b'.')
+        || (value.len() == 2 && value[0] == b'.' && value[1] == b'.')
+    {
+        return false;
+    }
+    for &byte in value {
+        if byte == b'*' || byte < 0x20 || byte == 0x7f {
+            return false;
+        }
+    }
+    true
+}
