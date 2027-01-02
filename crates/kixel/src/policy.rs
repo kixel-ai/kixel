@@ -154,7 +154,7 @@ impl Policy {
                     .collect(),
                 tls.expires.map(nanos),
             )
-            .map_err(refused)?;
+            .map_err(policy_refusal)?;
             let mut gone = Vec::new();
             state.active.retain(|id, handle| {
                 if handle.live() {
@@ -173,7 +173,7 @@ impl Policy {
                 request.token.is_some(),
                 fields,
             )
-            .map_err(refused)?;
+            .map_err(policy_refusal)?;
             let grant =
                 grant(decision).inspect_err(|_| engine::release(&mut state.engine, vec![id]))?;
             let (producer, consumer) = Producer::new(grant.clone());
@@ -189,7 +189,7 @@ impl Policy {
                 .map(|token| (token.kind, token.value.clone())),
             engine::query_jwts(fields),
         )
-        .map_err(refused)?;
+        .map_err(policy_refusal)?;
         let claims = state
             .keys
             .verify(&token)
@@ -199,7 +199,7 @@ impl Policy {
             verified(&claims),
             &moq_auth::path::normalize(&request.path),
         )
-        .map_err(refused)?;
+        .map_err(policy_refusal)?;
         Ok(Consumer::fixed(grant(decision)?))
     }
 }
@@ -274,7 +274,7 @@ fn grant(decision: engine::Grant) -> Result<moq_auth::Grant, Error> {
     let prefixes = |paths: Vec<String>| -> Result<moq_auth::Prefixes, Error> {
         paths
             .into_iter()
-            .map(|path| path.parse().map_err(|_| refused(Refusal::Path)))
+            .map(|path| path.parse().map_err(|_| policy_refusal(Refusal::Path)))
             .collect()
     };
     let rate = |value: u64| moq_auth::Rate::from_bps(value).map_err(|_| refused("invalid rate"));
@@ -299,8 +299,28 @@ fn form_fields(query: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
-fn refused(reason: impl std::fmt::Debug) -> Error {
-    tracing::warn!(?reason, "admission refused");
+fn policy_refusal(reason: Refusal) -> Error {
+    refused(match reason {
+        Refusal::MixedCredentials => "peer certificate cannot be combined with client credentials",
+        Refusal::InvalidLeaf => "peer certificate fingerprint is invalid",
+        Refusal::InvalidChain => "peer certificate chain contains an invalid hash",
+        Refusal::WrongLeaf => "peer certificate chain does not start with its leaf",
+        Refusal::Revoked => "peer certificate is revoked",
+        Refusal::UnknownPeer => "peer certificate is not configured",
+        Refusal::Exhausted => "peer lease IDs exhausted",
+        Refusal::NoKeys => "client JWT authentication is not configured",
+        Refusal::Duplicate => "client query carries multiple JWTs",
+        Refusal::WrongKind => "client credential is not a JWT",
+        Refusal::InvalidUtf8 => "client JWT is not UTF-8",
+        Refusal::MissingAttached => "attached client JWT is required",
+        Refusal::Mismatch => "client JWT differs between setup and query",
+        Refusal::Missing => "client JWT is required",
+        Refusal::Path => "client JWT does not cover this path",
+    })
+}
+
+fn refused(message: &str) -> Error {
+    tracing::warn!(%message, "admission refused");
     Error::Refused(Default::default())
 }
 
