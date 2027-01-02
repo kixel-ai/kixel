@@ -15,10 +15,10 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     fs,
-    net::{SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
 };
 use time::OffsetDateTime;
@@ -50,7 +50,43 @@ fn address() -> SocketAddr {
         .into_iter()
         .find(|ip| ip.is_ipv4() && identity::private(*ip))
         .expect("test needs a private LAN interface");
-    UdpSocket::bind((ip, 0)).unwrap().local_addr().unwrap()
+    unused(ip)
+}
+
+// An address whose port the node can bind later, or a test again after the node
+// has released it. A port the kernel picked could go to any other socket in
+// between, so these come from below the ranges kernels pick from (32768 up on
+// Linux, 49152 up on macOS). Test runs side by side take them from different
+// blocks: each process holds its block's first port until it exits.
+fn unused(ip: IpAddr) -> SocketAddr {
+    const BLOCK: u16 = 200;
+    static PORTS: LazyLock<(UdpSocket, AtomicU16)> = LazyLock::new(|| {
+        let guard = (10_000..30_000)
+            .step_by(BLOCK.into())
+            .find_map(|port| probe(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port)))
+            .expect("every block of test ports is taken");
+        let first = guard.local_addr().unwrap().port();
+        (guard, AtomicU16::new(first + 1))
+    });
+    let (guard, next) = &*PORTS;
+    let end = guard.local_addr().unwrap().port() + BLOCK;
+    loop {
+        let addr = SocketAddr::new(ip, next.fetch_add(1, Ordering::Relaxed));
+        assert!(addr.port() < end, "the block of test ports is used up");
+        if probe(addr).is_some() {
+            return addr;
+        }
+    }
+}
+
+// Binds the address, unless something else holds its port.
+fn probe(addr: SocketAddr) -> Option<UdpSocket> {
+    let bound = std::net::TcpListener::bind(addr).and_then(|_| UdpSocket::bind(addr));
+    match bound {
+        Ok(socket) => Some(socket),
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+        Err(error) => panic!("probe {addr}: {error}"),
+    }
 }
 
 struct Mesh {
@@ -320,7 +356,7 @@ impl Panel {
         control.detector = self.detector.clone();
         let (tx, rx) = mpsc::unbounded_channel();
         control.api.observed = Some(tx);
-        let config = cli.resolve().unwrap();
+        let config = crate::test::resolve(cli);
         (tokio::task::spawn_local(control.run(config)), rx)
     }
 
@@ -701,7 +737,7 @@ impl Panel {
             )],
             ..Default::default()
         });
-        let config = cli.resolve().unwrap();
+        let config = crate::test::resolve(cli);
         let mut relay = moq_relay::Relay::load(config.relay).await.unwrap();
         let addr = relay.cluster_addr().unwrap();
         let trigger = relay.shutdown_trigger().clone();
@@ -775,7 +811,7 @@ async fn pins() {
         if revoke {
             cli.revoked_certs.insert(good.into());
         }
-        let config = cli.resolve().unwrap();
+        let config = crate::test::resolve(cli);
         let mut relay = moq_relay::Relay::load(config.relay).await.unwrap();
         let mut peers = relay.cluster().peers();
         let trigger = relay.shutdown_trigger().clone();
@@ -1630,18 +1666,19 @@ async fn toggle() {
         assert!(err.to_string().contains("kixel: false"), "{err}");
     }
     panel.snapshot["kixel"] = json!(true);
+    // Bound again below once the node has released them.
+    let bound = [(); 2].map(|()| unused(Ipv4Addr::LOCALHOST.into()));
     let mut node = panel
         .start(&[
             "--expose",
             "echo=127.0.0.1:8000",
             "--dial",
-            "127.0.0.1:0=tcp",
+            &format!("{}=tcp", bound[0]),
             "--dial",
-            "udp://127.0.0.1:0=udp",
+            &format!("udp://{}=udp", bound[1]),
         ])
         .await;
-    let bound = node.live.bound.clone();
-    assert_eq!(bound.len(), 2);
+    assert_eq!(node.live.bound, bound);
     assert!(TcpListener::bind(bound[0]).await.is_err());
     assert!(UdpSocket::bind(bound[1]).is_err());
     for enabled in [false, true] {

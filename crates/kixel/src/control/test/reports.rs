@@ -408,7 +408,7 @@ async fn static_nodes_collect_and_publish_no_stats() {
         .run_until(async {
             let panel = Panel::new(Mesh::new(), "edge", false).await;
             panel.start(&[]).await.stop().await;
-            let config = panel.static_cli("leaf.pem").resolve().unwrap();
+            let config = crate::test::resolve(panel.static_cli("leaf.pem"));
             let relay = moq_relay::Relay::load(config.relay).await.unwrap();
             assert!(!relay.cluster().stats.is_enabled());
             let origin = relay.cluster().origin.clone();

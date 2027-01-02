@@ -22,8 +22,8 @@ changing the `services.kixel` NixOS module schema.
 1. **Rewrite `kixel-test-client` in native Rattle (`rattle/kixel_test_client/`):**
    - Port `prepare PUBLIC.JWK TOKEN.JWT` (EdDSA JWK generation + scoped MoQ JWT
      signing via `kixel_tls_rind` / `moq_auth`).
-   - Port `run [CA_CERT] TOKEN.JWT` (MoQ QUIC+TLS client trusting the VM test
-     CA cert, matching PR #41 / [nix-and-test-hardening.md](/quest/m1/nix-and-test-hardening.md),
+   - Port `run TOKEN.JWT CA.PEM` (MoQ QUIC+TLS client trusting the VM test
+     CA cert, matching [kixel-ai/kixel#41](https://github.com/kixel-ai/kixel/pull/41),
      publishing and subscribing a verified group/frame).
    - Port `control ADDR TOKEN PUBLIC.JWK` (minimal native-Rattle HTTP/1.1
      server with Bearer middleware, `POST .../csr` signed via `kixel_tls_rind`,

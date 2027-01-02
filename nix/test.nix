@@ -14,6 +14,18 @@ let
       install -Dm755 "$(find target -type f -path '*/release/kixel-test-client' -perm -0100 | head -n 1)" $out/bin/kixel-test-client
     '';
   };
+
+  # A CA and the server certificate it signs, which is no CA itself: rustls
+  # refuses a CA certificate as a server's own. The client trusts only the CA.
+  # `other-ca.pem` signed nothing.
+  issueCertificates = ''
+    for ca in ["kixel-ca", "other-ca"]:
+        machine.succeed(f"openssl req -x509 -newkey rsa:2048 -nodes -keyout /root/{ca}.key -out /etc/{ca}.pem -subj /CN={ca} -days 1 -addext basicConstraints=critical,CA:TRUE")
+    machine.succeed("openssl req -newkey rsa:2048 -nodes -keyout /etc/kixel-key.pem -out /root/kixel.csr -subj /CN=localhost")
+    machine.succeed("printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n' > /root/kixel.ext")
+    machine.succeed("openssl x509 -req -in /root/kixel.csr -CA /etc/kixel-ca.pem -CAkey /root/kixel-ca.key -out /etc/kixel-cert.pem -days 1 -extfile /root/kixel.ext")
+    machine.succeed("chown kixel:kixel /etc/kixel-key.pem /etc/kixel-cert.pem && chmod 0640 /etc/kixel-key.pem /etc/kixel-cert.pem")
+  '';
 in
 
 {
@@ -35,16 +47,14 @@ in
         environment.etc."kixel-test.toml".text = ''
           auth_key = "/etc/kixel-public.jwk"
 
+          # Both addresses of localhost, so a client hears its refusal from each
+          # of them instead of waiting one out.
           [listen]
-          bind = "127.0.0.1:4443"
+          bind = "[::]:4443"
 
           [listen.tls]
           cert = "/etc/kixel-cert.pem"
           key = "/etc/kixel-key.pem"
-
-          [listen.tcp]
-          bind = "127.0.0.1:4444"
-          tls = false
         '';
 
         environment.systemPackages = [ pkgs.iproute2 pkgs.openssl testClient ];
@@ -53,15 +63,16 @@ in
 
     testScript = ''
       start_all()
-      machine.succeed("openssl req -x509 -newkey rsa:2048 -nodes -keyout /etc/kixel-key.pem -out /etc/kixel-cert.pem -subj /CN=localhost -days 1")
-      machine.succeed("chown kixel:kixel /etc/kixel-key.pem /etc/kixel-cert.pem && chmod 0640 /etc/kixel-key.pem /etc/kixel-cert.pem")
+      ${issueCertificates}
       machine.succeed("kixel-test-client prepare /etc/kixel-public.jwk /etc/kixel-token.jwt")
       machine.succeed("chown kixel:kixel /etc/kixel-public.jwk /etc/kixel-token.jwt && chmod 0640 /etc/kixel-public.jwk /etc/kixel-token.jwt")
       machine.systemctl("start kixel.service")
       machine.wait_for_unit("kixel.service")
-      machine.wait_for_open_port(4444)
-      machine.succeed("ss -H -lun 'sport = :4443' | grep -q .")
-      machine.succeed("kixel-test-client run /etc/kixel-token.jwt")
+      machine.wait_until_succeeds("ss -H -lun 'sport = :4443' | grep -q .")
+      machine.succeed("kixel-test-client run /etc/kixel-token.jwt /etc/kixel-ca.pem")
+      # The same node and token are refused by a client that trusts another CA.
+      refusal = machine.fail("kixel-test-client run /etc/kixel-token.jwt /etc/other-ca.pem 2>&1")
+      assert "UnknownIssuer" in refusal, refusal
       machine.succeed("systemctl is-active --quiet kixel.service")
     '';
   };
@@ -83,8 +94,6 @@ in
               bind = "127.0.0.1:4443";
               tls.cert = "/etc/kixel-cert.pem";
               tls.key = "/etc/kixel-key.pem";
-              tcp.bind = "127.0.0.1:4444";
-              tcp.tls = false;
             };
           };
           # The escape must survive systemd's specifier expansion.
@@ -116,10 +125,9 @@ in
           absent("/tmp/seen")
 
       def check_running():
-          machine.wait_for_open_port(4444)
-          machine.succeed("ss -H -lun 'sport = :4443' | grep -q .")
+          machine.wait_until_succeeds("ss -H -lun 'sport = :4443' | grep -q .")
           machine.succeed("ss -H -lun4 'src 0.0.0.0:4445' | grep -q .")
-          machine.succeed("kixel-test-client run /etc/kixel-token.jwt")
+          machine.succeed("kixel-test-client run /etc/kixel-token.jwt /etc/kixel-ca.pem")
           machine.succeed("systemctl is-active --quiet kixel.service")
           pid = machine.succeed("systemctl show -P MainPID kixel.service").strip()
           machine.succeed(f"tr '\\0' ' ' < /proc/{pid}/cmdline | grep -qF -- '--control-token-file /run/credentials/kixel.service/control-token'")
@@ -128,8 +136,7 @@ in
           return pid
 
       start_all()
-      machine.succeed("openssl req -x509 -newkey rsa:2048 -nodes -keyout /etc/kixel-key.pem -out /etc/kixel-cert.pem -subj /CN=localhost -days 1")
-      machine.succeed("chown kixel:kixel /etc/kixel-key.pem /etc/kixel-cert.pem && chmod 0640 /etc/kixel-key.pem /etc/kixel-cert.pem")
+      ${issueCertificates}
       machine.succeed("kixel-test-client prepare /etc/kixel-public.jwk /etc/kixel-token.jwt")
 
       # Generated here so the token exists in no derivation, and never echoed.
@@ -174,14 +181,19 @@ in
           assert machine.succeed(f"sha256sum {state[0]}/key.pem") == key
 
       with subtest("a refused token stops startup despite the cache"):
+          # A node that reached the new mock would cache its new CA, and then
+          # have no usable cache to start from.
+          machine.succeed("systemctl stop kixel.service")
           machine.succeed("systemctl start mock-control.service")
           machine.wait_for_open_port(8080)
           machine.succeed("umask 377 && openssl rand -hex 32 > /run/secrets/next && mv -f /run/secrets/next /run/secrets/control-token")
           machine.succeed("cat /run/secrets/control-token >> /root/tokens && test \"$(sort -u /root/tokens | wc -l)\" = 2")
-          machine.succeed("systemctl restart kixel.service")
-          machine.wait_until_succeeds("journalctl -u kixel.service | grep -q 'refused with HTTP 401'")
+          machine.succeed("systemctl start kixel.service")
+          # Printed as the node exits. Both waits come before the stop below,
+          # which would end a node that kept running.
+          machine.wait_until_succeeds("journalctl -u kixel.service | grep -q 'Error: control sync refused with HTTP 401'")
+          machine.wait_until_succeeds("sockets=$(ss -H -lun 'sport = :4443') && test -z \"$sockets\"")
           machine.succeed("systemctl stop kixel.service")
-          machine.wait_for_closed_port(4444)
           check_secrets()
     '';
   };
