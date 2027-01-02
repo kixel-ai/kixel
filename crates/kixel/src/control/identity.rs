@@ -113,6 +113,7 @@ pub(super) struct State {
     dir: PathBuf,
     _lock: File,
     pub key: KeyPair,
+    pub reload: moq_tokio::tls::ReloadTrigger,
     pub bind: SocketAddr,
     pub detector: std::sync::Arc<dyn lan::Detector>,
 }
@@ -163,6 +164,7 @@ impl State {
         Ok(Self {
             dir,
             _lock: lock,
+            reload: Default::default(),
             key,
             bind,
             detector,
@@ -206,6 +208,7 @@ impl State {
         let name = self.stage(identity)?;
         let pem = identity.cert_pem.as_bytes();
         self.write("leaf.pem", pem)?;
+        self.reload.reload();
         // A crash before cleanup merely leaves an unreferenced generation.
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;

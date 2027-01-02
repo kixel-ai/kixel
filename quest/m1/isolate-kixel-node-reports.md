@@ -47,10 +47,9 @@ Implementation guidance:
      only defers visibility until `Route::announce()`, `.`-prefixed paths only
      suppress `announced()` discovery (`origin::Consumer::discovery(false)`),
      top-level `origin::Consumer::exclude(".kixel")` misses non-empty uplink
-     roots (`project/.kixel/node/edge`), and outbound dialed peers bypass
-     `policy.rs` completely (scoped by `PeerScope::granted` in
-     `moq-relay/src/cluster/dial.rs:907-913` where absent `export` offers the
-     whole origin with hidden routes on).
+     roots (`project/.kixel/node/edge`). Dialed peers bypass inbound admission.
+     `policy::peer_export` already filters explicit reserved paths, but
+     `PeerScope::granted` still exports hidden routes under wildcard scopes.
    - **Client JWTs (`policy.rs`):** for every client JWT whose `subscribe`
      carries no explicit hidden prefix, set a **constant
      `Grant::subscribe.exclude_hidden = [""]`** (never derived per subscribe

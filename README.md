@@ -55,6 +55,13 @@ The node strips explicit subscribe prefixes containing a `.kixel` segment
 from client JWTs and mTLS peer grants. A reserved root clears all subscriptions.
 Wildcard clients and mTLS peers can still read these reports.
 
+Revocation overrides the mesh CA bundle. A peer link that might have used a
+revoked issuer must reconnect, which can reset its tunnels. When the last
+trusted CA disappears the node drains and restarts the relay without mesh
+peering or uplinks, including uplinks with public certificates. Restoring
+trust restarts the relay again. Both transitions interrupt public sessions
+and local proxies. Offline startup requires a leaf trusted by the snapshot.
+
 Keep `$XDG_STATE_HOME/kixel` (by default `~/.local/state/kixel`) on private,
 persistent storage. Each control URL has its own directory with the private
 key, certificate and last validated policy, including upstream credentials and

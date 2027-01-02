@@ -2049,6 +2049,97 @@ async fn snapshot_plan_carries_now_for_dials_apply_and_handles_clock_rollback() 
 }
 
 #[tokio::test]
+async fn pending_handshake_keeps_the_retired_issuer_until_revocation() {
+    tokio::task::LocalSet::new().run_until(async {
+        let old = Mesh::direct();
+        let new = Mesh::direct();
+        let mut server = Panel::new(old.clone(), "server", false).await;
+        let mut client = Panel::new(old.clone(), "client", false).await;
+        let dialing = client.start(&[]).await;
+        let client_leaf = client.certificate().await;
+        server.snapshot["peers"] = json!([client.peer(&client_leaf)]);
+        let serving = server.start(&[]).await;
+        let leaf = server.certificate().await;
+        let expires = Wall::from_unix_secs(leaf["expires"].as_u64().unwrap());
+        let mut data = client.snapshot.clone();
+        data["peers"] = json!([server.peer(&leaf)]);
+        let plan = |data: &Value, now| {
+            serde_json::from_value::<Snapshot>(data.clone()).unwrap().plan_at("client", now).unwrap()
+        };
+        let cluster = &dialing.live.cluster;
+        let mut dials = Dials::default();
+        let before = Wall::now();
+        // Apply both plans on this executor turn, before the relay can
+        // report a session. Its dial TLS still uses the first plan's roots.
+        dials.apply(cluster, plan(&data, before)).await.unwrap();
+        assert!(cluster.peers().snapshot().peers.iter().all(|p| p.connections.is_empty()));
+        data["mesh_ca"] = json!(new.root);
+        dials.apply(cluster, plan(&data, before)).await.unwrap();
+        let ids = dialing.links(1).await;
+        data["peers"][0]["cert_hashes"] = json!([{"hash": "ab".repeat(32), "expires": leaf["expires"].as_u64().unwrap()+3600}]);
+        dials.apply(cluster, plan(&data, expires)).await.unwrap();
+        assert_eq!(dialing.links(1).await, ids);
+        data["revoked_certs"] = json!([fingerprint(&old.root)]);
+        dials.apply(cluster, plan(&data, expires)).await.unwrap();
+        dialing.links(0).await;
+        drop(dials);
+        dialing.stop().await;
+        serving.stop().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn failed_persistence_withdraws_the_revoked_tunnel_before_drain() {
+    tokio::task::LocalSet::new().run_until(async {
+        let mesh = Mesh::direct();
+        let mut client = Panel::new(mesh.clone(), "client", false).await;
+        client.slow_drain();
+        let mut server = Panel::new(mesh, "server", false).await;
+        let mut dialing = client.start(&["--dial", "127.0.0.1:0=tcp"]).await;
+        let client_leaf = client.certificate().await;
+        let mut peer = client.peer(&client_leaf);
+        let unused = UdpSocket::bind((client.addr.ip(), 0)).unwrap();
+        peer["url"] = json!(format!("https://{}", unused.local_addr().unwrap()));
+        server.snapshot["peers"] = json!([peer]);
+        let serving = server.start(&["--expose", &format!("tcp={}", echo_server().await)]).await;
+        let leaf = server.certificate().await;
+        client.snapshot["peers"] = json!([server.peer(&leaf)]);
+        client.apply(&mut dialing).await;
+        dialing.links(1).await;
+        let mut tcp = traffic(&dialing, dialing.live.bound[0]).await;
+        fs::remove_file(client.path("snapshot.json")).unwrap();
+        fs::create_dir(client.path("snapshot.json")).unwrap();
+        client.snapshot["revoked_certs"] = json!([leaf["hash"]]);
+        client.events.send(client.snapshot.clone()).unwrap();
+        assert!(!matches!(timeout(WAIT, tcp.read(&mut [0])).await.expect("revoked tunnel survived failed write"), Ok(n) if n > 0));
+        let err = timeout(WAIT, dialing.task).await.unwrap().unwrap().unwrap_err();
+        assert!(err.is::<tempfile::PersistError>(), "{err:#}");
+        serving.stop().await;
+    }).await;
+}
+
+#[tokio::test]
+async fn undialable_update_preserves_the_offline_snapshot() {
+    tokio::task::LocalSet::new().run_until(async {
+        let mut panel = Panel::new(Mesh::direct(), "client", false).await;
+        let path = panel.dir.path().join("node.toml");
+        let config = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{config}\n[connect.websocket]\nenabled = false\n")).unwrap();
+        let node = panel.start(&[]).await;
+        let saved = fs::read(panel.path("snapshot.json")).unwrap();
+        let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+        panel.snapshot["upstreams"] = json!([{"url":"wss://localhost/project", "root":"project", "token": token(&signing, "edge")}]);
+        panel.events.send(panel.snapshot.clone()).unwrap();
+        let err = timeout(WAIT, node.task).await.unwrap().unwrap().unwrap_err();
+        assert!(matches!(err.downcast_ref::<moq_tokio::Error>(), Some(moq_tokio::Error::Undialable { .. })), "{err:#}");
+        assert_eq!(fs::read(panel.path("snapshot.json")).unwrap(), saved);
+        panel.status.set([503]);
+        panel.stream_status.set([503]);
+        panel.start(&[]).await.stop().await;
+    }).await;
+}
+
+#[tokio::test]
 async fn roots_notifies_renewal_only_after_snapshot_and_ca_are_on_disk() {
     tokio::task::LocalSet::new()
         .run_until(async {

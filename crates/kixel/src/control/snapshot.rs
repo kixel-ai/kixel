@@ -120,6 +120,21 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    // Check the same transport policy as Cluster::connect before replacing
+    // the last usable offline snapshot, including on startup and rebuild.
+    pub fn save(
+        &self,
+        state: &identity::State,
+        snapshot: &Snapshot,
+        connect: &moq_tokio::connect::Config,
+    ) -> Result<()> {
+        let client = moq_tokio::client::Config::from(connect.clone());
+        for (peer, _) in &self.dials {
+            client.dialable(&url::Url::parse(peer.url())?)?;
+        }
+        state.write("snapshot.json", &serde_json::to_vec(snapshot)?)
+    }
+
     // Public clients still authenticate to receive GOAWAY. Neither peer
     // links nor new tunnel grants may start on the retiring generation.
     pub fn draining_rules(&self) -> Rules {
@@ -306,7 +321,9 @@ struct Registration {
     target: Peer,
     handle: Dial,
     id: Option<String>,
-    allowed: BTreeMap<String, Pin>,
+    // Only evidence for a handshake not yet visible in cluster.peers().
+    // Never added to the set of authorized fingerprints or TLS trust roots.
+    pending: BTreeMap<String, Pin>,
     // Only the pins present when we first observed each live session could
     // have authenticated it. This bounds history even across many renewals.
     sessions: BTreeMap<(u64, u64), BTreeMap<String, Pin>>,
@@ -340,13 +357,11 @@ impl Dials {
             let url = url::Url::parse(target.url())?;
             let key = url.as_str().trim_end_matches('/');
             let mut old = self.0.remove(key);
-            let allowed: BTreeMap<_, _> = target
+            let mut allowed: BTreeMap<_, _> = target
                 .fingerprints()
                 .unwrap_or_default()
                 .iter()
                 .map(|hash| {
-                    // A new connection starts with this snapshot alone. Only a
-                    // live connection can carry issuer history across snapshots.
                     (
                         hash.clone(),
                         Pin {
@@ -360,16 +375,30 @@ impl Dials {
             let mut reauthenticate = false;
             if id.is_some()
                 && let Some(previous) = old.as_mut().filter(|entry| entry.id == id)
-                && let Some(peer) = live.get(key)
             {
+                let connections = live.get(key).map_or(&[][..], |p| p.connections.as_slice());
+                // A TLS handshake can complete before the relay reports its
+                // connection. Preserve possible signers through that interval.
+                if connections.is_empty() {
+                    for (hash, current) in &mut allowed {
+                        if let Some(pin) = previous.pending.get(hash) {
+                            if !pin.authorities.is_disjoint(&rules.revoked) {
+                                reauthenticate = true;
+                                break;
+                            }
+                            current.authorities =
+                                union_authorities(&pin.authorities, &current.authorities);
+                        }
+                    }
+                }
                 let mut pins: BTreeSet<_> = allowed.keys().cloned().collect();
-                for connection in &peer.connections {
+                for connection in connections {
                     // A relay leg keeps its ID across transport reconnects.
-                    let owner = (connection.id, peer.reconnects);
+                    let owner = (connection.id, live[key].reconnects);
                     let mut candidates = previous
                         .sessions
                         .remove(&owner)
-                        .unwrap_or_else(|| previous.allowed.clone());
+                        .unwrap_or_else(|| previous.pending.clone());
                     // Unlisting a still-valid leaf is a withdrawal. Natural
                     // expiry alone preserves the session, never a new TLS dial.
                     // Relisting a previously expired leaf preserves every issuer
@@ -397,6 +426,9 @@ impl Dials {
                 if reauthenticate {
                     drop(old.take());
                     sessions.clear();
+                    for pin in allowed.values_mut() {
+                        pin.authorities = plan.authorities.clone();
+                    }
                     // The relay coalesces registrations for a URL. Observe the
                     // withdrawal before restoring just the current pins.
                     let mut peers = cluster.peers();
@@ -425,7 +457,7 @@ impl Dials {
                     target,
                     handle,
                     id,
-                    allowed,
+                    pending: allowed,
                     sessions,
                 },
             );

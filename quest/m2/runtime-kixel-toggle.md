@@ -29,8 +29,9 @@ staying on the pre-flip lease).
      link or uplink when `dial`/`accept`/`push`/`listen` scopes change).
 2. **Replace relay-generation rebuilds with in-place toggling
    (`crates/kixel/src/control.rs`, `crates/kixel/src/main.rs`):**
-   - Remove the outer relay-rebuild loop in `serve()` that tears down `Relay`,
-     withdraws all dials, and retires telemetry when `incoming.kixel != enabled`.
+   - Remove `incoming.kixel != enabled` as a rebuild trigger in `serve()`.
+     Retain the relay rebuild when the last active mesh CA disappears or
+     trust returns.
    - Decouple proxy tasks from `run_node`'s node-scoped `JoinSet` in
      `crates/kixel/src/main.rs:73-80` (where any task exit calls
      `trigger.start()` and drains the whole relay): run control-mode proxies in
@@ -41,7 +42,7 @@ staying on the pre-flip lease).
    - Toggle `Relay`'s runtime `kixel` handle in place, stopping local
      `--expose`/`--dial` proxy tasks when `kixel` flips `true -> false` and
      spawning them again when `kixel` flips `false -> true`.
-   - Continue calling `node.policy.replace(rules)` unchanged so `kixel_policy`
+   - Continue calling `node.policy.replace_at(rules, plan_now)` unchanged so `kixel_policy`
      keeps its proven `#53` fail-closed behavior: accepted peers with empty
      tunnel scopes renew in place, while accepted peers holding nonempty tunnel
      scopes are revoked with `Forbidden` and reconnect cleanly under the new
