@@ -72,4 +72,4 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 
 ## Related
 
-- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m2/stable-moq-deps.md) - consumes the stabilized `moq-auth` API
+- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m3/stable-moq-deps.md) - consumes the stabilized `moq-auth` API

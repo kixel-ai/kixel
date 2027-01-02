@@ -65,4 +65,4 @@ under `quest gate`.
 
 ## Related
 
-- [Rewrite control-plane state machines into proven Rattle crate kixel_control](/quest/m3/rattle-control-core.md) - touches `crates/kixel/src/control/` and `control/test.rs`; align clock/signal hooks with `kixel_control` if merged first
+- [Build native Rattle control transport, state store, and rind TLS/X.509/CSR seam](/quest/m3/native-control-transport-and-rind-tls.md) - Wave 2 native Rattle control replacement preserves the deterministic renewal clock contract

@@ -5,8 +5,8 @@
 Assemble the complete native Rattle `kixel` executable (`rattle/kixel_bin`),
 replacing `crates/kixel/src/main.rs` and every remaining Rust runtime/I/O
 adapter (`crates/kixel/src/{cli,config,policy,proxy,udp,control}.rs` and
-`integration*` tests) by wiring `kixel_config`, `kixel_policy`,
-`kixel_control`, `kixel_proxy`, and `kixel_control_io` directly onto
+`integration*` tests) by wiring native Rattle CLI/config, `kixel_policy`,
+`kixel_proxy`, and `kixel_control` / `kixel_control_io` directly onto
 `moq-dev/moq`'s native-Rattle QUIC/MoQ/relay runtime and extracted `kixel-00`
 Rattle crates, and prove parity across every end-to-end cache, mTLS peering,
 revocation, anycast push/listen, `1:1` TCP/UDP proxy, headless mode, dynamic
@@ -22,13 +22,13 @@ cut over.
 ## Plan
 
 1. **Wire the native Rattle `kixel` node event loop (`rattle/kixel_bin/src/`):**
-   - Entry & CLI (`main.rt`): read `std::env::args_os` / `var_bytes`, run
-     `kixel_config`, enforce `KIXEL_*` env and secret-redaction guards, and
-     dispatch static or `--control` mode. Replace the Wave 1 host adapters for
-     OS paths, help and diagnostic rendering, TOML and relay deserialization,
-     `url::Url` canonicalization (pass the raw query), `SocketAddr` parsing and
-     the full `moq_auth::Claims` JSON schema between `token_payload` and
-     `token_root`. Check parity including malformed claims and unknown fields.
+   - Entry, CLI & config (`main.rt`, `config.rt`): implement CLI parsing,
+     `KIXEL_*` env and secret-redaction guards, TOML/relay config resolution,
+     URL/JWT/proxy validation, and static vs `--control` dispatch directly in
+     native Rattle (re-using `rattle/kixel_hash` for fingerprint normalization;
+     deferred from Wave 1 `mir2rs` per the 2027-01-02 audit decision so there is
+     no throwaway Rust marshaling layer). Check parity including malformed
+     claims, unknown fields, and `--help=`/`--version=` refusal.
    - Relay & admission loop: embed `moq-dev/moq`'s native-Rattle MoQ/QUIC relay
      and extracted `kixel-00` Rattle crates (`Service::Stream`,
      `Service::Datagram`, `Service::MoqPush`, `moq_auth`, `moq_json`,

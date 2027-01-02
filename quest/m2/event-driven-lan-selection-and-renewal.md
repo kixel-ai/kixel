@@ -123,5 +123,5 @@ Tests: `just ci` on Linux and macOS, plus `nix flake check` on Linux if
 
 ## Related
 
-- [Rewrite control-plane state machines into proven Rattle crate kixel_control](/quest/m3/rattle-control-core.md) - touches `control/lan.rs` and `control.rs`; update `rattle/kixel_control/src/{lan,lifecycle}.rt` and re-prove if merged first
+- [Build native Rattle control transport, state store, and rind TLS/X.509/CSR seam](/quest/m3/native-control-transport-and-rind-tls.md) - carries the bridge-exclusion and sticky-renewal state-machine contract into Wave 2 native Rattle control logic
 - [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - carries the bridge-exclusion, sticky-renewal, and netlink/route-socket contract into `rattle/kixel_bin`

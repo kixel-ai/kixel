@@ -36,7 +36,10 @@ changing the `services.kixel` NixOS module schema.
      `rattle/kixel_test_client` for `x86_64-linux` (static), `aarch64-linux`
      (static musl), and `aarch64-darwin`.
    - Update `flake.nix`'s `fileset` to track `snek.toml`, `rattle/`, and the
-     `kixel_tls_rind` driver instead of `Cargo.lock` / `crates/`.
+     isolated `rattle/kixel_tls_rind/` driver (vendoring its transitive Rust
+     dependencies offline via `importCargoLock` / `fetchCargoVendor` scoped to
+     `rattle/kixel_tls_rind/Cargo.lock` so Nix builds remain 100% offline once
+     the root `Cargo.lock` is retired).
    - Verify `nix/nixos.nix` keeps `AF_NETLINK` allowed when
      `services.kixel.control != null` (added in
      [PR #42](https://github.com/kixel-ai/kixel/pull/42)) and extend
