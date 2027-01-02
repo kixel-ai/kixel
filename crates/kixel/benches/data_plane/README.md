@@ -26,7 +26,8 @@ and check work counters before comparing costs.
   concurrent streams. `endpoint_io_calls` counts successful payload
   reads and writes at the two test endpoints, excluding would-block,
   readiness and internal proxy syscalls. RPC measures one 64-byte
-  request and its 64-byte echo.
+  request and its 64-byte echo. Swole verifies every received buffer
+  after each call so bulk comparisons stay outside the timed region.
 - UDP names are flows × payload bytes. 1472 bytes fills a 1500-byte IPv4
   packet with UDP and no IP options. A single flow sends 32 packets.
   With 32 or 256 resident flows, each sends one packet in batches of 32.

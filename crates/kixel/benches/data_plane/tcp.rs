@@ -51,11 +51,10 @@ impl Pair {
                 calls
             }
         );
-        assert_eq!(received, payload);
         if rpc {
+            assert_eq!(received, payload);
             server.write_all(received).await.unwrap();
             client.read_exact(received).await.unwrap();
-            assert_eq!(received, payload);
         }
         (
             writes + reads,
@@ -114,6 +113,14 @@ impl Drop for Tcp {
     }
 }
 
+// Full comparisons can dominate simulated bulk cycles. Swole still runs
+// this for every call (including warm-up) before it accepts the sample.
+fn verify(tcp: &mut Tcp) {
+    for pair in &tcp.pairs {
+        assert_eq!(pair.received, pair.payload);
+    }
+}
+
 fn transfer(tcp: &mut Tcp, rpc: bool) {
     let pairs = &mut tcp.pairs;
     let (calls, sum) = tcp.rt.block_on(async {
@@ -140,34 +147,34 @@ fn size(n: usize) -> usize {
     if n == 1 { 1024 * 1024 } else { 64 * 1024 }
 }
 
-#[bench(args = [1,16,256], setup = |n| setup(n, size(n), false, 1), bytes = |n| n * size(n))]
+#[bench(args = [1,16,256], setup = |n| setup(n, size(n), false, 1), after = verify, bytes = |n| n * size(n))]
 fn raw(tcp: &mut Tcp) {
     transfer(tcp, false);
 }
 
-#[bench(args = [1,16,256], setup = |n| setup(n, size(n), true, 1), bytes = |n| n * size(n))]
+#[bench(args = [1,16,256], setup = |n| setup(n, size(n), true, 1), after = verify, bytes = |n| n * size(n))]
 fn proxy(tcp: &mut Tcp) {
     transfer(tcp, false);
 }
 
-#[bench(args = [2,4], setup = |w| setup(16, size(16), true, w), bytes = 16 * size(16))]
+#[bench(args = [2,4], setup = |w| setup(16, size(16), true, w), after = verify, bytes = 16 * size(16))]
 fn workers(tcp: &mut Tcp) {
     transfer(tcp, false);
 }
 
-#[bench(setup = || setup(1, 64, false, 1))]
+#[bench(setup = || setup(1, 64, false, 1), after = verify)]
 fn raw_rpc(tcp: &mut Tcp) {
     transfer(tcp, true);
 }
 
-#[bench(setup = || setup(1, 64, true, 1))]
+#[bench(setup = || setup(1, 64, true, 1), after = verify)]
 fn proxy_rpc(tcp: &mut Tcp) {
     transfer(tcp, true);
 }
 
 // Probe the full expose mapping directly. Each refusal must come from the
 // permit check, never a connect failure, a reset or an unanswered dial.
-#[bench(setup = || setup(PER_MAPPING, 64, true, 1))]
+#[bench(setup = || setup(PER_MAPPING, 64, true, 1), after = verify)]
 fn capacity(tcp: &mut Tcp) {
     let tunnels = tcp
         .proxy
