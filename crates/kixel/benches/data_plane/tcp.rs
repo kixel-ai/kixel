@@ -58,7 +58,7 @@ impl Pair {
         }
         (
             writes + reads,
-            u64::from(received[1]) + u64::from(received[received.len() - 1]),
+            u64::from(received[received.len() - 8]) + u64::from(received[received.len() - 1]),
         )
     }
 }
@@ -70,17 +70,8 @@ struct Tcp {
 }
 
 fn setup(count: usize, size: usize, proxy: bool, workers: usize) -> Tcp {
-    // SwoleSim starts with 1024 descriptors. Four sockets per proxied
-    // stream already exhaust that at 256, before listeners and epoll.
-    #[cfg(target_os = "linux")]
-    if proxy && count > PER_MAPPING {
-        use rustix::process::{Resource, getrlimit, setrlimit};
-        let mut limit = getrlimit(Resource::Nofile);
-        if limit.current != limit.maximum {
-            limit.current = limit.maximum;
-            setrlimit(Resource::Nofile, limit).unwrap();
-        }
-    }
+    assert!(size.is_multiple_of(8));
+    super::prepare_sockets(count);
     let rt = runtime(workers);
     let (pairs, proxy) = rt.block_on(async {
         let listener = TcpListener::bind(LOCAL).await.unwrap();
@@ -101,7 +92,11 @@ fn setup(count: usize, size: usize, proxy: bool, workers: usize) -> Tcp {
             pairs.push(Pair {
                 client,
                 server,
-                payload: (0..size).map(|j| (i ^ j) as u8).collect(),
+                // Encode stream and word position so a repeated tunnel chunk
+                // cannot replace a missing one undetected.
+                payload: (0..size / 8)
+                    .flat_map(|word| ((i as u64) << 56 | word as u64).to_le_bytes())
+                    .collect(),
                 received: vec![0; size],
             });
         }
@@ -128,7 +123,7 @@ impl Drop for Tcp {
 // this for every call (including warm-up) before it accepts the sample.
 fn verify(tcp: &mut Tcp) {
     for pair in &tcp.pairs {
-        assert_eq!(pair.received, pair.payload);
+        assert!(pair.received == pair.payload, "TCP payload mismatch");
     }
 }
 
@@ -168,8 +163,13 @@ fn proxy(tcp: &mut Tcp) {
     transfer(tcp, false);
 }
 
+#[bench(args = [2,4], setup = |w| setup(16, size(16), false, w), after = verify, bytes = 16 * size(16))]
+fn raw_workers(tcp: &mut Tcp) {
+    transfer(tcp, false);
+}
+
 #[bench(args = [2,4], setup = |w| setup(16, size(16), true, w), after = verify, bytes = 16 * size(16))]
-fn workers(tcp: &mut Tcp) {
+fn proxy_workers(tcp: &mut Tcp) {
     transfer(tcp, false);
 }
 

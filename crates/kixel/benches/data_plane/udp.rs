@@ -1,7 +1,7 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use swole::{Counter, bench};
-use tokio::{net::UdpSocket, runtime::Runtime};
+use tokio::{net::UdpSocket, runtime::Runtime, time::timeout};
 
 use super::{LOCAL, PER_MAPPING, Proxy, ProxyProtocol, delivered, runtime};
 
@@ -14,6 +14,11 @@ static FLOWS: Counter = Counter::new("flows");
 // Keep one burst below both the 64-entry mailbox and the kernel receive
 // queue (32 near-MTU packets even with a page per skb on Linux loopback).
 const BURST: usize = 32;
+
+// Allow a whole local burst the proxy's target connection budget.
+fn receive_budget() -> Duration {
+    Duration::from_secs(kixel_proxy::timeouts().target)
+}
 
 struct Udp {
     clients: Vec<UdpSocket>,
@@ -43,6 +48,7 @@ fn cases() -> impl Iterator<Item = Case> {
 }
 
 fn setup(case: Case, proxy: bool, workers: usize) -> Udp {
+    super::prepare_sockets(case.flows);
     let rt = runtime(workers);
     let (clients, sources, target, proxy) = rt.block_on(async {
         let target = UdpSocket::bind(LOCAL).await.unwrap();
@@ -63,11 +69,17 @@ fn setup(case: Case, proxy: bool, workers: usize) -> Udp {
             let id = [i as u8];
             assert_eq!(socket.send(&id).await.unwrap(), 1);
             let mut packet = [0; 2];
-            let (n, src) = target.recv_from(&mut packet).await.unwrap();
+            let (n, src) = timeout(receive_budget(), target.recv_from(&mut packet))
+                .await
+                .expect("missing UDP setup request")
+                .unwrap();
             assert_eq!(&packet[..n], id);
             // Resolve the target and leave pre-reply failover before measuring.
             assert_eq!(target.send_to(&id, src).await.unwrap(), 1);
-            let n = socket.recv(&mut packet).await.unwrap();
+            let n = timeout(receive_budget(), socket.recv(&mut packet))
+                .await
+                .expect("missing UDP setup reply")
+                .unwrap();
             assert_eq!(&packet[..n], id);
             assert!(!sources.contains(&src));
             sources.push(src);
@@ -108,24 +120,41 @@ fn transfer<const REPLY: bool>(udp: &mut Udp, drops: usize) {
                 assert_eq!(sent, payload.len());
             }
             let mut seen = [false; BURST];
-            for i in 0..payloads.len() {
-                let flow = (batch * BURST + i) % flows;
-                let n = if REPLY {
-                    // The connected client filters the sender. Also verify that
-                    // the reply reached the right client on this shared dial.
-                    let n = udp.clients[flow].recv(&mut received).await.unwrap();
-                    assert_eq!(received[0] as usize % flows, flow);
-                    n
-                } else {
-                    let (n, src) = udp.target.recv_from(&mut received).await.unwrap();
-                    assert_eq!(src, udp.sources[received[0] as usize % flows]);
-                    n
-                };
-                let id = received[0] as usize;
-                assert_eq!(id / BURST, batch);
-                assert!(!std::mem::replace(&mut seen[id % BURST], true));
-                assert_eq!(received[..n], payloads[id % BURST]);
-                checksum += u64::from(received[0]) + u64::from(received[n - 1]);
+            let result = timeout(receive_budget(), async {
+                for i in 0..payloads.len() {
+                    let flow = (batch * BURST + i) % flows;
+                    let n = if REPLY {
+                        // The connected client filters the sender. Also verify that
+                        // the reply reached the right client on this shared dial.
+                        let n = udp.clients[flow].recv(&mut received).await.unwrap();
+                        assert_eq!(received[0] as usize % flows, flow);
+                        n
+                    } else {
+                        let (n, src) = udp.target.recv_from(&mut received).await.unwrap();
+                        assert_eq!(src, udp.sources[received[0] as usize % flows]);
+                        n
+                    };
+                    let id = received[0] as usize;
+                    assert_eq!(id / BURST, batch);
+                    assert!(!std::mem::replace(&mut seen[id % BURST], true));
+                    assert_eq!(received[..n], payloads[id % BURST]);
+                    checksum += u64::from(received[0]) + u64::from(received[n - 1]);
+                }
+            })
+            .await;
+            if result.is_err() {
+                // A lost reply can block the sequential reader before other
+                // clients' packets. Count those already queued at the deadline.
+                if REPLY && flows > 1 {
+                    for (i, arrived) in seen.iter_mut().enumerate() {
+                        if !*arrived {
+                            let client = &udp.clients[batch * BURST + i];
+                            *arrived = client.try_recv(&mut received).is_ok();
+                        }
+                    }
+                }
+                let missing = seen.iter().filter(|&&arrived| !arrived).count();
+                panic!("UDP batch {batch} timed out, missing {missing} of {BURST} packets");
             }
         }
     });
@@ -154,8 +183,13 @@ fn proxy_reply(udp: &mut Udp) {
     transfer::<true>(udp, 0);
 }
 
+#[bench(args = [2,4], setup = |w| setup(Case {flows: 32, size: 1200}, false, w), items = BURST)]
+fn raw_workers(udp: &mut Udp) {
+    transfer::<false>(udp, 0);
+}
+
 #[bench(args = [2,4], setup = |w| setup(Case {flows: 32, size: 1200}, true, w), items = BURST)]
-fn workers(udp: &mut Udp) {
+fn proxy_workers(udp: &mut Udp) {
     transfer::<false>(udp, 0);
 }
 

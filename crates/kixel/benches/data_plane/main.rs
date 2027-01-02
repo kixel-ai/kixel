@@ -27,6 +27,23 @@ fn delivered(bytes: usize, checksum: u64, drops: usize) {
     ERRORS.add(0);
 }
 
+// Four sockets per proxied TCP stream exhaust SwoleSim's 1024 fds at
+// 256 streams. Leave room for listeners, the runtime and inherited fds.
+// Even raw TCP and UDP can exceed a Unix soft limit of 256.
+fn prepare_sockets(clients: usize) {
+    #[cfg(unix)]
+    if clients >= PER_MAPPING {
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let mut limit = getrlimit(Resource::Nofile);
+        let budget = (4 * clients as u64 + 1).next_power_of_two();
+        let target = budget.min(limit.maximum.unwrap_or(budget));
+        if limit.current.is_some_and(|current| current < target) {
+            limit.current = Some(target);
+            setrlimit(Resource::Nofile, limit).unwrap();
+        }
+    }
+}
+
 fn runtime(workers: usize) -> Runtime {
     let mut builder = match workers {
         1 => Builder::new_current_thread(),

@@ -3,7 +3,7 @@
 ## Goal
 
 Assemble the complete native Rattle `kixel` executable (`rattle/kixel_bin`),
-replacing `crates/kixel/src/main.rs` and every remaining Rust runtime/I/O
+replacing `crates/kixel/src/{main,lib}.rs` and every remaining Rust runtime/I/O
 adapter (`crates/kixel/src/{cli,config,policy,proxy,udp,control}.rs` and
 `integration*` tests) by wiring native Rattle CLI/config, `kixel_policy`,
 `kixel_proxy`, and `kixel_control` / `kixel_control_io` directly onto

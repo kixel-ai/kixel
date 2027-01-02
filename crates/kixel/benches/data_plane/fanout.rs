@@ -1,3 +1,6 @@
+use std::cell::Cell;
+
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use moq_net::{
     Client, Server, Timestamp, Version, cache, frame::Frame, origin, stats, track,
     transport::memory,
@@ -133,19 +136,33 @@ fn local(fan: &mut Fanout) {
     let timestamp = Timestamp::from_millis(fan.sequence).unwrap();
     let mut sum = 0;
     fan.rt.block_on(async {
+        // Give each reader its own waker and register all of them before
+        // publishing. Sequential awaits mostly measure cache hits.
+        let waiting = Cell::new(0);
+        let mut pending = FuturesUnordered::new();
+        for subscriber in &mut fan.readers {
+            let waiting = &waiting;
+            pending.push(async move {
+                waiting.set(waiting.get() + 1);
+                let mut group = subscriber.recv_group().await.unwrap().unwrap();
+                let frame = group.read_frame().await.unwrap().unwrap();
+                assert_eq!(frame.timestamp, timestamp);
+                assert!(group.read_frame().await.unwrap().is_none());
+                frame
+            });
+        }
+        assert!(futures_util::poll!(pending.next()).is_pending());
+        assert_eq!(waiting.get(), pending.len());
+
         let group = fan
             .publisher
             .append_group(Frame::new(timestamp, &FRAME[..]))
             .unwrap();
         let end = group.start + 1;
         group.finish_at(end).unwrap();
-        for subscriber in &mut fan.readers {
-            let mut group = subscriber.recv_group().await.unwrap().unwrap();
-            let frame = group.read_frame().await.unwrap().unwrap();
-            assert_eq!(frame.timestamp, timestamp);
+        while let Some(frame) = pending.next().await {
             sum += u64::from(frame.payload[0]);
             fan.received.push(frame);
-            assert!(group.read_frame().await.unwrap().is_none());
         }
     });
     UPSTREAM.add(FRAME.len() as u64);
