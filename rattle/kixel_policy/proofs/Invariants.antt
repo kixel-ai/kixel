@@ -2,7 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 use Rattle.kixel_policy.crate.given as given
 from Rattle.kixel_policy.specs use
-    Events, NoJwt, NoKixelSubscribe, Unrevoked, has_kixel, listed, scan_kixel
+    Events, NoJwt, NoKixelSubscribe, Unrevoked, filter_kixel, find_peer, has_kixel, scan_kixel
 from Rattle.kixel_policy.types use engine-Action as Action
 from Rattle.std.specs.Collections.BTree use Each
 from RattleGenerated.Prelude use List, false, ℕ, ◌++◌, ◌≡◌
@@ -15,7 +15,8 @@ client-has_kixel = record {
 abbrev pub client-filter_subscribe {𝓁} : given.client-filter_subscribe-given {𝓁, _}
 client-filter_subscribe = record {
   sub = λ now.
-      (tail : List (List ℕ)) → NoKixelSubscribe tail → NoKixelSubscribe (now.allowed ++ tail);
+      ((tail : List (List ℕ)) → NoKixelSubscribe tail → NoKixelSubscribe (now.allowed ++ tail))
+      × (now.allowed ++ filter_kixel now.sub-iterator ≡ filter_kixel now.args.paths);
 }
 
 abbrev pub engine-clear {𝓁} : given.engine-clear-given {𝓁, _}
@@ -27,7 +28,8 @@ engine-clear = record {
 
 abbrev pub engine-action {𝓁} : given.engine-action-given {𝓁, _}
 engine-action = record {
-  peers = λ now. listed now.rules.now.peers now.lease.now ≡ listed now.peers-iterator now.lease.now;
+  peers = λ now.
+      find_peer now.rules.now.peers now.lease.now.peer ≡ find_peer now.peers-iterator now.lease.now.peer;
 }
 
 abbrev pub engine-replace_rules {𝓁} : given.engine-replace_rules-given {𝓁, _}

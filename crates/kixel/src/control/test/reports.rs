@@ -250,16 +250,26 @@ async fn peered() {
     assert!(kept.traffic.iter().all(|row| row.path.is_empty()));
     assert!(kept.sessions.iter().all(|row| row.label.is_empty()));
 
-    // Only the tokens hid the local names: an unrestricted one offers them.
+    // A wildcard token exposes non-hidden routes while still excluding hidden
+    // `.kixel/...` paths; explicit dot-prefixed grants still publish them.
     // Even that uplink has nothing under `.stats` to find.
     upstream.saw_only(&[A, B]);
     a_panel.snapshot["upstreams"][0]["token"] = json!(jwt(&signing, "wide", "", ""));
     a_panel.apply(&mut a).await;
-    upstream.until(&["secret", ".kixel/node/ghost"]).await;
-    upstream.saw_only(&["secret", A, B, ".kixel/node/ghost"]);
+    let _marker = publish(&a, "after-wide");
+    upstream.until(&["secret", "after-wide"]).await;
+    upstream.saw_only(&["secret", A, B, "after-wide"]);
+    a_panel.snapshot["upstreams"][0]["token"] =
+        json!(jwt(&signing, "explicit-ghost", "", ".kixel/node/ghost"));
+    a_panel.apply(&mut a).await;
+    upstream.until(&[".kixel/node/ghost"]).await;
+    upstream.saw_only(&["secret", A, B, "after-wide", ".kixel/node/ghost"]);
+    a_panel.snapshot["upstreams"][0]["token"] = json!(jwt(&signing, "a-restore", "", A));
+    a_panel.apply(&mut a).await;
+    upstream.until(&[A]).await;
     let _last = publish(&b, "last");
     peer.until(&["last"]).await;
-    peer.saw_only(&["secret", A, B, ".kixel/node/ghost", "last"]);
+    peer.saw_only(&["secret", A, B, ".kixel/node/ghost", "after-wide", "last"]);
     for node in [&cdn, &a, &b] {
         for path in [".stats", ".stats/node", ".stats/node/a", ".stats/node/b"] {
             let found = (node.live.cluster.origin.consume())
@@ -354,9 +364,21 @@ async fn rebuilt() {
     }
     upstream.saw_only(&[REPORT]);
     let _foreign = FOREIGN.map(|path| publish(&node, path));
+    let _marker = publish(&node, "project/after-wide");
     edge.snapshot["upstreams"][0]["token"] = json!(jwt(&signing, "wide", "project", ""));
     edge.apply(&mut node).await;
-    upstream.until(&FOREIGN).await;
+    upstream
+        .until(&["project/private", "project/after-wide"])
+        .await;
+    upstream.saw_only(&[REPORT, "project/private", "project/after-wide"]);
+    edge.snapshot["upstreams"][0]["token"] = json!(jwt(
+        &signing,
+        "explicit-other",
+        "project",
+        ".kixel/node/other"
+    ));
+    edge.apply(&mut node).await;
+    upstream.until(&["project/.kixel/node/other"]).await;
 
     // Without an uplink there is nobody to report to.
     let mut local = Watch::new(&node.live.cluster.origin);

@@ -66,7 +66,6 @@ Linux `nix flake check`.
 ## Related
 
 - [Enforce fail-closed tunnel revocation in kixel_policy when kixel is disabled](/quest/m2/policy-kixel-off-revocation.md) - owns `#53` (`kixel: false` effective-direction normalization and `Sound` theorem extension)
-- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - extends `kixel_policy` for in-place accepted peer scope updates
 - [Revert Wave 1 kixel_config and kixel_hash Cargo crates until Wave 2 native Rattle](/quest/m1/revert-wave1-config-and-hash-crates.md) - keeps `kixel_hash` as a Rattle-only library shared with `kixel_policy`
 - [kixel-ai/snek#994](https://github.com/kixel-ai/snek/issues/994) - upstream shared runtime deduplication
 - [kixel-ai/snek#995](https://github.com/kixel-ai/snek/issues/995) - upstream panic/trap default for `rt::must`

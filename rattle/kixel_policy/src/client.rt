@@ -48,6 +48,7 @@ pub(crate) fn has_kixel(path: &[u8]) -> bool
 
 pub(crate) fn filter_subscribe(paths: Prefixes) -> Prefixes
     ensures { specs.NoKixelSubscribe result }
+    ensures exact { result ≡ specs.filter_kixel paths }
 {
     let mut allowed = Vec::new();
     'sub: for path in paths {

@@ -221,6 +221,7 @@ impl Fixture {
 
 struct RunningNode {
     auth: moq_relay::auth::Auth,
+    policy: crate::Policy,
     bound: Vec<std::net::SocketAddr>,
     origin: moq_net::origin::Producer,
     public: std::net::SocketAddr,
@@ -254,10 +255,12 @@ async fn start_node(config: crate::NodeConfig) -> RunningNode {
         .await
         .expect("start proxies");
     let bound = proxies.bound.clone();
+    let policy = config.policy.clone();
     let relay_task = tokio::spawn(crate::run_node(relay, config.policy, proxies));
     ready.wait().await.expect("relay ready");
     RunningNode {
         auth,
+        policy,
         origin,
         public,
         cluster,

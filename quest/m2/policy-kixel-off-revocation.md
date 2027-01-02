@@ -44,10 +44,8 @@ Implementation guidance (cold bugfix — keep simple):
      independently of the caller.
    - Cover `kixel` `true -> false` with identical nonempty peer scopes (must
      revoke without caller sanitization), `true -> false` with empty scopes
-     (may renew), `false -> true` with nonempty scopes (revokes old empty-scope
-     lease under `Renew`/`Revoke`, later updated to in-place `Action::Update`
-     when [live-peer-grants-and-client-metadata.md](/quest/m2/live-peer-grants-and-client-metadata.md)
-     lands), stale renewals, and non-control static configs.
+     (may renew), `false -> true` with nonempty scopes (in-place
+     `Action::Update`), stale renewals, and non-control static configs.
    - Verify the refusal/revocation test fails if the `rules.kixel` normalization
      guard is removed.
 
@@ -59,5 +57,4 @@ Tests: `just prove`, `just rattle`, and `just ci`.
 
 ## Related
 
-- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - extends `rattle/kixel_policy/src/engine.rt` for in-place peer scope updates while preserving `#53`'s `kixel: false` revocation
 - [Toggle kixel services at runtime without rebuilding Relay](/quest/m2/runtime-kixel-toggle.md) - keeps `kixel_policy` fail-closed while removing full `Relay` rebuilds on `kixel` flips

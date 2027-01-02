@@ -72,10 +72,10 @@ impl Handle {
         self.producer.poll_closed(&kio::Waiter::noop()).is_pending()
     }
 
-    fn renew(&mut self, expires: Wall) {
-        if self.grant.expires != Some(expires) {
-            self.grant.expires = Some(expires);
-            self.producer.update(self.grant.clone());
+    fn update(&mut self, grant: moq_auth::Grant) {
+        if self.grant != grant {
+            self.grant = grant.clone();
+            self.producer.update(grant);
         }
     }
 }
@@ -114,8 +114,11 @@ impl Policy {
         let mut gone = Vec::new();
         for (id, action) in events {
             let handle = state.active.get_mut(&id).expect("tracked peer lease");
-            if let Action::Renew(end) = action {
-                handle.renew(wall(end));
+            if handle.live()
+                && let Action::Update(decision) = action
+                && let Ok(updated) = grant(decision)
+            {
+                handle.update(updated);
                 if handle.live() {
                     continue;
                 }
@@ -190,17 +193,19 @@ impl Policy {
             engine::query_jwts(fields),
         )
         .map_err(policy_refusal)?;
-        let claims = state
-            .keys
-            .verify(&token)
-            .map_err(|_| refused("client JWT verification failed"))?;
+        let claims = state.keys.verify(&token).map_err(verify_refusal)?;
         let decision = engine::admit_client(
             &state.engine,
             verified(&claims),
             &moq_auth::path::normalize(&request.path),
         )
         .map_err(policy_refusal)?;
-        Ok(Consumer::fixed(grant(decision)?))
+        let mut grant = grant(decision)?;
+        if let Some(id) = &claims.id {
+            grant.metadata.insert("jti".into(), id.to_string());
+        }
+        grant.publish.exclude_hidden = client_exclude_hidden(&grant.publish.path);
+        Ok(Consumer::fixed(grant))
     }
 }
 
@@ -277,7 +282,10 @@ fn grant(decision: engine::Grant) -> Result<moq_auth::Grant, Error> {
             .map(|path| path.parse().map_err(|_| policy_refusal(Refusal::Path)))
             .collect()
     };
-    let rate = |value: u64| moq_auth::Rate::from_bps(value).map_err(|_| refused("invalid rate"));
+    let rate = |value: u64| {
+        moq_auth::Rate::from_bps(value)
+            .map_err(|_| refused_with(moq_auth::refusal::Reason::Malformed, "invalid rate"))
+    };
     let mut grant =
         moq_auth::Grant::new(prefixes(decision.publish)?, prefixes(decision.subscribe)?);
     grant.link = decision.peer.then_some(moq_auth::Link::Peer);
@@ -299,29 +307,102 @@ fn form_fields(query: Option<&str>) -> Vec<(String, String)> {
         .collect()
 }
 
-fn policy_refusal(reason: Refusal) -> Error {
-    refused(match reason {
-        Refusal::MixedCredentials => "peer certificate cannot be combined with client credentials",
-        Refusal::InvalidLeaf => "peer certificate fingerprint is invalid",
-        Refusal::InvalidChain => "peer certificate chain contains an invalid hash",
-        Refusal::WrongLeaf => "peer certificate chain does not start with its leaf",
-        Refusal::Revoked => "peer certificate is revoked",
-        Refusal::UnknownPeer => "peer certificate is not configured",
-        Refusal::Exhausted => "peer lease IDs exhausted",
-        Refusal::NoKeys => "client JWT authentication is not configured",
-        Refusal::Duplicate => "client query carries multiple JWTs",
-        Refusal::WrongKind => "client credential is not a JWT",
-        Refusal::InvalidUtf8 => "client JWT is not UTF-8",
-        Refusal::MissingAttached => "attached client JWT is required",
-        Refusal::Mismatch => "client JWT differs between setup and query",
-        Refusal::Missing => "client JWT is required",
-        Refusal::Path => "client JWT does not cover this path",
-    })
+fn has_hidden_segment(prefix: &moq_auth::Prefix) -> bool {
+    moq_net::path::parts(prefix.as_str()).any(|part| part.starts_with('.'))
 }
 
-fn refused(message: &str) -> Error {
-    tracing::warn!(%message, "admission refused");
-    Error::Refused(Default::default())
+fn client_exclude_hidden(publish: &moq_auth::Prefixes) -> moq_auth::Prefixes {
+    if publish.iter().any(has_hidden_segment) {
+        publish
+            .iter()
+            .filter(|prefix| !has_hidden_segment(prefix))
+            .cloned()
+            .collect()
+    } else {
+        moq_auth::Prefixes::all()
+    }
+}
+
+fn verify_refusal(error: moq_auth::Error) -> Error {
+    use moq_auth::refusal::Reason as RefusalReason;
+    if let moq_auth::Error::Refused(refusal) = error {
+        return Error::Refused(refusal);
+    }
+    let reason = match &error {
+        moq_auth::Error::TokenExpired => RefusalReason::Expired,
+        moq_auth::Error::Jwt(message) if message == "InvalidSignature" => RefusalReason::Forbidden,
+        moq_auth::Error::Jwt(_)
+        | moq_auth::Error::Base64(_)
+        | moq_auth::Error::Json(_)
+        | moq_auth::Error::Utf8(_)
+        | moq_auth::Error::InvalidRoot(_)
+        | moq_auth::Error::Prefix(_)
+        | moq_auth::Error::InvalidAlgorithm(_) => RefusalReason::Malformed,
+        moq_auth::Error::Key(_)
+        | moq_auth::Error::TokenNotYetValid
+        | moq_auth::Error::UselessToken
+        | moq_auth::Error::ScopeExceeded
+        | moq_auth::Error::RootMismatch(_)
+        | moq_auth::Error::NoAccess(_) => RefusalReason::Forbidden,
+        _ => RefusalReason::Refused,
+    };
+    refused_with(reason, &error.to_string())
+}
+
+fn policy_refusal(reason: Refusal) -> Error {
+    use moq_auth::refusal::Reason as RefusalReason;
+    let (code, message) = match reason {
+        Refusal::MixedCredentials => (
+            RefusalReason::Malformed,
+            "peer certificate cannot be combined with client credentials",
+        ),
+        Refusal::InvalidLeaf => (
+            RefusalReason::Malformed,
+            "peer certificate fingerprint is invalid",
+        ),
+        Refusal::InvalidChain => (
+            RefusalReason::Malformed,
+            "peer certificate chain contains an invalid hash",
+        ),
+        Refusal::WrongLeaf => (
+            RefusalReason::Malformed,
+            "peer certificate chain does not start with its leaf",
+        ),
+        Refusal::Revoked => (RefusalReason::Forbidden, "peer certificate is revoked"),
+        Refusal::UnknownPeer => (
+            RefusalReason::Forbidden,
+            "peer certificate is not configured",
+        ),
+        Refusal::Exhausted => (RefusalReason::Refused, "peer lease IDs exhausted"),
+        Refusal::NoKeys => (
+            RefusalReason::Forbidden,
+            "client JWT authentication is not configured",
+        ),
+        Refusal::Duplicate => (
+            RefusalReason::Malformed,
+            "client query carries multiple JWTs",
+        ),
+        Refusal::WrongKind => (RefusalReason::Malformed, "client credential is not a JWT"),
+        Refusal::InvalidUtf8 => (RefusalReason::Malformed, "client JWT is not UTF-8"),
+        Refusal::MissingAttached => (RefusalReason::Malformed, "attached client JWT is required"),
+        Refusal::Mismatch => (
+            RefusalReason::Malformed,
+            "client JWT differs between setup and query",
+        ),
+        Refusal::Missing => (RefusalReason::Refused, "client JWT is required"),
+        Refusal::Path => (
+            RefusalReason::Forbidden,
+            "client JWT does not cover this path",
+        ),
+    };
+    refused_with(code, message)
+}
+
+fn refused_with(reason: moq_auth::refusal::Reason, message: &str) -> Error {
+    tracing::warn!(%reason, %message, "admission refused");
+    let mut refusal = moq_auth::Refusal::default();
+    refusal.reason = reason;
+    Error::Refused(refusal)
 }
 
 #[cfg(test)]
