@@ -1,3 +1,5 @@
+deps = ["kixel_hash"]
+
 [rs]
 exports = [
     "kixel_control::api::retry_status",
