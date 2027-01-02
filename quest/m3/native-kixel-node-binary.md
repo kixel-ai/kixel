@@ -24,7 +24,11 @@ cut over.
 1. **Wire the native Rattle `kixel` node event loop (`rattle/kixel_bin/src/`):**
    - Entry & CLI (`main.rt`): read `std::env::args_os` / `var_bytes`, run
      `kixel_config`, enforce `KIXEL_*` env and secret-redaction guards, and
-     dispatch static or `--control` mode.
+     dispatch static or `--control` mode. Replace the Wave 1 host adapters for
+     OS paths, help and diagnostic rendering, TOML and relay deserialization,
+     `url::Url` canonicalization (pass the raw query), `SocketAddr` parsing and
+     the full `moq_auth::Claims` JSON schema between `token_payload` and
+     `token_root`. Check parity including malformed claims and unknown fields.
    - Relay & admission loop: embed `moq-dev/moq`'s native-Rattle MoQ/QUIC relay
      and extracted `kixel-00` Rattle crates (`Service::Stream`,
      `Service::Datagram`, `Service::MoqPush`, `moq_auth`, `moq_json`,
@@ -81,7 +85,6 @@ Linux (`x86_64`, `aarch64`) and macOS (`aarch64`), and `just ci`.
 - [Support headless mesh and proxy-only mode without a public client listener](/quest/m2/headless-proxy-mode.md) - settles headless listener opt-out parity before cutting over
 - [Split and move kixel-00 extensions and draft-lcurley-kixel from moq-dev/moq into kixel-ai/kixel](/quest/m2/extract-kixel-net.md) - moves `kixel-00` crates into `kixel-ai/kixel`
 - [Port kixel-00 1:1 stream tunnels and datagram flows to native Rattle](/quest/m3/rattle-kixel-00-stream-datagram.md) - completes the native Rattle `Service::Stream` (`0x10`) and `Service::Datagram` (`0x11`) crates
-- [Rewrite CLI and config resolution into proven Rattle crate kixel_config](/quest/m3/rattle-cli-config-core.md) - provides CLI and config resolution
 - [Build native Rattle control transport, state store, and rind TLS/X.509/CSR seam](/quest/m3/native-control-transport-and-rind-tls.md) - provides HTTPS/SSE control client, state store, and `rind` TLS/X.509/CSR seam
 
 ## Waiting

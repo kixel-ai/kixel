@@ -1,0 +1,147 @@
+//! Parse addresses before applying per-transport uniqueness and bind policy.
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy)]
+pub enum EndpointError {
+    Protocol,
+    Scheme,
+    Conflict,
+    Empty,
+    Multiple,
+}
+
+fn protocol(value: &str) -> Option<bool> {
+    if value == "udp" {
+        Some(true)
+    } else if value == "tcp" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Returns the transport (true for UDP) and address without its scheme.
+pub fn proxy_endpoint<'a>(
+    value: &'a str,
+    configured: Option<&str>,
+) -> Result<(bool, &'a str), EndpointError> {
+    let field = match configured {
+        Some(text) => Some(protocol(text).ok_or(EndpointError::Protocol)?),
+        None => None,
+    };
+    let (udp, address) = match value.split_once("://") {
+        Some((scheme, rest)) => {
+            let udp = protocol(scheme).ok_or(EndpointError::Scheme)?;
+            if let Some(other) = field {
+                if other != udp {
+                    return Err(EndpointError::Conflict);
+                }
+            }
+            (udp, rest)
+        }
+        None => (field.unwrap_or(false), value),
+    };
+    if address.is_empty() {
+        return Err(EndpointError::Empty);
+    }
+    if address.contains("://") {
+        return Err(EndpointError::Multiple);
+    }
+    Ok((udp, address))
+}
+
+pub fn valid_target(target: &str, socket: bool) -> bool {
+    if socket {
+        return true;
+    }
+    let Some((host, port)) = target.rsplit_once(':') else {
+        return false;
+    };
+    for c in host.chars() {
+        if c.is_whitespace() || matches!(c, ':' | '/' | '[' | ']' | '@' | '?' | '#') {
+            return false;
+        }
+    }
+    !host.is_empty() && port.parse::<u16>().is_ok()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Bind {
+    V4(u32, u16),
+    V6(u128, u16, u32),
+}
+
+#[derive(Clone, Copy)]
+pub enum DialError {
+    NonLoopback,
+    Duplicate,
+}
+
+/// Entries span both TOML and command-line mappings. Only the OS assigns port zero.
+#[derive(Drop)]
+pub struct Mappings {
+    paths: BTreeSet<(bool, String)>,
+    binds: BTreeSet<(bool, Bind)>,
+}
+
+impl Mappings {
+    pub fn new() -> Self {
+        Mappings {
+            paths: BTreeSet::new(),
+            binds: BTreeSet::new(),
+        }
+    }
+
+    pub fn expose(&mut self, udp: bool, path: &str) -> bool {
+        self.paths.insert((udp, path.to_owned()))
+    }
+
+    pub fn dial(
+        &mut self,
+        udp: bool,
+        bind: Bind,
+        allow_non_loopback: bool,
+    ) -> Result<Bind, DialError>
+        ensures {
+            allow_non_loopback ≡ false → elim result [
+                Ok bind ↦ elim bind [
+                    types.proxy-Bind.V4 ip _ ↦ (2130706432 ≤ ip) × (ip < 2147483648)
+                    | types.proxy-Bind.V6 ip _ _ ↦ ip ≡ 1
+                ] | Err _ ↦ ⊤
+            ]
+        }
+    {
+        let port = match bind {
+            Bind::V4(ip, port) => {
+                if !allow_non_loopback && (ip < 0x7f000000 || ip >= 0x80000000) {
+                    return Err(DialError::NonLoopback);
+                }
+                port
+            }
+            Bind::V6(ip, port, _) => {
+                if !allow_non_loopback && ip != 1 {
+                    return Err(DialError::NonLoopback);
+                }
+                port
+            }
+        };
+        if port != 0 && !self.binds.insert((udp, bind)) {
+            return Err(DialError::Duplicate);
+        }
+        Ok(bind)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum PathError {
+    Empty,
+    Invalid(kixel_net::path::Error),
+}
+
+pub fn proxy_path(path: &str) -> Result<&str, PathError> {
+    if path.is_empty() {
+        return Err(PathError::Empty);
+    }
+    kixel_net::Path::new(path).map_err(PathError::Invalid)?;
+    Ok(path)
+}

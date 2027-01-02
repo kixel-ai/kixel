@@ -1,0 +1,92 @@
+#[derive(Clone, Copy)]
+pub enum UrlError {
+    Plaintext,
+    Jwt,
+    Userinfo,
+}
+
+// Recognize the preimage of exactly "jwt" under form name decoding. Each
+// letter can be literal or one percent escape. '+' maps to space, and
+// malformed escapes and invalid UTF-8 can never produce these ASCII bytes.
+// Only raw '&' starts a new name. Skip mismatches and values until then.
+#[derive(Clone, Copy)]
+enum Name {
+    Start,
+    Percent,
+    Percent6,
+    J,
+    JPercent,
+    JPercent7,
+    Jw,
+    JwPercent,
+    JwPercent7,
+    Jwt,
+    Other,
+}
+
+fn letter(state: Name, byte: u8) -> Name
+    ensures { result ≡ specs.letter state byte }
+{
+    use Name::*;
+    match (state, byte) {
+        (Start, b'j') => J,
+        (Start, b'%') => Percent,
+        (Percent, b'6') => Percent6,
+        (Percent6, b'A' | b'a') => J,
+        (J, b'w') => Jw,
+        (J, b'%') => JPercent,
+        (JPercent, b'7') => JPercent7,
+        (JPercent7, b'7') => Jw,
+        (Jw, b't') => Jwt,
+        (Jw, b'%') => JwPercent,
+        (JwPercent, b'7') => JwPercent7,
+        (JwPercent7, b'4') => Jwt,
+        _ => Other,
+    }
+}
+
+fn has_jwt(query: &[u8]) -> bool
+    ensures { result ≡ specs.has_jwt query.now }
+{
+    let mut state = Name::Start;
+    for &byte in query {
+        if matches!(byte, b'&' | b'=') && matches!(state, Name::Jwt) {
+            return true;
+        }
+        state = if byte == b'&' {
+            Name::Start
+        } else {
+            letter(state, byte)
+        };
+    }
+    matches!(state, Name::Jwt)
+}
+
+/// The URL parser supplies a canonical scheme and the raw query, without '?'.
+pub fn ensure_secure_url(
+    scheme: &[u8],
+    query: &[u8],
+    username: bool,
+    password: bool,
+) -> Result<(), UrlError>
+    ensures {
+        result ≡ Ok tt → (specs.tls scheme.now ≡ true) × (specs.has_jwt query.now ≡ false)
+            × (username ≡ false) × (password ≡ false)
+    }
+{
+    if !(scheme == &b"https"[..]
+        || scheme == &b"moqt"[..]
+        || scheme == &b"moql"[..]
+        || scheme == &b"wss"[..]
+        || scheme == &b"tls"[..])
+    {
+        return Err(UrlError::Plaintext);
+    }
+    if has_jwt(query) {
+        return Err(UrlError::Jwt);
+    }
+    if username || password {
+        return Err(UrlError::Userinfo);
+    }
+    Ok(())
+}

@@ -1,13 +1,16 @@
 //! Configuration loading and resolution for the kixel node.
 
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::BTreeSet,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
-use base64::Engine;
+use kixel_config::{
+    Bind, Credentials, DialError, EndpointError, JwtError, PathError, PeerError, Pins, RootError,
+    Source, Tls, UpstreamToken, UrlError,
+};
 use serde::Deserialize;
 
 use crate::{
@@ -141,6 +144,14 @@ impl KixelSetting {
     }
 }
 
+fn selected<T: Default>(source: Option<Source>, cli: T, file: T) -> T {
+    match source {
+        Some(Source::Cli) => cli,
+        Some(Source::File) => file,
+        None => T::default(),
+    }
+}
+
 impl Cli {
     pub(crate) fn resolve(self) -> Result<NodeConfig> {
         let (mut relay, mut file) = if let Some(path) = &self.config {
@@ -163,42 +174,12 @@ impl Cli {
         if let Some(key) = self.listen_key {
             relay.listen.config.tls.key = vec![key];
         }
-        if self.auth_key.is_some() {
-            file.auth_key = self.auth_key;
-        }
-        if !self.mesh_ca.is_empty() {
-            file.mesh_ca = self.mesh_ca;
-        }
-        if self.peer_cert.is_some() {
-            file.peer_cert = self.peer_cert;
-        }
-        if self.peer_key.is_some() {
-            file.peer_key = self.peer_key;
-        }
-        if self.token_file.is_some() {
-            file.token_file = self.token_file;
-        }
-        if self.kixel.is_some() {
-            file.kixel = self.kixel.map(KixelSetting::Bool);
-        }
-        let limit_routing =
-            relay.kixel.client != Default::default() || relay.kixel.peer != Default::default();
         file.expose.extend(self.expose);
         file.dial.extend(self.dial);
-        if !self.upstreams.is_empty() {
-            file.upstream.extend(
-                self.upstreams
-                    .into_iter()
-                    .map(|endpoint| EndpointInput::Object(Box::new(endpoint))),
-            );
-        }
-        if !self.peers.is_empty() {
-            file.peer.extend(
-                self.peers
-                    .into_iter()
-                    .map(|endpoint| EndpointInput::Object(Box::new(endpoint))),
-            );
-        }
+        file.upstream
+            .extend(self.upstreams.into_iter().map(EndpointInput::from));
+        file.peer
+            .extend(self.peers.into_iter().map(EndpointInput::from));
         file.revoked_certs.extend(self.revoked_certs);
         let revoked_certs: BTreeSet<String> = file
             .revoked_certs
@@ -206,81 +187,83 @@ impl Cli {
             .map(|hash| normalize_hash(hash))
             .collect::<Result<_>>()?;
 
-        ensure!(
-            self.control.is_some() || self.control_token_file.is_none(),
-            "--control-token-file needs --control"
-        );
-        if self.control.is_some() {
-            ensure!(
-                file.peer.is_empty()
-                    && file.upstream.is_empty()
-                    && revoked_certs.is_empty()
-                    && file.auth_key.is_none()
-                    && file.token_file.is_none()
-                    && file.mesh_ca.is_empty()
-                    && file.peer_cert.is_none()
-                    && file.peer_key.is_none()
-                    && file
-                        .kixel
-                        .as_ref()
-                        .and_then(KixelSetting::enabled)
-                        .is_none()
-                    && relay.cluster.listen.cert.is_empty()
-                    && relay.cluster.listen.key.is_empty()
-                    && relay.cluster.listen.root.is_empty()
-                    && relay.connect.tls == Default::default(),
-                "--control owns peers, upstreams, credentials, mesh TLS, revocations and kixel.enabled"
-            );
-            ensure!(
-                relay.stats == Default::default() && relay.cluster.tier.is_none(),
-                "--control owns stats and cluster.tier"
-            );
-        }
-        let auth_key = file
-            .auth_key
+        let listener = &relay.cluster.listen;
+        let plan = kixel_config::resolve(kixel_config::Settings {
+            control: self.control.is_some(),
+            control_token: self.control_token_file.is_some(),
+            peers: file.peer.len(),
+            upstreams: file.upstream.len(),
+            revocations: revoked_certs.len(),
+            cli: Credentials {
+                auth_key: self.auth_key.is_some(),
+                token_file: self.token_file.is_some(),
+                mesh: Tls {
+                    cert: self.peer_cert.is_some(),
+                    key: self.peer_key.is_some(),
+                    root: !self.mesh_ca.is_empty(),
+                },
+            },
+            file: Credentials {
+                auth_key: file.auth_key.is_some(),
+                token_file: file.token_file.is_some(),
+                mesh: Tls {
+                    cert: file.peer_cert.is_some(),
+                    key: file.peer_key.is_some(),
+                    root: !file.mesh_ca.is_empty(),
+                },
+            },
+            listener: Tls {
+                cert: !listener.cert.is_empty(),
+                key: !listener.key.is_empty(),
+                root: !listener.root.is_empty(),
+            },
+            connect_tls: relay.connect.tls != Default::default(),
+            stats: relay.stats != Default::default(),
+            tier: relay.cluster.tier.is_some(),
+            cli_kixel: self.kixel,
+            file_kixel: file.kixel.as_ref().and_then(KixelSetting::enabled),
+            cli_allow: self.allow_non_loopback,
+            file_allow: file.allow_non_loopback,
+        })
+        .map_err(anyhow::Error::msg)?;
+        let token_file = selected(plan.token_file, self.token_file, file.token_file);
+        let peer_cert = selected(plan.peer_cert, self.peer_cert, file.peer_cert);
+        let peer_key = selected(plan.peer_key, self.peer_key, file.peer_key);
+        let mesh_ca = selected(plan.mesh_ca, self.mesh_ca, file.mesh_ca);
+        let auth_key = selected(plan.auth_key, self.auth_key, file.auth_key)
             .as_ref()
             .map(moq_auth::VerifyingKey::from_file)
             .transpose()
             .context("failed to load --auth-key")?;
-        let needs_kixel = limit_routing
-            || !file.expose.is_empty()
-            || !file.dial.is_empty()
-            || file
-                .upstream
-                .iter()
-                .chain(&file.peer)
-                .any(EndpointInput::has_kixel_routing);
-        let kixel = file
-            .kixel
-            .as_ref()
-            .and_then(KixelSetting::enabled)
-            .unwrap_or(needs_kixel);
-        ensure!(
-            kixel || !needs_kixel,
-            "kixel.enabled=true is required for dial/accept/push/listen routing, TCP/UDP proxies or kixel limits"
-        );
-        let proxy = resolve_proxies(
-            file.expose,
-            file.dial,
-            self.allow_non_loopback.unwrap_or(file.allow_non_loopback),
-        )?;
-        if let Some(cert) = file.peer_cert.clone() {
+        let routing = kixel_config::routing(
+            plan.enabled,
+            relay.kixel.client != Default::default(),
+            relay.kixel.peer != Default::default(),
+            file.expose.len(),
+            file.dial.len(),
+            file.upstream.iter().map(EndpointInput::routing).collect(),
+            file.peer.iter().map(EndpointInput::routing).collect(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let kixel = routing.enabled;
+        let proxy = resolve_proxies(file.expose, file.dial, plan.allow_non_loopback)?;
+        if let Some(cert) = peer_cert {
             if relay.cluster.listen.bind.is_some() {
                 relay.cluster.listen.cert = vec![cert.clone()];
             }
-            relay.connect.tls.cert = Some(cert.clone());
+            relay.connect.tls.cert = Some(cert);
         }
-        if let Some(key) = file.peer_key.clone() {
+        if let Some(key) = peer_key {
             if relay.cluster.listen.bind.is_some() {
                 relay.cluster.listen.key = vec![key.clone()];
             }
-            relay.connect.tls.key = Some(key.clone());
+            relay.connect.tls.key = Some(key);
         }
-        if !file.mesh_ca.is_empty() {
+        if !mesh_ca.is_empty() {
             if relay.cluster.listen.bind.is_some() {
-                relay.cluster.listen.root = file.mesh_ca.clone();
+                relay.cluster.listen.root = mesh_ca.clone();
             }
-            relay.connect.tls.root = file.mesh_ca;
+            relay.connect.tls.root = mesh_ca;
             relay.connect.tls.system_roots.get_or_insert(true);
         }
         // The public listener is JWT-only. Keep the mesh CA on the dedicated
@@ -290,77 +273,54 @@ impl Cli {
         relay.cluster.connect.clear();
         relay.cluster.token = None;
         relay.kixel.enabled = Some(kixel);
-        ensure!(
-            (!relay.listen.config.tls.cert.is_empty() && !relay.listen.config.tls.key.is_empty())
-                || !relay.listen.config.tls.generate.is_empty(),
-            "public listener needs [listen.tls] cert/key, [listen.tls] generate, or --listen-cert and --listen-key"
-        );
-        let has_outbound_peer = file.peer.iter().any(|input| match input {
-            EndpointInput::Url(_) => true,
-            EndpointInput::Object(endpoint) => endpoint.url.is_some(),
-        });
-        let has_inbound_peer = file.peer.iter().any(|input| match input {
-            EndpointInput::Url(_) => false,
-            EndpointInput::Object(endpoint) => endpoint.url.is_none(),
-        });
-        if has_outbound_peer {
-            ensure!(
-                !relay.connect.tls.root.is_empty()
-                    && relay.connect.tls.cert.is_some()
-                    && relay.connect.tls.key.is_some(),
-                "local peers need --mesh-ca, --peer-cert, and --peer-key for [connect.tls] mTLS"
-            );
-        }
-        ensure!(
-            !has_inbound_peer || relay.cluster.listen.bind.is_some(),
-            "inbound-only peers need --cluster-listen"
-        );
-        ensure!(
-            self.control.is_some()
-                || relay.cluster.listen.bind.is_none()
-                || (!relay.cluster.listen.root.is_empty()
-                    && !relay.cluster.listen.cert.is_empty()
-                    && !relay.cluster.listen.key.is_empty()),
-            "--cluster-listen needs --mesh-ca, --peer-cert, and --peer-key"
-        );
+        let public = &relay.listen.config.tls;
+        let client = &relay.connect.tls;
+        let server = &relay.cluster.listen;
+        kixel_config::validate_tls(
+            plan.control,
+            routing,
+            !public.cert.is_empty(),
+            !public.key.is_empty(),
+            !public.generate.is_empty(),
+            Tls {
+                cert: client.cert.is_some(),
+                key: client.key.is_some(),
+                root: !client.root.is_empty(),
+            },
+            server.bind.is_some(),
+            Tls {
+                cert: !server.cert.is_empty(),
+                key: !server.key.is_empty(),
+                root: !server.root.is_empty(),
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
 
         for input in file.upstream {
             let endpoint = input.into_endpoint();
-            let url = endpoint.url.context("upstream URL cannot be empty")?;
-            ensure!(!url.is_empty(), "upstream URL cannot be empty");
-            ensure_secure_url(&url)?;
-            let token_path = endpoint.token_file.as_ref().or(file.token_file.as_ref());
-            let token = token_path.map(|path| read_token(path)).transpose()?;
-            ensure!(
-                token.is_some(),
-                "upstream {url} needs token_file or KIXEL_TOKEN_FILE"
-            );
-            let root_from_token = token.as_deref().map(token_root).transpose()?;
-            let url_root = url::Url::parse(&url)
-                .with_context(|| format!("invalid upstream URL {url:?}"))?
-                .path()
-                .trim_matches('/')
-                .to_owned();
-            if let Some(token_root) = root_from_token.as_deref().filter(|root| !root.is_empty())
-                && !url_root.is_empty()
-            {
-                let token_root = token_root
-                    .parse::<moq_auth::Prefix>()
-                    .with_context(|| format!("invalid token root {token_root:?}"))?;
-                ensure!(
-                    token_root.overlaps(&url_root),
-                    "upstream token root {token_root} does not overlap URL root {url_root:?}"
-                );
+            let url =
+                kixel_config::upstream_url(endpoint.url.as_deref()).map_err(anyhow::Error::msg)?;
+            let parsed = secure_url(url)?;
+            let source =
+                kixel_config::upstream_token(endpoint.token_file.is_some(), token_file.is_some())
+                    .map_err(|()| {
+                    anyhow::anyhow!("upstream {url} needs token_file or KIXEL_TOKEN_FILE")
+                })?;
+            let path = match source {
+                UpstreamToken::Endpoint => endpoint.token_file.as_ref(),
+                UpstreamToken::Global => token_file.as_ref(),
             }
-            let local_root = endpoint.root.clone().unwrap_or(url_root);
+            .context("missing selected upstream credential")?;
+            let token = read_token(path)?;
+            let url_root = parsed.path().trim_matches('/');
+            upstream_root(&token, url_root)?;
+            let local_root = endpoint.root.as_deref().unwrap_or(url_root);
             let mut peer = moq_relay::cluster::Peer::new(url)
+                .with_token(token)
                 .with_upstream(true)
                 .with_cost(endpoint.cost.unwrap_or(UPSTREAM_COST));
             if !local_root.is_empty() {
                 peer = peer.with_root(local_root);
-            }
-            if let Some(token) = token {
-                peer = peer.with_token(token);
             }
             if kixel {
                 peer = peer
@@ -376,42 +336,32 @@ impl Cli {
         }
 
         let mut admission_peers = Vec::new();
-        let mut peer_ids = HashSet::new();
-        let mut peer_hashes = HashSet::new();
+        let mut peers = kixel_config::Peers::new(revoked_certs.iter().cloned().collect());
         for input in file.peer {
             let endpoint = input.into_endpoint();
-            ensure!(
-                endpoint.token_file.is_none(),
-                "local peers use [connect.tls] mTLS and cannot use a JWT token"
-            );
+            kixel_config::peer_credentials(endpoint.token_file.is_some())
+                .map_err(anyhow::Error::msg)?;
             let cert_hashes: BTreeSet<String> = endpoint
                 .cert_hashes
                 .iter()
                 .map(|hash| normalize_hash(hash.as_str()))
                 .collect::<Result<_>>()?;
-            for hash in &cert_hashes {
-                ensure!(
-                    peer_hashes.insert(hash.clone()),
-                    "duplicate peer certificate hash {hash}"
-                );
-            }
-            let url = endpoint.url.clone();
-            if let Some(url) = &url {
-                ensure!(!url.is_empty(), "peer URL cannot be empty");
+            let pins = peers
+                .register(cert_hashes.iter().cloned().collect())
+                .map_err(|hash| anyhow::anyhow!("duplicate peer certificate hash {hash}"))?;
+            let url = kixel_config::peer_url(endpoint.url.as_deref(), cert_hashes.len())
+                .map_err(anyhow::Error::msg)?;
+            if let Some(url) = url {
                 ensure_secure_url(url)?;
-            } else {
-                ensure!(
-                    !cert_hashes.is_empty(),
-                    "inbound-only peers need at least one cert_hashes entry"
-                );
             }
-            let id = endpoint
-                .id
-                .clone()
-                .or_else(|| url.clone())
-                .or_else(|| cert_hashes.iter().next().cloned())
+            let id = peers
+                .identify(
+                    endpoint.id,
+                    url.map(str::to_owned),
+                    cert_hashes.first().cloned(),
+                )
+                .map_err(|id| anyhow::anyhow!("duplicate peer id {id:?}"))?
                 .context("peer needs id or URL")?;
-            ensure!(peer_ids.insert(id.clone()), "duplicate peer id {id:?}");
             let publish = prefixes_or_all(&endpoint.publish)?;
             let subscribe = prefixes_or_all(&endpoint.subscribe)?;
             let push = prefixes_or_empty(&endpoint.push)?;
@@ -436,13 +386,10 @@ impl Cli {
                 peer = peer
                     .with_import(publish.clone())
                     .with_export(subscribe.clone());
-                if cert_hashes.is_empty() {
-                    relay.cluster.connect.push(peer);
-                } else {
-                    let pins: Vec<_> = cert_hashes.difference(&revoked_certs).collect();
-                    if !pins.is_empty() {
-                        relay.cluster.connect.push(peer.with_fingerprints(pins));
-                    }
+                match pins {
+                    Pins::Unpinned => relay.cluster.connect.push(peer),
+                    Pins::Require(pins) => relay.cluster.connect.push(peer.with_fingerprints(pins)),
+                    Pins::Revoked => {}
                 }
             }
             admission_peers.push(PeerAdmission {
@@ -480,23 +427,23 @@ impl Endpoint {
     }
 
     pub(crate) fn from_cli_peer(value: String) -> Result<Self, String> {
-        let mut parts = value.split(',');
-        let url = parts.next().unwrap_or_default().to_owned();
-        if url.is_empty() {
-            return Err("--peer needs a URL".into());
-        }
-        let mut endpoint = Self::from_url(url);
-        for part in parts {
-            let Some(hash) = part.strip_prefix("cert=").filter(|hash| !hash.is_empty()) else {
-                return Err("--peer metadata must use cert=HASH".into());
-            };
-            endpoint
-                .cert_hashes
-                .push(CertificateHash::Text(hash.into()));
-        }
-        Ok(endpoint)
+        let (url, hashes) = kixel_config::peer(&value).map_err(|error| match error {
+            PeerError::Url => "--peer needs a URL",
+            PeerError::Metadata => "--peer metadata must use cert=HASH",
+        })?;
+        Ok(Self {
+            cert_hashes: hashes.into_iter().map(CertificateHash::Text).collect(),
+            ..Self::from_url(url)
+        })
     }
 }
+
+impl From<Endpoint> for EndpointInput {
+    fn from(endpoint: Endpoint) -> Self {
+        Self::Object(Box::new(endpoint))
+    }
+}
+
 impl EndpointInput {
     pub(crate) fn into_endpoint(self) -> Endpoint {
         match self {
@@ -505,17 +452,22 @@ impl EndpointInput {
         }
     }
 
-    fn has_kixel_routing(&self) -> bool {
+    fn routing(&self) -> kixel_config::Endpoint {
         match self {
-            Self::Url(_) => false,
-            Self::Object(endpoint) => [
-                &endpoint.dial,
-                &endpoint.accept,
-                &endpoint.push,
-                &endpoint.listen,
-            ]
-            .iter()
-            .any(|scope| !scope.values().is_empty()),
+            Self::Url(_) => kixel_config::Endpoint {
+                url: true,
+                dial: false,
+                accept: false,
+                push: false,
+                listen: false,
+            },
+            Self::Object(endpoint) => kixel_config::Endpoint {
+                url: endpoint.url.is_some(),
+                dial: !endpoint.dial.values().is_empty(),
+                accept: !endpoint.accept.values().is_empty(),
+                push: !endpoint.push.values().is_empty(),
+                listen: !endpoint.listen.values().is_empty(),
+            },
         }
     }
 }
@@ -531,59 +483,39 @@ pub(crate) fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)
     if let Some(KixelSetting::Table(kixel)) = &settings.kixel {
         table.insert("kixel".into(), kixel.clone().into());
     }
-    ensure!(
-        !table.contains_key("auth"),
-        "auth configuration is controlled by kixel and cannot be set"
-    );
-    if let Some(cluster) = table.get("cluster").and_then(toml::Value::as_table) {
-        for key in ["connect", "token", "api", "lan"] {
-            ensure!(
-                !cluster.contains_key(key),
-                "cluster.{key} is not supported by kixel"
-            );
-        }
-    }
-    let section = |path: [&str; 2]| {
-        table
-            .get(path[0])
-            .and_then(|outer| outer.get(path[1]))
+    let section = |name: &str| table.get(name).and_then(toml::Value::as_table);
+    let nested = |name, sub: &str| {
+        section(name)
+            .and_then(|t| t.get(sub))
             .and_then(toml::Value::as_table)
     };
-    ensure!(
-        !section(["listen", "tls"]).is_some_and(|tls| tls.contains_key("root")),
-        "[listen.tls] root is not supported by kixel; public listeners are JWT-only"
-    );
-    // `resolve` writes each of these over the relay setting, losing its value.
-    const CONNECT: [&str; 2] = ["connect", "tls"];
-    const LISTEN: [&str; 2] = ["cluster", "listen"];
-    let (cert, key) = (settings.peer_cert.is_some(), settings.peer_key.is_some());
-    let root = !settings.mesh_ca.is_empty();
-    for (name, set, path, key) in [
-        ("peer_cert", cert, CONNECT, "cert"),
-        ("peer_cert", cert, LISTEN, "cert"),
-        ("peer_key", key, CONNECT, "key"),
-        ("peer_key", key, LISTEN, "key"),
-        ("mesh_ca", root, CONNECT, "root"),
-        ("mesh_ca", root, LISTEN, "root"),
-        (
-            "cluster_listen",
-            settings.cluster_listen.is_some(),
-            LISTEN,
-            "bind",
-        ),
-    ] {
-        ensure!(
-            !set || !section(path).is_some_and(|table| table.contains_key(key)),
-            "{name} conflicts with [{}] {key}; set only one",
-            path.join(".")
-        );
-    }
-    for key in ["web", "internal"] {
-        ensure!(
-            !table.contains_key(key),
-            "[{key}] is not supported by kixel"
-        );
-    }
+    let fields = |section: Option<&toml::Table>| Tls {
+        cert: section.is_some_and(|t| t.contains_key("cert")),
+        key: section.is_some_and(|t| t.contains_key("key")),
+        root: section.is_some_and(|t| t.contains_key("root")),
+    };
+    let cluster = |key: &str| section("cluster").is_some_and(|t| t.contains_key(key));
+    let listen = nested("cluster", "listen");
+    kixel_config::validate_tables(kixel_config::Tables {
+        auth: table.contains_key("auth"),
+        connect: cluster("connect"),
+        token: cluster("token"),
+        api: cluster("api"),
+        lan: cluster("lan"),
+        public_root: fields(nested("listen", "tls")).root,
+        wrapper: Tls {
+            cert: settings.peer_cert.is_some(),
+            key: settings.peer_key.is_some(),
+            root: !settings.mesh_ca.is_empty(),
+        },
+        client: fields(nested("connect", "tls")),
+        server: fields(listen),
+        cluster_listen: settings.cluster_listen.is_some(),
+        bind: listen.is_some_and(|t| t.contains_key("bind")),
+        web: table.contains_key("web"),
+        internal: table.contains_key("internal"),
+    })
+    .map_err(anyhow::Error::msg)?;
     Ok((
         table.try_into().context("invalid relay configuration")?,
         settings,
@@ -595,11 +527,7 @@ fn parse_bind(value: &str) -> Result<moq_tokio::listen::Bind> {
         .map_err(|err| anyhow::anyhow!("invalid listen address {value:?}: {err}"))
 }
 pub(crate) fn parse_bool(value: &str) -> Result<bool, String> {
-    match value {
-        "true" | "1" | "yes" => Ok(true),
-        "false" | "0" | "no" => Ok(false),
-        _ => Err(format!("invalid boolean {value:?}")),
-    }
+    kixel_config::parse_bool(value).ok_or_else(|| format!("invalid boolean {value:?}"))
 }
 pub(crate) fn read_token(path: &Path) -> Result<String> {
     let token = std::fs::read_to_string(path)
@@ -612,27 +540,45 @@ pub(crate) fn read_token(path: &Path) -> Result<String> {
     Ok(token.trim().to_owned())
 }
 pub(crate) fn token_root(token: &str) -> Result<String> {
-    let payload = token
-        .split('.')
-        .nth(1)
-        .context("upstream token has no JWT payload")?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload)
-        .context("upstream token payload is not base64url")?;
-    let claims: moq_auth::Claims = serde_json::from_slice(&bytes)
-        .context("upstream token payload is not a MoQ claims object")?;
-    Ok(claims.root)
+    upstream_root(token, "")
+}
+
+fn upstream_root(token: &str, url_root: &str) -> Result<String> {
+    use base64::DecodeError;
+
+    let bytes = kixel_config::token_payload(token).map_err(|error| {
+        let error = match error {
+            JwtError::Missing => return anyhow::anyhow!("upstream token has no JWT payload"),
+            JwtError::InvalidByte(index, byte) => DecodeError::InvalidByte(index, byte),
+            JwtError::Length(len) => DecodeError::InvalidLength(len),
+            JwtError::Padding => DecodeError::InvalidPadding,
+            JwtError::LastSymbol(offset, symbol, symbol_value) => DecodeError::InvalidLastSymbol {
+                offset,
+                symbol,
+                symbol_value,
+            },
+        };
+        anyhow::Error::new(error).context("upstream token payload is not base64url")
+    })?;
+    // Deserialize the complete upstream type. A separate root-only JSON
+    // schema would silently accept claims which moq_auth rejects.
+    let claims = serde_json::from_slice::<moq_auth::Claims>(&bytes)
+        .map(|claims| kixel_config::Claims { root: claims.root })
+        .map_err(|error| error.to_string());
+    kixel_config::token_root(claims, url_root).map_err(|error| match error {
+        RootError::Claims(reason) => {
+            anyhow::Error::msg(reason).context("upstream token payload is not a MoQ claims object")
+        }
+        RootError::Invalid(root, error) => {
+            anyhow::Error::new(prefix_error(error)).context(format!("invalid token root {root:?}"))
+        }
+        RootError::Disjoint(root) => {
+            anyhow::anyhow!("upstream token root {root} does not overlap URL root {url_root:?}")
+        }
+    })
 }
 pub(crate) fn normalize_hash(hash: &str) -> Result<String> {
-    let bytes =
-        kixel_hash::normalize_hash(hash.trim().as_bytes()).map_err(|error| match error {
-            kixel_hash::HashError::Separators => {
-                anyhow::anyhow!("certificate hash separators must delimit hexadecimal bytes")
-            }
-            kixel_hash::HashError::Digest => {
-                anyhow::anyhow!("certificate hash must be 64 hexadecimal SHA-256 characters")
-            }
-        })?;
+    let bytes = kixel_config::normalize_hash(hash).map_err(anyhow::Error::msg)?;
     String::from_utf8(bytes).context("invalid UTF-8 in normalized certificate hash")
 }
 pub(crate) fn prefixes_or_all(input: &PrefixInput) -> Result<moq_net::Prefixes> {
@@ -648,27 +594,46 @@ pub(crate) fn prefixes_or_empty(input: &PrefixInput) -> Result<moq_net::Prefixes
     }
 }
 pub(crate) fn ensure_secure_url(value: &str) -> Result<()> {
-    let url = url::Url::parse(value).with_context(|| format!("invalid peer URL {value:?}"))?;
-    ensure!(
-        matches!(url.scheme(), "https" | "moqt" | "moql" | "wss" | "tls"),
-        "peer URL must use TLS (https, moqt, moql, wss, or tls)"
-    );
-    ensure!(
-        !url.query_pairs().any(|(name, _)| name == "jwt"),
-        "peer URL cannot carry a JWT; use token_file or KIXEL_TOKEN_FILE"
-    );
-    ensure!(
-        url.username().is_empty() && url.password().is_none(),
-        "peer URL cannot carry userinfo credentials"
-    );
-    Ok(())
+    secure_url(value).map(drop)
 }
+
+fn secure_url(value: &str) -> Result<url::Url> {
+    let url = url::Url::parse(value).with_context(|| format!("invalid peer URL {value:?}"))?;
+    kixel_config::ensure_secure_url(
+        url.scheme().as_bytes(),
+        url.query().unwrap_or_default().as_bytes(),
+        !url.username().is_empty(),
+        url.password().is_some(),
+    )
+    .map_err(|error| {
+        anyhow::anyhow!(match error {
+            UrlError::Plaintext => "peer URL must use TLS (https, moqt, moql, wss, or tls)",
+            UrlError::Jwt => "peer URL cannot carry a JWT; use token_file or KIXEL_TOKEN_FILE",
+            UrlError::Userinfo => "peer URL cannot carry userinfo credentials",
+        })
+    })?;
+    Ok(url)
+}
+
+fn prefix_error(error: kixel_config::InvalidPrefix) -> moq_net::InvalidPrefix {
+    use kixel_config::InvalidPrefix as From;
+    use moq_net::InvalidPrefix as To;
+    match error {
+        From::Wildcard(text) => To::Wildcard(text),
+        From::EmptySegment => To::EmptySegment,
+        From::InvalidSegment(segment) => To::InvalidSegment(segment),
+        From::TooManySegments => To::TooManySegments,
+        From::TooLong => To::TooLong,
+    }
+}
+
 fn parse_prefixes(values: &[String]) -> Result<moq_net::Prefixes> {
     values
         .iter()
         .map(|value| {
-            value
-                .parse::<moq_auth::Prefix>()
+            kixel_config::prefix(value)
+                .map_err(prefix_error)
+                .and_then(str::parse::<moq_auth::Prefix>)
                 .map_err(|err| anyhow::anyhow!("invalid prefix {value:?}: {err}"))
         })
         .collect()
@@ -678,31 +643,49 @@ fn proxy_endpoint<'a>(
     address: &'a str,
     protocol: Option<&str>,
 ) -> Result<(ProxyProtocol, &'a str)> {
-    let parse = |value| match value {
-        "tcp" => Ok(ProxyProtocol::Tcp),
-        "udp" => Ok(ProxyProtocol::Udp),
-        _ => anyhow::bail!("unsupported proxy protocol {value:?}"),
-    };
-    let configured = protocol.map(parse).transpose()?;
-    let (protocol, address) = match address.split_once("://") {
-        Some((scheme, address)) => {
-            let scheme = parse(scheme)?;
-            ensure!(
-                configured.is_none_or(|p| p == scheme),
-                "proxy protocol conflicts with endpoint scheme"
-            );
-            (scheme, address)
-        }
-        None => (configured.unwrap_or(ProxyProtocol::Tcp), address),
-    };
-    ensure!(!address.is_empty(), "proxy address cannot be empty");
-    ensure!(!address.contains("://"), "multiple proxy endpoint schemes");
-    Ok((protocol, address))
+    let (udp, address) =
+        kixel_config::proxy_endpoint(address, protocol).map_err(|error| match error {
+            EndpointError::Protocol => anyhow::anyhow!(
+                "unsupported proxy protocol {:?}",
+                protocol.unwrap_or_default()
+            ),
+            EndpointError::Scheme => anyhow::anyhow!(
+                "unsupported proxy protocol {:?}",
+                address.split("://").next().unwrap_or_default()
+            ),
+            EndpointError::Conflict => {
+                anyhow::anyhow!("proxy protocol conflicts with endpoint scheme")
+            }
+            EndpointError::Empty => anyhow::anyhow!("proxy address cannot be empty"),
+            EndpointError::Multiple => anyhow::anyhow!("multiple proxy endpoint schemes"),
+        })?;
+    Ok((
+        if udp {
+            ProxyProtocol::Udp
+        } else {
+            ProxyProtocol::Tcp
+        },
+        address,
+    ))
 }
 
 fn proxy_path(path: &str) -> Result<moq_net::Path> {
-    ensure!(!path.is_empty(), "proxy path cannot be empty");
-    moq_net::Path::new(path).with_context(|| format!("invalid proxy path {path:?}"))
+    use kixel_config::Error as From;
+    use moq_net::path::Error as To;
+    match kixel_config::proxy_path(path) {
+        Ok(valid) => moq_net::Path::new(valid),
+        Err(PathError::Empty) => anyhow::bail!("proxy path cannot be empty"),
+        Err(PathError::Invalid(error)) => Err(match error {
+            From::TooLong => To::TooLong,
+            From::EmptySegment => To::EmptySegment,
+            From::InvalidEscape => To::InvalidEscape,
+            From::TooDeep => To::TooDeep,
+            From::Wildcard => To::Wildcard,
+            From::Navigation => To::Navigation,
+            From::ControlChar => To::ControlChar,
+        }),
+    }
+    .with_context(|| format!("invalid proxy path {path:?}"))
 }
 
 fn resolve_proxies(
@@ -711,23 +694,17 @@ fn resolve_proxies(
     allow_non_loopback: bool,
 ) -> Result<ProxyConfig> {
     let mut proxy = ProxyConfig::default();
-    let mut paths = HashSet::new();
+    let mut mappings = kixel_config::Mappings::new();
     for mapping in expose {
         let (protocol, target) = proxy_endpoint(&mapping.target, mapping.protocol.as_deref())?;
         // Validate HOST:PORT without resolving DNS until a connection arrives.
         ensure!(
-            target.parse::<SocketAddr>().is_ok()
-                || target.rsplit_once(':').is_some_and(|(host, port)| {
-                    !host.is_empty()
-                        && !host.contains([':', '/', '[', ']', '@', '?', '#'])
-                        && !host.contains(char::is_whitespace)
-                        && port.parse::<u16>().is_ok()
-                }),
+            kixel_config::valid_target(target, target.parse::<SocketAddr>().is_ok()),
             "invalid expose target {target:?}, expected HOST:PORT"
         );
         let path = proxy_path(&mapping.path)?;
         ensure!(
-            paths.insert((protocol, path.clone())),
+            mappings.expose(protocol == ProxyProtocol::Udp, path.as_str()),
             "duplicate {protocol:?} expose path {path}"
         );
         proxy.expose.push(ExposeMapping {
@@ -736,20 +713,27 @@ fn resolve_proxies(
             target: target.to_owned(),
         });
     }
-    let mut binds = HashSet::new();
     for mapping in dial {
         let (protocol, bind) = proxy_endpoint(&mapping.bind, mapping.protocol.as_deref())?;
         let bind: SocketAddr = bind
             .parse()
             .with_context(|| format!("invalid dial bind address {bind:?}"))?;
-        ensure!(
-            allow_non_loopback || bind.ip().is_loopback(),
-            "dial bind address {bind} is not loopback; pass --allow-non-loopback or set allow_non_loopback = true"
-        );
-        ensure!(
-            bind.port() == 0 || binds.insert((protocol, bind)),
-            "duplicate {protocol:?} dial bind {bind}"
-        );
+        let address = match bind {
+            SocketAddr::V4(addr) => Bind::V4(addr.ip().to_bits(), addr.port()),
+            SocketAddr::V6(addr) => Bind::V6(addr.ip().to_bits(), addr.port(), addr.scope_id()),
+        };
+        let bind = match mappings.dial(protocol == ProxyProtocol::Udp, address, allow_non_loopback)
+        {
+            Ok(Bind::V4(ip, port)) => SocketAddr::from((std::net::Ipv4Addr::from_bits(ip), port)),
+            Ok(Bind::V6(ip, port, scope)) => {
+                std::net::SocketAddrV6::new(std::net::Ipv6Addr::from_bits(ip), port, 0, scope)
+                    .into()
+            }
+            Err(DialError::NonLoopback) => anyhow::bail!(
+                "dial bind address {bind} is not loopback; pass --allow-non-loopback or set allow_non_loopback = true"
+            ),
+            Err(DialError::Duplicate) => anyhow::bail!("duplicate {protocol:?} dial bind {bind}"),
+        };
         proxy.dial.push(DialMapping {
             protocol,
             path: proxy_path(&mapping.path)?,
@@ -761,3 +745,6 @@ fn resolve_proxies(
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod parity;

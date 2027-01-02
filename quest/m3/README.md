@@ -86,7 +86,7 @@ Every `.rs` file in `kixel-ai/kixel` maps to an explicit quest owner:
 
 | Rust files (`crates/`) | Wave 1 `.rt` core (`mir2rs`) | Wave 2 native cutover & deletion |
 | --- | --- | --- |
-| `kixel/src/{cli,config}.rs`, `cli/test.rs`, `config/test.rs`, `tests/env.rs` | `rattle-cli-config-core.md` (`rattle/kixel_hash`, `rattle/kixel_config`) | `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |
+| `kixel/src/{cli,config}.rs`, `cli/test.rs`, `config/test.rs`, `tests/env.rs` | `rattle/kixel_hash`, `rattle/kixel_config` | `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |
 | `kixel/src/policy.rs`, `policy/test.rs` | [rattle/kixel_policy](/rattle/kixel_policy) | `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |
 | `kixel/src/control.rs`, `control/{api,identity,report,snapshot,lan}.rs`, `control/test*.rs` | `rattle-control-core.md` (`rattle/kixel_control`) | `native-control-transport-and-rind-tls.md` + `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |
 | `kixel/src/{proxy,udp}.rs`, `{proxy,udp}/test.rs` | [`rattle/kixel_proxy`](/rattle/kixel_proxy) | `native-kixel-node-binary.md` → `retire-rust-and-publish-mir2rs-crates.md` |

@@ -1,3 +1,9 @@
 repository = "kixel-ai/kixel"
 mir-url = "https://mir.moq.dev"
 crates = ["rattle/*"]
+
+# Keep this at the kixel-net commit in Cargo.lock.
+[external.kixel_net]
+git = "https://github.com/moq-dev/moq"
+rev = "eab0fa32ad2cebfb0ca63711bc1b62ce1e8fa3ec"
+path = "rattle/kixel_net"
