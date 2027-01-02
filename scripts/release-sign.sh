@@ -8,9 +8,9 @@ die() {
 
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum -- "$1"
+        sha256sum < "$1"
     elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 -- "$1"
+        shasum -a 256 < "$1"
     else
         die "neither sha256sum nor shasum is available"
     fi
@@ -32,11 +32,11 @@ key=$2
 public_key=${3-}
 
 [ -d "$dist" ] || die "distribution directory does not exist: $dist"
-[ -s "$key" ] || die "release signing key is missing or empty"
+[ -f "$key" ] && [ -s "$key" ] || die "release signing key is missing or empty"
 
 # Keep the key type explicit so a misconfigured secret cannot silently produce
 # a release signed by a different algorithm.
-if ! openssl pkey -in "$key" -text -noout 2>/dev/null | grep -q 'ASN1 OID: prime256v1'; then
+if ! openssl pkey -in "$key" -text -noout < /dev/null 2>/dev/null | grep -q 'ASN1 OID: prime256v1'; then
     die "release signing key is not a P-256 EC key"
 fi
 

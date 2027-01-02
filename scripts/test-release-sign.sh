@@ -163,6 +163,16 @@ printf '%s\n' extra > "$tmp/unlisted-tar/kixel-v0.0.0-extra.tar.gz"
 refuse "an unlisted tarball" "unlisted release archive in" \
     "$tmp/unlisted-tar" "$release"
 
+cp -R "$dist" "$tmp/unlisted-hidden"
+printf '%s\n' hidden > "$tmp/unlisted-hidden/.hidden.tar.gz"
+refuse "a hidden unlisted tarball" "unlisted release archive in" \
+    "$tmp/unlisted-hidden" "$release"
+
+cp -R "$dist" "$tmp/dir-tar"
+mkdir "$tmp/dir-tar/kixel-v0.0.0-dir.tar.gz"
+refuse "a directory disguised as a tarball" "release archive is not a regular file" \
+    "$tmp/dir-tar" "$release"
+
 cp -R "$dist" "$tmp/tampered-sums"
 printf '%s\n' tampered >> "$tmp/tampered-sums/SHA256SUMS"
 refuse "a tampered checksum file" "not signed by any of the 1 key" \
@@ -194,6 +204,10 @@ refuse "a signed single-space separator" "malformed SHA256SUMS line" \
 sign_custom_sums "$tmp/bad-path" "$first_digest  ../$first_file"
 refuse "a signed path traversal filename" "invalid filename in SHA256SUMS" \
     "$tmp/bad-path" "$release"
+
+sign_custom_sums "$tmp/bad-backslash" "$first_digest  ..\\$first_file"
+refuse "a signed backslash filename" "invalid filename in SHA256SUMS" \
+    "$tmp/bad-backslash" "$release"
 
 sign_custom_sums "$tmp/dup-entry" "$(printf '%s\n%s' "$first_line" "$first_line")"
 refuse "a signed duplicate checksum entry" "duplicate entry in SHA256SUMS" \

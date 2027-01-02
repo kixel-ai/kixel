@@ -50,11 +50,13 @@ let
     path = /. + secret;
     derivation = pkgs.hello;
     inline = "-----BEGIN PRIVATE KEY-----";
+    attrset = { inline = "-----BEGIN PRIVATE KEY-----"; };
   };
 
   # Inline token fields are rejected even when they look like absolute paths.
   inlineFields = {
     "token" = value: { token = value; };
+    "control_token" = value: { control_token = value; };
     "cluster.token" = value: { cluster.token = value; };
     "connect.tokens" = value: { connect.tokens = [ value ]; };
   };
@@ -68,13 +70,29 @@ let
     userinfo = "https://user:pass@relay.example/root";
     userinfo-user-only = "moqt://user@relay.example/root";
     userinfo-password-only = "https://:pass@relay.example/root";
+    userinfo-space = "https://user :pass@relay.example/root";
+    userinfo-tab = "https://user\t:pass@relay.example/root";
+    userinfo-newline = "https://user\n:pass@relay.example/root";
+    userinfo-leading-space = " https://user:pass@relay.example/root";
+    userinfo-special-no-slashes = "https:user:pass@relay.example/root";
+    userinfo-special-one-slash = "https:/user:pass@relay.example/root";
+    userinfo-special-backslash = "https:\\\\user:pass@relay.example/root";
     jwt-query = "https://relay.example/root?jwt=dummy-token";
     jwt-second-param = "https://relay.example/root?a=1&jwt=dummy-token";
     jwt-empty = "https://relay.example/root?a=1&jwt";
+    jwt-tab = "https://relay.example/root?j\twt=dummy-token";
+    jwt-special-no-slashes = "https:relay.example/root?jwt=dummy-token";
     jwt-encoded-upper = "https://relay.example/root?%6Awt=dummy-token";
     jwt-encoded-all = "https://relay.example/root?a=1&%6a%77%74=dummy-token";
     jwt-encoded-mid = "https://relay.example/root?j%77t=dummy-token";
     jwt-encoded-end = "https://relay.example/root?jw%74=dummy-token";
+  };
+
+  inlineTokenArgs = {
+    token-eq = [ "--token=dummy-token" ];
+    token-sep = [ "--token" "dummy-token" ];
+    control-token-eq = [ "--control-token=dummy-token" ];
+    control-token-sep = [ "--control-token" "dummy-token" ];
   };
 
   cases = {
@@ -97,6 +115,9 @@ let
         extraArgs = [
           "--allow-non-loopback"
           "--peer=https://peer.example/a%20b?x=jwt&jwt2=1,cert=00"
+          "--dial=udp://127.0.0.1:8080=alice@example.com"
+          "--dial"
+          "udp://[::1]:8081=alice@example.com"
         ];
       };
       expected = [ ];
@@ -112,6 +133,10 @@ let
     token-without-control = {
       settings = { controlTokenFile = secret; };
       expected = [ "services.kixel.controlTokenFile requires services.kixel.control" ];
+    };
+    control-query = {
+      settings = { control = "${control}?token=dummy-token"; };
+      expected = [ "services.kixel.control must not contain a query string" ];
     };
     stored-argument = {
       settings = { extraArgs = [ "--peer-key=${stored}" ]; };
@@ -142,6 +167,10 @@ let
     settings = { extraArgs = [ "--peer=${url},cert=00" ]; };
     expected = [ "services.kixel.extraArgs must not contain URL credentials (userinfo or jwt query parameter)" ];
   }) badUrls
+  // lib.mapAttrs' (kind: args: lib.nameValuePair "extraArgs-inline-${kind}" {
+    settings = { extraArgs = args; };
+    expected = [ "services.kixel.extraArgs must not pass inline token flags (--token or --control-token)" ];
+  }) inlineTokenArgs
   // lib.mapAttrs' (kind: url: lib.nameValuePair "settings-list-url-${kind}" {
     settings = { settings.upstream = [ url ]; };
     expected = [ "services.kixel.settings must not contain URL credentials (userinfo or jwt query parameter): upstream" ];

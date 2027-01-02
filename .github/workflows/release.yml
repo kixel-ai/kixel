@@ -90,8 +90,9 @@ jobs:
             "${RELEASE_TAG}" linux-x86_64 \
             "${RELEASE_TAG}" macos-aarch64)
           actual=$(
-            for path in dist/*.tar.gz; do
-              test -s "$path" || {
+            for path in dist/*.tar.gz dist/.*.tar.gz; do
+              [ -e "$path" ] || [ -L "$path" ] || continue
+              test -f "$path" && test -s "$path" || {
                 echo "missing or empty release archive: $path" >&2
                 exit 1
               }
@@ -140,10 +141,24 @@ jobs:
             --load image
           test "$(docker run --rm --platform linux/amd64 "kixel-smoke:${RELEASE_TAG}" --version)" = "kixel ${RELEASE_TAG#v}"
       - name: Create draft GitHub release
+        id: draft
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          options=(--draft)
+          releases=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases")
+          published=$(jq -r --arg tag "${RELEASE_TAG}" \
+            '[.[][] | select(.draft == false and .tag_name == $tag) | .id] | length' <<<"$releases")
+          test "$published" -eq 0 || {
+            echo "release ${RELEASE_TAG} is already published" >&2
+            exit 1
+          }
+          while IFS= read -r stale_id; do
+            [ -n "$stale_id" ] || continue
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${stale_id}"
+          done < <(jq -r --arg tag "${RELEASE_TAG}" \
+            '.[][] | select(.draft == true and .tag_name == $tag) | .id' <<<"$releases")
+
+          options=(--draft --verify-tag)
           if [[ "${RELEASE_TAG}" == *-* ]]; then
             options+=(--prerelease)
           fi
@@ -151,6 +166,16 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --generate-notes \
             "${options[@]}"
+
+          draft_ids=$(gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" \
+            | jq -r --arg tag "${RELEASE_TAG}" \
+              '.[][] | select(.draft == true and .tag_name == $tag) | .id')
+          count=$(printf '%s\n' "$draft_ids" | grep -c '^[0-9][0-9]*$' || true)
+          test "$count" -eq 1 || {
+            echo "expected 1 draft release for ${RELEASE_TAG}, found ${count}" >&2
+            exit 1
+          }
+          printf 'release_id=%s\n' "$draft_ids" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
           registry: ghcr.io
@@ -170,7 +195,7 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft.outputs.release_id }}
         run: |
-          gh release edit "${RELEASE_TAG}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --draft=false
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false >/dev/null

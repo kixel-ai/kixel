@@ -13,9 +13,9 @@ die() {
 
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum -- "$1"
+        sha256sum < "$1"
     elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 -- "$1"
+        shasum -a 256 < "$1"
     else
         die "neither sha256sum nor shasum is available"
     fi
@@ -33,9 +33,9 @@ is_sha256_hex() {
 dist=$1
 public_keys=$2
 
-[ -s "$dist/SHA256SUMS" ] || die "SHA256SUMS is missing or empty in $dist"
-[ -s "$dist/SHA256SUMS.sig" ] || die "SHA256SUMS.sig is missing or empty in $dist"
-[ -s "$public_keys" ] || die "public key file is missing or empty: $public_keys"
+[ -f "$dist/SHA256SUMS" ] && [ -s "$dist/SHA256SUMS" ] || die "SHA256SUMS is missing or empty in $dist"
+[ -f "$dist/SHA256SUMS.sig" ] && [ -s "$dist/SHA256SUMS.sig" ] || die "SHA256SUMS.sig is missing or empty in $dist"
+[ -f "$public_keys" ] && [ -s "$public_keys" ] || die "public key file is missing or empty: $public_keys"
 
 temporary_key=$(mktemp)
 listed_files=$(mktemp)
@@ -97,7 +97,7 @@ while IFS= read -r line || [ -n "$line" ]; do
             ;;
     esac
     case "$filename" in
-        ''|.|..|*/*|*' '*|*"$tab"*|*"$cr"*)
+        ''|.|..|*/*|*\\*|*' '*|*"$tab"*|*"$cr"*)
             die "invalid filename in SHA256SUMS: $filename"
             ;;
     esac
@@ -117,7 +117,7 @@ done < "$dist/SHA256SUMS"
 
 [ "$verified_files" -gt 0 ] || die "SHA256SUMS contains no entries"
 
-for path in "$dist"/*.tar.gz; do
+for path in "$dist"/*.tar.gz "$dist"/.*.tar.gz; do
     [ -e "$path" ] || [ -L "$path" ] || continue
     [ -f "$path" ] || die "release archive is not a regular file: $(basename -- "$path")"
     name=$(basename -- "$path")
