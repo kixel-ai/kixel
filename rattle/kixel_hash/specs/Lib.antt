@@ -1,0 +1,8 @@
+from RattleGenerated.Prelude use List, [], ℕ, ◌∷◌, ◌≤◌, ◌⊎◌
+
+abbrev pub Digit : ℕ → Type 0
+Digit n = (48 ≤ n × n ≤ 57) ⊎ (97 ≤ n × n ≤ 102)
+
+abbrev pub Hex : List ℕ → Type 0
+Hex [] = Unit {0}
+Hex (x ∷ xs) = Digit x × Hex xs

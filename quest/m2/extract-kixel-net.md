@@ -97,9 +97,8 @@ Implementation guidance:
    - Once upstream `moq-net`, `moq-tokio`, and `moq-relay` expose generic
      extension hooks and compile without `kixel-net/_kixel`, move the `kixel-00`
      crates (`link` + `N:1` push as native Rattle + `mir2rs`, `1:1` `stream` +
-     `datagram`, AnTT proofs, and fuzz/parity suites — bringing in `snek.toml`
-     setup if [snek-workspace-setup.md](/quest/m3/snek-workspace-setup.md) has
-     not yet landed), the relay/transport adapters, and
+     `datagram`, AnTT proofs, and fuzz/parity suites) into the
+     [Rattle workspace](/rattle/README.md). Move the relay/transport adapters and
      `draft-lcurley-kixel.md` into `kixel-ai/kixel`.
    - Update `crates/kixel/Cargo.toml`, `crates/kixel/src/`, and
      `crates/kixel-test-client/Cargo.toml` to consume the local `kixel-00`
@@ -127,6 +126,5 @@ Rattle crates, `just ci`, `nix build .#kixel --no-link`, native Linux
 ## Related
 
 - [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m2/stable-moq-deps.md) - publishes the extracted `kixel-00` `mir2rs` library crate via `snek release` and switches upstream `moq-dev/moq` dependencies to crates.io
-- [Set up snek and rattle workspace scaffolding with a first proven mir2rs crate](/quest/m3/snek-workspace-setup.md) - sets up `snek.toml` and `rattle/` proving gates ahead of or alongside this extraction
 - [Port kixel-00 1:1 stream tunnels and datagram flows to native Rattle](/quest/m3/rattle-kixel-00-stream-datagram.md) - completes the native Rattle port of `Service::Stream` (`0x10`) and `Service::Datagram` (`0x11`) after extraction
 - [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - consumes the extracted `kixel-00` native Rattle crates directly without `mir2rs`

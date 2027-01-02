@@ -525,8 +525,14 @@ proptest! {
     fn hash_forms_normalize_to_the_same_bytes(bytes in any::<[u8; 32]>(), offset in 0..64usize) {
         let digest: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let colon = bytes.iter().map(|byte| format!("{byte:02X}")).collect::<Vec<_>>().join(":");
-        for input in [&digest, &colon, &format!(" SHA256:{colon} ")] {
+        for input in [&digest, &colon, &format!(" SHA256:{colon} "), &format!("\u{2002}sHa256:{colon}:\n")] {
             prop_assert_eq!(normalize_hash(input).unwrap(), digest.as_str());
+        }
+        for invalid in [format!("{digest}:"), format!("{colon}::"), colon.replacen(':', "", 1)] {
+            prop_assert_eq!(
+                normalize_hash(&invalid).unwrap_err().to_string(),
+                "certificate hash separators must delimit hexadecimal bytes"
+            );
         }
         let mut invalid = digest.clone();
         invalid.replace_range(offset..=offset, "z");

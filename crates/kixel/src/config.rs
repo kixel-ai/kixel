@@ -624,27 +624,16 @@ pub(crate) fn token_root(token: &str) -> Result<String> {
     Ok(claims.root)
 }
 pub(crate) fn normalize_hash(hash: &str) -> Result<String> {
-    let hash = hash.trim();
-    let hash = hash
-        .get(..7)
-        .filter(|prefix| prefix.eq_ignore_ascii_case("sha256:"))
-        .map_or(hash, |_| &hash[7..]);
-    if hash.contains(':') {
-        // Also accept a separator after the last byte, as in older config files.
-        ensure!(
-            hash.strip_suffix(':')
-                .unwrap_or(hash)
-                .split(':')
-                .all(|byte| byte.len() == 2),
-            "certificate hash separators must delimit hexadecimal bytes"
-        );
-    }
-    let value = hash.to_ascii_lowercase().replace(':', "");
-    ensure!(
-        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "certificate hash must be 64 hexadecimal SHA-256 characters"
-    );
-    Ok(value)
+    let bytes =
+        kixel_hash::normalize_hash(hash.trim().as_bytes()).map_err(|error| match error {
+            kixel_hash::HashError::Separators => {
+                anyhow::anyhow!("certificate hash separators must delimit hexadecimal bytes")
+            }
+            kixel_hash::HashError::Digest => {
+                anyhow::anyhow!("certificate hash must be 64 hexadecimal SHA-256 characters")
+            }
+        })?;
+    String::from_utf8(bytes).context("invalid UTF-8 in normalized certificate hash")
 }
 pub(crate) fn prefixes_or_all(input: &PrefixInput) -> Result<moq_net::Prefixes> {
     match input {

@@ -66,10 +66,6 @@ verified JWT claims and handles `moq_auth::lease::Producer` updates until Wave
 
 Tests: `snek prove --check kixel_policy`, `snek upload --check`, and `just ci`.
 
-## Required
-
-- [Set up snek and rattle workspace scaffolding with a first proven mir2rs crate](/quest/m3/snek-workspace-setup.md) - provides `snek.toml`, `rattle/kixel_hash`, and `mir2rs` build wiring
-
 ## Related
 
 - [Authorize client JWT dial and accept scopes for direct kixel-net tunnels](/quest/m2/client-jwt-tunnels.md) - adds client JWT `dial`/`accept` grants to `policy.rs` (carry directly into `kixel_policy` if already landed, or leave clean slots ready for it)

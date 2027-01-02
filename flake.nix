@@ -3,8 +3,10 @@
 
   inputs.quest.url = "github:kixel-ai/quest";
   inputs.nixpkgs.follows = "quest/nixpkgs";
+  inputs.snek.url = "github:kixel-ai/snek";
+  inputs.snek.inputs.quest.follows = "quest";
 
-  outputs = { self, nixpkgs, quest }:
+  outputs = { self, nixpkgs, quest, snek }:
     let
       systems = [
         "x86_64-linux"
@@ -15,7 +17,12 @@
       # Only what cargo reads, so other edits do not rebuild the Rust packages.
       rustSource = nixpkgs.lib.fileset.toSource {
         root = ./.;
-        fileset = nixpkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./crates ];
+        fileset = nixpkgs.lib.fileset.unions [
+          ./Cargo.toml
+          ./Cargo.lock
+          ./crates
+          (nixpkgs.lib.fileset.fileFilter (file: file.name == "Cargo.toml" || file.hasExt "rs") ./rattle)
+        ];
       };
       outputHashes = {
         "kio-0.8.0" = "sha256-AOJ0wde0yiNgdEj/FWt63R8ZHCdSpGDn81iKGLJJciU=";
@@ -57,6 +64,7 @@
               rustup
               just
               cargo-nextest
+              snek.packages.${system}.default
               openssl
               pkg-config
             ];

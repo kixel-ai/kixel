@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.kixel_hash.specs use Digit, Hex
+from RattleGenerated.Prelude use List, [], ℕ, ◌++◌, ◌∷◌
+
+pub push : (xs : List ℕ) (x : ℕ) → Hex xs → Digit x → Hex (xs ++ [ x ])
+push [] x _ digit = (digit, tt)
+push (y ∷ ys) x hex digit = (hex.0, push ys x hex.1 digit)
+
+pub ruleset default_tactic = (auto, push)
