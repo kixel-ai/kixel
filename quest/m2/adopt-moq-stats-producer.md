@@ -41,10 +41,11 @@ Implementation guidance:
      `.kixel/self`.
    - Run one totals-only `moq_stats::Producer` per relay generation at
      `.kixel/self/node/<id>` (placed directly beneath `.kixel/` so it is
-     automatically covered by `m1`'s `.kixel` AnTT reservation and
-     `Grant::subscribe.exclude_hidden` without adding a separate access guard),
-     coordinated with `Relay::accepted_left()` and
-     `moq_stats::Producer::finish()` on graceful drain.
+     automatically covered by
+     [isolate-kixel-node-reports.md](/quest/m1/isolate-kixel-node-reports.md)'s
+     `.kixel` AnTT reservation and `Grant::subscribe.exclude_hidden` without
+     adding a separate access guard), coordinated with `Relay::accepted_left()`
+     and `moq_stats::Producer::finish()` on graceful drain.
    - In `crates/kixel/src/control/snapshot.rs`, mount that single internal
      broadcast read-only onto every control uplink `Peer` at exact path
      `.kixel/node/<id>` via `Peer::with_mount_exact(format!(".kixel/node/{id}"), format!(".kixel/self/node/{id}"))`
@@ -80,5 +81,6 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 
 ## Related
 
-- [Fix control-plane reliability bugs, isolate node reports, and drop pre-v0.1.0 identity migration](/quest/m1/control-reliability-and-report-isolation.md) - lands immediate `v0.1.0` pull-telemetry fixes and `.kixel/` subscribe isolation
+- [Fix control-plane reliability bugs, align pull telemetry, and drop pre-v0.1.0 identity migration](/quest/m1/control-reliability-and-report-isolation.md) - lands immediate `v0.1.0` pull-telemetry fixes
+- [Isolate .kixel node reports from client and peer subscriptions](/quest/m1/isolate-kixel-node-reports.md) - lands `.kixel/` subscribe isolation covering `.kixel/self/node/<id>`
 - [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - carries single-mounted totals-only telemetry into Wave 2

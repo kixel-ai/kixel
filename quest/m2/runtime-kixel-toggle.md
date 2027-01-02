@@ -1,19 +1,22 @@
-# [S] Toggle kixel services at runtime without rebuilding Relay or redialing links
+# [S] Toggle kixel services at runtime without rebuilding Relay or redialing uplinks
 
 ## Goal
 
 Adopt `moq-relay`'s runtime `kixel` service toggle and in-place dialed-link
 scope updates ([moq-dev/moq#15268](https://github.com/moq-dev/moq/issues/15268))
-across `crates/kixel/src/control.rs` and `rattle/kixel_policy` so flipping
-`snapshot.kixel` between `true` and `false` enables or disables local proxies,
-`1:1` tunnels/flows, and `N:1` push/listen in place without draining and
-rebuilding `Relay` or redialing peer links and uplinks — keeping live MoQ
-pub/sub viewers, publishers, in-network cache, mTLS peer links, uplinks, and
-node telemetry uninterrupted.
+in `crates/kixel/src/control.rs` so flipping `snapshot.kixel` between `true`
+and `false` enables or disables local proxies, `1:1` tunnels/flows, and `N:1`
+push/listen in place without draining and rebuilding `Relay` or redialing
+peer links and uplinks — keeping live public MoQ pub/sub viewers/publishers,
+the in-network cache, dialed peer links and uplinks, `totals.json` telemetry,
+and accepted peer sessions without tunnel scopes uninterrupted.
 
-Non-goals: weakening `kixel_policy`'s fail-closed invariant that no active
-session retains `dial`/`accept`/`push`/`listen` grants when `rules.kixel == false`
-(proven in AnTT).
+Non-goals: weakening or overriding `kixel_policy`'s proven fail-closed
+revocation of accepted peer leases that still hold active tunnel/push scopes
+when `rules.kixel` flips `true -> false` (owned by
+[policy-kixel-off-revocation.md](/quest/m2/policy-kixel-off-revocation.md);
+those accepted peers reconnect cleanly with empty tunnel scopes rather than
+staying on the pre-flip lease).
 
 ## Plan
 
@@ -25,50 +28,45 @@ session retains `dial`/`accept`/`push`/`listen` grants when `rules.kixel == fals
      `moq-relay/src/cluster/dial.rs:55-57` canceling and redialing the peer
      link or uplink when `dial`/`accept`/`push`/`listen` scopes change).
 2. **Replace relay-generation rebuilds with in-place toggling
-   (`crates/kixel/src/control.rs`, `rattle/kixel_policy`):**
+   (`crates/kixel/src/control.rs`):**
    - Remove the outer relay-rebuild loop in `serve()` that tears down `Relay`,
      withdraws all dials, and retires telemetry when `incoming.kixel != enabled`.
    - Toggle `Relay`'s runtime `kixel` handle in place, stopping local
      `--expose`/`--dial` proxy tasks when `kixel` flips `true -> false` and
      spawning them again when `kixel` flips `false -> true`.
-   - Update `rattle/kixel_policy/src/engine.rt` and `specs/Lib.antt` (building
-     on [live-peer-grants-and-client-metadata.md](/quest/m2/live-peer-grants-and-client-metadata.md)
-     and [policy-kixel-off-revocation.md](/quest/m2/policy-kixel-off-revocation.md)):
-     when `rules.kixel` flips `true -> false` for an accepted peer whose cert
-     remains valid, `peer.root == lease.root`, and `publish`/`subscribe` remain
-     non-empty, return an in-place grant update setting `dial`/`accept`/`push`/`listen`
-     to empty (with AnTT proof that `rules.kixel == false => Disabled(returned_grant.directions)`)
-     instead of terminating the entire mTLS peer session, while `moq-relay`'s
-     runtime toggle closes active tunnel/flow/push sessions in place. Keep
-     revoking with `Forbidden` if the peer has no remaining `publish`/`subscribe`
-     access or its cert is revoked/expired. Run `just mir` and `just rattle`.
+   - Continue calling `node.policy.replace(rules)` unchanged so `kixel_policy`
+     keeps its proven `#53` fail-closed behavior: accepted peers with empty
+     tunnel scopes renew in place, while accepted peers holding nonempty tunnel
+     scopes are revoked with `Forbidden` and reconnect cleanly under the new
+     rules.
 3. **End-to-end real-node tests (`crates/kixel/src/control/test.rs`,
    `crates/kixel/src/control/test/reports.rs`):**
-   - Verify flipping `snapshot.kixel` `true -> false -> true` on a node with
-     configured peer and uplink tunnel/push scopes closes active TCP/UDP
-     proxies and refuses new tunnel/push admissions while keeping an active MoQ
-     pub/sub viewer/publisher, both accepted and dialed mTLS peer links, the
-     uplink connection ID, and the `totals.json` telemetry stream uninterrupted
-     (updating `reports_survive_token_refresh_and_relay_rebuild` in
+   - Verify flipping `snapshot.kixel` `true -> false -> true` closes active
+     TCP/UDP proxies and refuses new tunnel/push admissions while keeping an
+     active public MoQ pub/sub viewer/publisher, dialed peer links (including
+     peers whose tunnel scopes toggle on/off), the dialed uplink connection ID,
+     and the `totals.json` telemetry stream uninterrupted (updating
+     `reports_survive_token_refresh_and_relay_rebuild` in
      `crates/kixel/src/control/test/reports.rs` to assert continuity rather
      than relay restart).
-   - Verify tunnel/push refusal tests while `kixel == false` fail if the guard
-     is removed.
+   - Verify an accepted peer that held active tunnel scopes is revoked on
+     `kixel: false` (preserving `#53`) and reconnects cleanly with pub/sub
+     only, while tunnel/push refusal tests fail if the guard is removed.
 
-Tests: `just mir`, `just rattle`, `just ci`, `nix build .#kixel --no-link`, and
-native Linux `nix flake check`.
+Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
+`nix flake check`.
 
 ## Hosts
 
-- linux - runs `just mir`, `just rattle`, `just ci`, and `nix flake check` after bumping `Cargo.lock`
+- linux - runs `just ci` and `nix flake check` after bumping `Cargo.lock`
 - nix - verifies `nix build .#kixel --no-link` and `nix flake check`
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#15268](https://github.com/moq-dev/moq/issues/15268) adds a runtime `kixel` enable/disable toggle on `moq_relay::Relay` / `Cluster` AND supports updating dialed `Peer` `dial`/`accept`/`push`/`listen` scopes in place without `DialTarget::same_rights` canceling and redialing the link. Check: `moq_relay` on `moq-dev/moq` `main` toggles `kixel` and updates dialed-link `kixel` scopes in place while preserving MoQ pub/sub sessions, peer links, and uplinks.
+- moq-dev/moq: [moq-dev/moq#15268](https://github.com/moq-dev/moq/issues/15268) adds a runtime `kixel` enable/disable toggle on `moq_relay::Relay` / `Cluster` AND supports updating dialed `Peer` `dial`/`accept`/`push`/`listen` scopes in place without `DialTarget::same_rights` canceling and redialing the link. Check: `moq_relay` on `moq-dev/moq` `main` toggles `kixel` and updates dialed-link `kixel` scopes in place while preserving MoQ pub/sub sessions, dialed peer links, and uplinks.
 
 ## Related
 
-- [Enforce fail-closed tunnel revocation in kixel_policy when kixel is disabled](/quest/m2/policy-kixel-off-revocation.md) - proves fail-closed `kixel: false` normalization in `rattle/kixel_policy`
-- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - introduces `Action::Update` in-place peer grant updates in `rattle/kixel_policy` and `policy.rs`
+- [Enforce fail-closed tunnel revocation in kixel_policy when kixel is disabled](/quest/m2/policy-kixel-off-revocation.md) - proves fail-closed `kixel: false` revocation in `rattle/kixel_policy`, preserved by this quest
+- [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - introduces `Action::Update` in-place accepted peer grant updates when `kixel == true`
 - [Align MoQ upstream priority, standby failover defaults, implementation tag, and two-phase drain](/quest/m2/moq-routing-and-relay-lifecycle.md) - adopts `Builder::with_cluster_shutdown` two-phase drain in `control.rs`

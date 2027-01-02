@@ -105,9 +105,12 @@ Implementation guidance:
      covering sets such as `["", ".kixel/node/edge"]` into `[""]` during JWT
      parsing and `Publish::exclude_hidden` overrides covering prefixes
      (`moq-auth/src/grant.rs:155-159`), any JWT carrying a covering non-hidden
-     prefix like `""` is fail-closed against hidden paths beneath it; callers
-     that need to publish `.kixel/node/<id>` alongside general prefixes must
-     present a separate explicit hidden-prefix (`publish: [".kixel/node/<id>"]`)
+     prefix like `""` is fail-closed against hidden paths beneath it. A single
+     control-mode uplink token that needs to publish both ordinary prefixes and
+     `.kixel/node/<id>` should list non-covering prefixes (for example
+     `publish: ["cam", ".kixel/node/edge"]`, where `Prefixes` does not collapse
+     them and `exclude_hidden: ["cam"]` does not reach `.kixel/node/edge`), or
+     use a standalone explicit hidden-prefix (`publish: [".kixel/node/<id>"]`)
      or root-scoped (`root: "<root>/.kixel/node/<id>", publish: [""]`) token.
      Update any `"wide"` token test in `crates/kixel/src/control/test/reports.rs`
      that previously published `.kixel/node/ghost` under `publish: [""]` to
@@ -131,12 +134,14 @@ Implementation guidance:
      `metadata["jti"]` to a `DIAL`/`PUSH` acceptor, while a JWT without `jti`
      sends empty metadata.
    - **Hidden-publish exclusion:** verify both a wildcard `publish: [""]` JWT
-     and a mixed `publish: ["", ".kixel/node/edge"]` JWT (collapsed to `[""]`
-     by `Prefixes`) are refused when publishing `.kixel/node/edge` or
-     `.stats/node`, while standalone explicit `root: "org", publish: [".kixel/node/edge"]`
-     and root-scoped `root: "org/.kixel/node/edge", publish: [""]` JWTs succeed
-     (and verify the wildcard refusal test fails if `exclude_hidden` is
-     removed).
+     and a mixed covering `publish: ["", ".kixel/node/edge"]` JWT (collapsed to
+     `[""]` by `Prefixes`) are refused when publishing `.kixel/node/edge` or
+     `.stats/node`, while non-covering multi-prefix
+     `publish: ["cam", ".kixel/node/edge"]`, standalone explicit
+     `root: "org", publish: [".kixel/node/edge"]`, and root-scoped
+     `root: "org/.kixel/node/edge", publish: [""]` JWTs all succeed on
+     `.kixel/node/edge` (and verify the wildcard refusal test fails if
+     `exclude_hidden` is removed).
    - **Refusal reasons:** verify expired client JWT produces
      `SessionError::Expired`, malformed JWT produces `MalformedAuthToken`, and
      wrong-path/revoked peer produces `Unauthorized` (verifying refusal tests
@@ -155,6 +160,6 @@ native Linux `nix flake check`.
 - [Enforce fail-closed tunnel revocation in kixel_policy when kixel is disabled](/quest/m2/policy-kixel-off-revocation.md) - owns `#53` (`kixel: false` normalization in `rattle/kixel_policy/src/engine.rt`)
 - [Toggle kixel services at runtime without rebuilding Relay](/quest/m2/runtime-kixel-toggle.md) - extends live scope updates to dialed cluster links and `kixel: false` transitions once `moq#15268` lands
 - [Authorize client JWT dial and accept scopes for direct kixel-net tunnels](/quest/m2/client-jwt-tunnels.md) - adds client JWT `dial`/`accept` grants alongside `policy.rs` and `rattle/kixel_policy/src/client.rt`
-- [Fix control-plane reliability bugs, isolate node reports, and drop pre-v0.1.0 identity migration](/quest/m1/control-reliability-and-report-isolation.md) - reserves `.kixel/` on subscribe grants and updates `control/test/reports.rs`
+- [Isolate .kixel node reports from client and peer subscriptions](/quest/m1/isolate-kixel-node-reports.md) - reserves `.kixel/` on subscribe grants using constant peer `subscribe.exclude_hidden` so live peer `subscribe` updates stay in place
 - [Close remaining kixel_policy and kixel_hash AnTT proof gaps](/quest/m3/harden-kixel-policy-proofs.md) - extends remaining `rattle/kixel_policy` AnTT proofs
 - [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - inherits live peer grant updates, `jti` metadata, and hidden-publish exclusion
