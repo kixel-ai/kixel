@@ -40,7 +40,7 @@ async fn oversized_packets_are_dropped_before_flow_send() {
     let (_guards, mut warnings) = crate::test::UdpWarnings::collect();
     let sessions = Sessions::default();
     let (receive, first) = dispatch(&sessions, client, vec![]).unwrap();
-    receive.client.accept(dialed, first).unwrap();
+    receive.accept(dialed, first).unwrap();
     let bridge = tokio::spawn(bridge_flow_socket(socket.clone(), receive));
     accepted
         .send(vec![0_u8; UDP_MAX_PACKET + 1])
@@ -98,7 +98,7 @@ async fn idle_flow_is_evicted_without_local_traffic() {
     let client = "127.0.0.1:1".parse().unwrap();
     let sessions = Sessions::default();
     let (receive, first) = dispatch(&sessions, client, vec![]).unwrap();
-    receive.client.accept(dialed, first).unwrap();
+    receive.accept(dialed, first).unwrap();
     let start = Instant::now();
     bridge_flow_socket(socket, receive)
         .await
@@ -108,6 +108,34 @@ async fn idle_flow_is_evicted_without_local_traffic() {
     let (_, first) = dispatch(&sessions, client, vec![1]).unwrap();
     assert_eq!(first, [1]);
     drop(accepted);
+}
+
+#[tokio::test]
+async fn dispatch_racing_a_failed_flush_sees_the_closed_flow_before_worker_drop() {
+    kio::clock::host_time();
+    let (switch, _timers) = kixel_net::datagram::Switch::new(None, kio::clock::now());
+    let path = moq_net::Path::new("flush").unwrap();
+    let acceptor = switch
+        .accept(kixel_net::stream::Claim::new(path.clone()))
+        .unwrap();
+    let dial = kixel_net::stream::Dial::new(path).with_protocol("udp");
+    let mut dialing = kio::wait(|w| switch.poll_dial(&dial, w)).await.unwrap();
+    let peer = acceptor.accept().await.accept();
+    let live = Live::new(kio::wait(|w| dialing.poll_accepted(w)).await.unwrap());
+    let addr = "127.0.0.1:1".parse().unwrap();
+    let sessions = Sessions::default();
+    let (worker, first) = dispatch(&sessions, addr, vec![1]).unwrap();
+    assert!(dispatch(&sessions, addr, vec![2]).is_none());
+    live.send(first, Some(addr)).unwrap();
+    drop(peer);
+    // Stop the worker between returning the failed second send and
+    // retiring its registration. A listener can still upgrade it here.
+    assert!(worker.client.publish(live, addr).is_err());
+    assert!(dispatch(&sessions, addr, vec![3]).is_none());
+    assert!(worker.client.flow.get().is_some());
+    drop(worker);
+    let (_, fresh) = dispatch(&sessions, addr, vec![4]).unwrap();
+    assert_eq!(fresh, [4]);
 }
 
 #[tokio::test]

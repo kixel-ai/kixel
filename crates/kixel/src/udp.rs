@@ -135,16 +135,24 @@ impl Activity {
     }
 }
 
-impl Client {
+impl Registration {
     fn accept(&self, flow: Flow, first: Vec<u8>) -> Result<()> {
+        let live = Live::new(flow);
+        live.send(first, Some(self.addr))?;
+        self.client.publish(live, self.addr)
+    }
+}
+
+impl Client {
+    fn publish(&self, live: Live, addr: SocketAddr) -> Result<()> {
         let mut handshake = self.handshake.lock();
-        let flow = Live::new(flow);
-        flow.send(first)?;
-        if let Some(next) = handshake.accept() {
-            flow.send(next)?;
-        }
+        // ACCEPT makes the session live. Publish after the last send attempt
+        // (FIFO), even if the peer closed during the flush. A listener may
+        // already hold this client while the worker is returning the error.
+        let flushed = handshake.accept().map(|p| live.send(p, Some(addr)));
+        self.flow.set(live).expect("one worker per client");
+        flushed.transpose()?;
         self.activity.touch();
-        self.flow.set(flow).expect("one worker per client");
         Ok(())
     }
 }
@@ -170,11 +178,9 @@ fn dispatch(
                 kixel_proxy::Dispatch::Send(packet) => packet,
             }
         };
-        let flow = client
-            .flow
-            .get()
-            .expect("published before unlocking handshake");
-        if let Err(error) = flow.send(packet) {
+        // A panicking worker can unwind between ACCEPT and publication.
+        let flow = client.flow.get()?;
+        if let Err(error) = flow.send(packet, Some(addr)) {
             tracing::debug!(%error, client = %addr, "UDP flow closed");
         }
         return None;
@@ -451,7 +457,7 @@ async fn run_expose_flow(flow: Flow, mut target: TargetSocket) -> Result<()> {
                 }
             }
             received = target.socket().receive(|_, packet| {
-                live.send(packet.to_vec()).map_err(io::Error::other)
+                live.send(packet.to_vec(), None).map_err(io::Error::other)
             }) => {
                 if let Err(error) = received {
                     match target.on_error(error).await? {
@@ -553,7 +559,7 @@ async fn run_dial_session(
     .await
     .context("UDP flow accept timed out")?
     .context("UDP flow refused")?;
-    registration.client.accept(flow, first)?;
+    registration.accept(flow, first)?;
     bridge_flow_socket(socket, registration).await
 }
 
@@ -571,11 +577,16 @@ impl Live {
         Self { flow, opening_max }
     }
 
-    fn send(&self, packet: Vec<u8>) -> Result<(), kixel_net::stream::Error> {
+    fn send(
+        &self,
+        packet: Vec<u8>,
+        client: Option<SocketAddr>,
+    ) -> Result<(), kixel_net::stream::Error> {
         if packet.len() > self.opening_max {
             tracing::warn!(
                 size = packet.len(),
                 max = self.opening_max,
+                ?client,
                 "UDP packet exceeds opening datagram limit; kixel-net will apply the current path limit"
             );
         }
