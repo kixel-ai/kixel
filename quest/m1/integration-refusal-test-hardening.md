@@ -19,18 +19,24 @@ rewriting `kixel-test-client` in Rattle (`m3`).
      matching-root expired JWT) so removing either guard fails the suite. Fix
      `explicit_scopes_keep_kixel_tunnels_empty_by_default` (`L121-130`) to test
      `PrefixInput::None` (the actual default) instead of `PrefixInput::Many(vec![])`.
-   - `anycast.rs:437-469`: await `poll_synced` after `denied_listener_switch.listen(...)`
-     before publishing from `all_publisher_port` so the refusal tests the
-     listen-grant guard rather than racing claim propagation.
+   - `anycast.rs:437-469`: add an observable relay-side ordering barrier on
+     the same link after `denied_listener_switch.listen(...)` (such as
+     registering and observing an authorized marker claim on that link) before
+     publishing from `all_publisher_port`, so the relay has demonstrably
+     processed the denied listen attempt rather than racing claim propagation
+     (`Port::poll_synced` only waits for initial remote claims).
    - `anycast.rs:209-224`: fix the `kio::wait` / `poll_route` lost-wakeup bug
      where `Poll::Ready(toward)` with `toward.len() != 1` returned
      `Poll::Pending` without re-registering `waiter`.
    - `anycast.rs:289-391`: make the push-buffer pressure test deterministic
      under both fast and loaded scheduling instead of relying on wall-clock
      timing over 64 concurrent tracks.
-   - `cache.rs:270-318`: publish a local marker broadcast on `edge.origin` and
-     wait for upstream `b` to observe it before asserting `events.is_empty()`
-     in `upstream_links_never_transit_between_upstreams`.
+   - `cache.rs:270-318`: publish a local marker broadcast on `edge.origin`,
+     wait for upstream `b` to observe that marker, and assert no forbidden
+     `tenant-a/cam` route appeared up through the marker (matching the pattern
+     in `crates/kixel/src/control/test.rs:1497-1504`, excluding the marker
+     itself from the negative assertion) in
+     `upstream_links_never_transit_between_upstreams`.
 2. **Eliminate busy-spins and untimed awaits (`integration/proxy.rs`,
    `integration/{cache,anycast}.rs`, `kixel-test-client/src/main.rs`):**
    - Replace the 100% CPU `yield_now()` spin loops in `proxy.rs` (`stays_refused`,

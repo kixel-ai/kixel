@@ -8,11 +8,11 @@ before `v0.1.0`:
 1. **NixOS secret-exposure guards (`nix/nixos.nix`, `nix/guards.nix`):**
    unconditionally forbid inline `tokens`/`token` values in `services.kixel.settings`
    even when they start with `/` (fixing the bypass of the existing comment),
-   reject URLs containing `userinfo` or `?jwt=` in `services.kixel.settings`
-   and `services.kixel.control` at Nix eval time, switch the hardcoded
-   `/run/credentials/kixel.service/control-token` path to `%d/control-token`,
-   and cover all of these (plus `%` escaping in `LoadCredential` and
-   `AF_NETLINK` gating) in `nix/guards.nix`.
+   reject URLs containing `userinfo` or `?jwt=` in `services.kixel.settings`,
+   `services.kixel.control`, and `services.kixel.extraArgs` at Nix eval time,
+   switch the hardcoded `/run/credentials/kixel.service/control-token` path to
+   `%d/control-token`, and cover all of these (plus `%` escaping in
+   `LoadCredential` and `AF_NETLINK` gating) in `nix/guards.nix`.
 2. **Release verification & workflow (`scripts/release-verify.sh`,
    `scripts/release-sign.sh`, `scripts/test-release-sign.sh`,
    `.github/workflows/release.yml`):** make `scripts/release-verify.sh` verify
@@ -43,19 +43,19 @@ Implementation guidance:
      `secret`, `token_file` — must be an absolute path outside `/nix/store`)
      and `neverInlineNames` (`token`, `tokens` — always rejected regardless of
      leading `/`).
-   - Add an eval-time check over `cfg.control` and all string/list/attr values
-     in `cfg.settings` rejecting URLs carrying `userinfo` (`://...@`) or a
-     `jwt` query parameter (`[?&](jwt|%6[aA]...)` or `jwt=` / `&jwt`) so
-     credentials cannot leak into `/nix/store/...-kixel.toml` or the systemd
-     unit before runtime refusal.
+   - Add an eval-time check over `cfg.control`, `cfg.extraArgs`, and all
+     string/list/attr values in `cfg.settings` rejecting URLs carrying
+     `userinfo` (`://...@`) or a `jwt` query parameter (`[?&](jwt|%6[aA]...)`
+     or `jwt=` / `&jwt`) so credentials cannot leak into
+     `/nix/store/...-kixel.toml` or the systemd unit before runtime refusal.
    - Replace hardcoded `"/run/credentials/kixel.service/control-token"` with
      `"%d/control-token"` (keeping `%` unescaped for systemd's specifier while
      escaping user values) and confirm `nix flake check` (`nixos-control` VM
      test) passes.
    - Extend `nix/guards.nix` to assert rejection of `settings.connect.tokens = [ "/secret" ]`,
-     inline `token = "/secret"`, URL `userinfo` / `?jwt=` in `settings` and
-     `control`, `% -> %%` escaping in `LoadCredential`, and `AF_NETLINK`
-     inclusion/exclusion.
+     inline `token = "/secret"`, URL `userinfo` / `?jwt=` in `settings`,
+     `control`, and `extraArgs`, `% -> %%` escaping in `LoadCredential`, and
+     `AF_NETLINK` inclusion/exclusion.
 2. **Harden `scripts/release-verify.sh`, `scripts/release-sign.sh`, and
    `scripts/test-release-sign.sh`:**
    - In `scripts/release-verify.sh`: after validating every PEM block and

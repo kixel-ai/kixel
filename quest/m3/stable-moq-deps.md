@@ -50,9 +50,11 @@ Implementation guidance:
      [extract-kixel-net.md](/quest/m2/extract-kixel-net.md) with
      `snek rs materialize` and `snek rs verify-package`, and publish its semver
      release to `crates.io` via `snek release`.
-2. **Switch `moq-dev/moq` dependencies to semver `crates.io` versions:**
-   - Update `crates/kixel/Cargo.toml` and `crates/kixel-test-client/Cargo.toml`
-     (if still present ahead of `m3` retirement) from
+2. **Switch remaining Rust `moq-dev/moq` dependencies to semver `crates.io`
+   versions (skip if `retire-rust-and-publish-mir2rs-crates.md` already retired
+   `crates/kixel` and `crates/kixel-test-client`):**
+   - If `crates/kixel/Cargo.toml` and `crates/kixel-test-client/Cargo.toml`
+     still exist, update them from
      `git = "https://github.com/moq-dev/moq.git", branch = "main"` (and
      `features = ["_kixel"]`) to published `crates.io` versions of `kio`,
      `kixel-net` (its generic upstream crate, if still directly imported),
@@ -64,8 +66,11 @@ Implementation guidance:
 3. **Verify library packaging and builds end to end:**
    - Run `snek rs verify-package` (and `cargo package --locked` on `kixel-00`)
      and verify no git or unpublished path dependencies block publishing.
-   - Verify `just ci`, `nix build .#kixel --no-link`, and native Linux
-     `nix flake check` pass cleanly on the regenerated `Cargo.lock`.
+   - If `crates/kixel` still exists, verify `just ci`,
+     `nix build .#kixel --no-link`, and native Linux `nix flake check` pass
+     cleanly on the regenerated `Cargo.lock`; if `crates/` has already been
+     retired, completion requires only publishing `kixel-00` via `snek release`
+     and verifying `snek rs verify-package` + `just ci`.
 
 Tests: `just ci`, `snek rs verify-package`, `nix build .#kixel --no-link`, and
 native Linux `nix flake check`.
@@ -82,7 +87,7 @@ native Linux `nix flake check`.
 
 ## Waiting
 
-- moq-dev/moq: `kixel-00` stabilizes and `kio`, `kixel-net`, `moq-auth`, `moq-crypto`, `moq-json`, `moq-net`, `moq-relay`, `moq-stats`, and `moq-tokio` are published on crates.io without private `_kixel` feature gates. Check: crates.io serves releases of those nine crates whose public APIs satisfy `kixel-00` (and `crates/kixel` if not yet retired) without `features = ["_kixel"]`.
+- moq-dev/moq: `kixel-00` stabilizes and its crates.io dependencies (`moq-net`, plus `kio`, `kixel-net`, `moq-auth`, `moq-crypto`, `moq-json`, `moq-relay`, `moq-stats`, and `moq-tokio` only while `crates/kixel` / `crates/kixel-test-client` still exist) are published on crates.io without private `_kixel` feature gates. Check: crates.io serves the releases needed by `kixel-00` (and by `crates/kixel` if not yet retired) without `features = ["_kixel"]`.
 - kixel-ai/snek: [kixel-ai/snek#960](https://github.com/kixel-ai/snek/issues/960) (`mir2rs` cross-crate dependency linking so `kixel-00` shares types with published `moq-*` crates) and [kixel-ai/snek#972](https://github.com/kixel-ai/snek/issues/972) (if `kixel-00` is materialized from a multi-crate `library.toml`). Check: `snek rs verify-package` and `snek release plan` succeed on `kixel-00`.
 
 ## Related

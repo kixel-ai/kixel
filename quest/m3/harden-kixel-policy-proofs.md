@@ -57,7 +57,10 @@ Implementation guidance:
 3. **Verify & materialize:**
    - Add a Rust unit test exercising `Policy::replace` with `kixel: false` and
      non-empty peer scopes to confirm the live lease is revoked (and verify the
-     test fails if the `engine.rt` guard is removed).
+     test fails if the `engine.rt` guard is removed), and update the existing
+     replacement history model expectation (case 11 in
+     `crates/kixel/src/policy/test.rs:309-326`) and
+     `rattle/kixel_policy/README.md:30` to match the fail-closed rule.
    - Run `just mir`, `just rattle`, `just ci`, `nix build .#kixel --no-link`,
      and native Linux `nix flake check`.
 

@@ -8,17 +8,17 @@ in PRs `#33` and `#42` before `v0.1.0`:
 1. **Non-fatal, isolated node reports (`control/report.rs`, `control.rs`,
    `rattle/kixel_policy`):** telemetry failures never terminate `serve()` or
    drop data-plane traffic, and `<root>/.kixel/node/<id>` reports are isolated
-   from public JWT clients and mTLS peers (only upstream/control links can
-   subscribe to node reports).
+   from public JWT client and mTLS peer subscriptions (only upstream/control
+   links can subscribe to node reports, while authorized uplink JWTs keep
+   publishing `.kixel/node/<id>`).
 2. **Control-plane correctness (`control/snapshot.rs`, `control.rs`,
-   `control/api.rs`, `control/lan.rs`):** preserve live peer sessions across
-   natural leaf expiry before renewal arrives, eliminate wall-clock skew
-   between `Snapshot::plan` and `Dials::apply`, validate control upstream token
-   root overlap, notify `roots` only after `snapshot.json`/`ca.pem` are durable
-   on disk, fix `Feed::read()` error-type shadowing, RFC 9110 `Content-Type`
-   parsing, pre-extend SSE chunk bounds, suspend-safe renewal expiry checks,
-   offline startup `/csr` backoff, explicit LAN poll interval, `kixel`-flip
-   empty-peer check, and percent-decoded `node` ID handling.
+   `control/api.rs`, `control/lan.rs`):** eliminate wall-clock skew between
+   `Snapshot::plan` and `Dials::apply`, validate control upstream token root
+   overlap, notify `roots` only after `snapshot.json`/`ca.pem` are durable on
+   disk, classify oversize CSR responses cleanly, fix RFC 9110 `Content-Type`
+   parsing, incrementally bound SSE chunk consumption, add suspend-safe renewal
+   expiry checks, offline startup `/csr` backoff, an explicit LAN poll interval,
+   and percent-decoded `node` ID handling.
 3. **Pre-`v0.1.0` cleanup (`control/identity.rs`, `README.md`):** remove the
    pre-`v0.1.0` legacy `identity.json` migration path before `v0.1.0` freezes
    it, and correct `README.md`'s control-mode `[::]:4443` and VPN claims.
@@ -56,8 +56,11 @@ Implementation guidance:
 2. **Isolate `.kixel/` node reports (`rattle/kixel_policy`, `policy.rs`,
    `control/report.rs`, `control/snapshot.rs`):**
    - In `rattle/kixel_policy`, reserve the `.kixel` namespace from client JWT
-     and mTLS peer `subscribe` (and `publish`) grants with an AnTT theorem so
-     explicit `.kixel` / `.kixel/...` prefixes or roots are refused/stripped.
+     and mTLS peer **subscribe** grants with an AnTT theorem so explicit
+     `.kixel` / `.kixel/...` subscribe prefixes or roots are refused/stripped,
+     without blocking authorized uplink JWT `publish` grants targeting
+     `.kixel/node/<id>` (used by edge-to-hub deployments and
+     `control/test/reports.rs:296-305`).
    - Inspect pinned `moq-relay` / `moq-net` (`origin::Consumer::with_hidden(false)`
      and `Peer::with_mount`): publish the node report at a reserved internal
      path exposed to upstream dials via `Peer::with_mount`, and verify whether
@@ -69,17 +72,16 @@ Implementation guidance:
      the report.
    - Add real-node integration refusal tests where both a wildcard public JWT
      client and an mTLS peer explicitly request `<root>/.kixel/node/<id>` and
-     are refused, while the upstream still receives live totals (and verify
-     each refusal fails if the guard is removed).
+     are refused, while the upstream still receives live totals (updating the
+     peer visibility assertions in `control/test/reports.rs:209,262` and
+     verifying each refusal fails if the guard is removed).
 3. **Fix `Snapshot::plan` and `Dials::apply` (`control/snapshot.rs`):**
    - Capture `now: Wall` once in `Snapshot::plan` and carry it in `Plan` for
      `Dials::apply` so NTP backward steps between `plan` and `apply` cannot
-     turn a naturally expired leaf into a false withdrawal kill.
-   - When every certificate for a peer in `Snapshot::plan` is naturally expired
-     (`expires <= now`, none revoked), do not `continue`-drop the peer before
-     `Dials::apply` and `Policy::replace`; carry an empty `allowed` dial/peer
-     retention entry so existing live connections authenticated by the
-     naturally expired leaf remain alive while new dials/admissions are refused.
+     turn a naturally expired leaf into a false withdrawal kill. Keep existing
+     natural-expiry pin retention limited to live sessions whose peer still has
+     a valid replacement certificate/deadline (never calling `cluster.connect`
+     with an empty fingerprint list).
    - Validate each upstream's `token_root` against its uplink URL path
      (matching static config's `upstream_root` check).
 4. **Fix control loop, SSE stream, and LAN poller (`control.rs`,
@@ -88,22 +90,21 @@ Implementation guidance:
      *after* `snapshot.json` and `ca.pem` are durably written to disk (and
      after `dials.apply` succeeds) so renewal cannot publish a new-CA `leaf.pem`
      ahead of the matching `snapshot.json`.
-   - In `Feed::read()` (`api.rs`), preserve `std::io::Error` and mid-stream
-     `reqwest::Error` instead of wrapping `stream.next().await` in
-     `InvalidSnapshot`, so `"control stream closed"` and transport timeouts log
-     accurately; classify oversize CSR responses cleanly instead of falling
-     through to `"certificate verification failed"`.
+   - Keep `Feed::read()`'s `InvalidSnapshot` wrapper so `Feed::recover`
+     continues retrying unexpected EOFs cleanly (add a regression test for SSE
+     EOF + reconnect), and classify oversize CSR responses cleanly instead of
+     falling through to `"certificate verification failed"`.
    - Parse SSE `Content-Type` per RFC 9110 (`.trim().eq_ignore_ascii_case("text/event-stream")`)
-     and check `self.buffer.len() + chunk.len() <= MAX_DOCUMENT` *before*
-     `self.buffer.extend_from_slice(&chunk)` (matching `enroll()`).
+     and consume incoming SSE chunks incrementally so an unfinished line and
+     accumulated `data:` payload are each bounded to `MAX_DOCUMENT` without
+     rejecting valid events that share a single transport chunk across a
+     newline boundary.
    - Check wall-clock certificate renewal deadline on wake/poll ticks in
      `renew()` so OS suspend/hibernate cannot delay renewal past expiry; use
      initial backoff on offline startup renewal instead of `Duration::ZERO`;
      replace `moq_net::reconnect::Backoff::default().max.unwrap()` in `lan.rs`
-     with an explicit `Duration::from_secs(5)` constant; check
-     `peers.snapshot().peers.is_empty()` before awaiting `peers.changed()` on a
-     `kixel` flip; and percent-decode the `node` path segment consistently in
-     `Api::new`.
+     with an explicit `Duration::from_secs(5)` constant; and percent-decode the
+     `node` path segment consistently in `Api::new`.
 5. **Drop pre-`v0.1.0` `identity.json` migration and fix `README.md`:**
    - Delete legacy `identity.json` reading/renaming in `control/identity.rs`
      (keeping only PEM-addressed `identity-<sha256>.json`) and remove the
@@ -114,9 +115,9 @@ Implementation guidance:
      clean up the misplaced static `--peer` sentence.
 
 Tests: real multi-node control tests covering non-fatal report error recovery,
-client/peer refusal on `<root>/.kixel/node/<id>`, expired-only peer session
-retention, NTP-skew consistency, SSE EOF/Content-Type/oversize bounds, and
-`just ci` + `nix flake check`.
+client/peer refusal on `<root>/.kixel/node/<id>`, NTP-skew consistency, SSE
+EOF/reconnect/Content-Type/incremental-chunk bounds, and `just ci` +
+`nix flake check`.
 
 ## Related
 

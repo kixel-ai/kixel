@@ -58,7 +58,7 @@ Release procedure:
 
 - [Harden NixOS secret guards and release archive verification](/quest/m1/nixos-and-release-verify-hardening.md) - closes the NixOS `tokens` store-leak bypass and verifies release archives against `SHA256SUMS` before cutting `v0.1.0`
 - [Fix control-plane reliability bugs, isolate node reports, and drop pre-v0.1.0 identity migration](/quest/m1/control-reliability-and-report-isolation.md) - makes telemetry non-fatal and isolated, fixes snapshot/API/CA-write bugs, and drops legacy pre-`v0.1.0` `identity.json` migration
-- [Revert Wave 1 kixel_config and kixel_hash Cargo crates until Wave 2 native Rattle](/quest/m1/revert-wave1-config-and-hash-crates.md) - removes ~50k LOC of unproven generated `unsafe` config/hash code and 3 CLI regressions before cutting `v0.1.0`
+- [Revert Wave 1 kixel_config and kixel_hash Cargo crates until Wave 2 native Rattle](/quest/m1/revert-wave1-config-and-hash-crates.md) - removes ~50k LOC of mostly unproven generated `unsafe` config/hash code and cleans up CLI diagnostics ahead of `v0.1.0`
 
 ## Waiting
 
