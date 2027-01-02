@@ -7,9 +7,9 @@ Eliminate the wall-clock certificate expiry race in
 (`renewal_refusals_preserve_traffic_until_a_verified_revocation`,
 `ongoing_refusals_never_extend_the_last_grant`, and any sibling short-lived
 certificate renewal tests) so renewal refusal, backoff, and expiry enforcement
-run deterministically on simulated time or explicit expiry signals instead of
-racing a real 10 s certificate (`WAIT`) against Tokio wall-clock timers on
-saturated hosts.
+run deterministically via an explicit test renewal/expiry trigger with
+host-time TLS instead of racing a real 10 s certificate (`WAIT`) against Tokio
+wall-clock timers on saturated hosts.
 
 Non-goals: extending the real-time certificate lifetime, raising timeouts, or
 adding retries (all of which only move the race); weakening real-node mTLS or
@@ -35,12 +35,15 @@ Implementation guidance (cold bugfix — keep simple):
      shutdown failure noted in `#47` and fix its root cause if it shares the
      same clock or readiness race (or file a focused follow-up issue if
      distinct).
-2. **Replace wall-clock racing with deterministic clock/signal control:**
-   - Drive renewal sleep/backoff and lease-expiry timers through `kio::clock`
-     simulated time (or an explicit test-controlled renewal trigger + expiry
-     advancement where real TLS `rustls` handshake verification still validates
-     a valid cert against host time while the renewal/grant deadline advances
-     deterministically).
+2. **Replace wall-clock racing with an explicit renewal/expiry trigger on host-time TLS:**
+   - Because `control::test` runs real QUIC sockets and `rustls` certificate
+     checks (which already require `kio::clock::host_time()`), do not try to
+     switch real-TLS handshakes onto `kio::clock` simulated time. Instead,
+     mint a normal-lifetime TLS certificate for the live link and inject a
+     deterministic renewal trigger / backoff clock (and explicit expiry/grant
+     deadline advancement for `ongoing_refusals_never_extend_the_last_grant`)
+     so the test drives each of the four panel refusal/backoff transitions and
+     the final revocation/expiry deterministically without racing wall time.
    - Preserve the exact contract tested today: traffic flows across all four
      panel refusal/backoff transitions, certificate serial/status readback
      matches each step, ongoing refusals never extend the last grant beyond its

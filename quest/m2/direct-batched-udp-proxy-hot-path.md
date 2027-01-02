@@ -52,35 +52,65 @@ Implementation guidance:
        receive loop (zero intermediate lock, zero task wakeup, zero second
        allocation).
    - Remove the arbitrary `128`-session cap from `Sessions` and `Permits` in
-     `rattle/kixel_proxy`; keep `65_507`-byte `fits_packet`, DNS `Targets`
-     failover, and idle eviction proven in AnTT, then run `just mir` and
-     `just rattle`.
+     `rattle/kixel_proxy`. Preserve FD headroom for relay and control state
+     (sharing the `RLIMIT_NOFILE`-derived headroom guard with
+     [zero-copy-tcp-proxy-hot-path.md](/quest/m2/zero-copy-tcp-proxy-hot-path.md)
+     so a peer opening up to `kixel-net`'s 1024-flow limit on `--expose` cannot
+     starve `control.rs` `snapshot.json` writes into `EMFILE` shutdown,
+     refusing excess `--expose` flows with `RefuseCode::NO_CAPACITY`).
+   - **Immediate session reaping on worker exit (no 30 s sweep leak):** when a
+     dial worker exits (idle timeout, flow close, dial failure, cancellation,
+     or panic), its drop guard must immediately remove its `SocketAddr` entry
+     from the listener's session table and drop the shared `Flow` handle (so
+     short-lived client source ports never accumulate entries or hold open
+     flows against the peer's 1024-flow limit).
+   - Keep `65_507`-byte `fits_packet`, DNS `Targets` failover, and idle
+     eviction proven in AnTT, then run `just mir` and `just rattle`.
 3. **Eliminate per-packet timer churn, heap allocs, and single-packet syscalls
    (hillclimb one hypothesis per commit, revert non-wins):**
    - **Zero per-packet timer resets:** replace `idle.as_mut().reset(Instant::now() + idle_timeout())`
      on every packet with a relaxed atomic/monotonic `last_active` timestamp
      (e.g. coarse seconds/millis since start) checked only when a coarse idle
      timer fires — zero Tokio timer-wheel mutations on the packet hot path.
-   - **Reusable `BytesMut` receive slabs:** receive into pooled/slab `BytesMut`
-     buffers and pass frozen `Bytes` slices into `Flow::send` (avoiding a fresh
-     `Vec<u8>` allocation per packet and eliminating the current double
-     `to_vec()` copy).
+   - **Bounded-retention packet slabs (no small-packet slab pinning):** receive
+     into reusable `BytesMut` slabs without letting small datagrams pin whole
+     65,507-byte `recvmmsg` buffers while a peer link stalls (because
+     `kixel-net`'s `Half::push` charges only `payload.len() + size_of::<Bytes>()`).
+     Copy small payloads into exact-sized `Bytes` (or compactly packed bounded
+     slabs whose retained capacity stays within a small constant factor of
+     `payload.len()`), eliminating the current double `to_vec()` copy while
+     bounding memory under stalled links.
    - **Batched socket I/O & multi-core scaling:** use `recvmmsg` / `sendmmsg`
      (and UDP GRO/GSO where supported on Linux, chosen at setup time with clean
-     platform support on macOS) and evaluate `SO_REUSEPORT` multi-core receive
-     workers and hash-table fast lookup (`FxHashMap` / open addressing) against
-     the `swole` suite, keeping only measured gains (≥ 5 alternating A/B trials
-     via `quest gate`).
+     platform support on macOS) and evaluate hash-table fast lookup
+     (`FxHashMap` / open addressing) and `SO_REUSEPORT` multi-core receive
+     workers (if `SO_REUSEPORT` is adopted, require an exclusive
+     bind/ownership check before opening extra sockets plus a two-process
+     refusal test so a second `kixel` node cannot silently share a `--dial`
+     port) against the `swole` suite, keeping only measured gains (≥ 5
+     alternating A/B trials via `quest gate`).
    - If profiling proves the remaining ceiling lives inside upstream
      `kixel-net` (e.g. `Half::push` lock contention or `Bytes` overhead), file
      a data-backed upstream issue in `moq-dev/moq` instead of adding a local
      workaround.
-4. **Verify all real-node UDP proxy invariants:**
-   - Keep every real-node UDP integration and refusal test green (oversized
-     `> 65_507` drops, DNS multi-IP ICMP failover, `UNSUPPORTED_PROTOCOL`
-     refusal, idle flow eviction and clean restart without stale packet leaks,
-     256+ concurrent UDP flows without artificial 128-cap drops, and graceful
-     drain) and verify refusal/drop tests fail if their guards are removed.
+4. **Verify all real-node UDP proxy invariants and update cap tests:**
+   - Replace the old hardcoded-128 cap tests (`UDP_MAX_SESSIONS` cases in
+     `crates/kixel/src/udp/test.rs` and `crates/kixel/src/integration/proxy.rs:878`)
+     with:
+     - a real-node 256+ concurrent UDP flow test proving the artificial 128-cap
+       cliff is gone,
+     - a short-lived client churn test proving the session table returns to 0
+       and peer flow slots are immediately reclaimed on worker exit,
+     - a stalled-link small-packet memory test proving retained buffer capacity
+       stays bounded (no 64 KiB slab pinning per 64 B datagram), and
+     - a real-node FD-exhaustion survival test (under a tight `RLIMIT_NOFILE`)
+       proving UDP `--expose` saturation never brings down control or relay
+       state.
+   - Keep every other real-node UDP integration and refusal test green
+     (oversized `> 65_507` drops, DNS multi-IP ICMP failover,
+     `UNSUPPORTED_PROTOCOL` refusal, idle flow eviction and clean restart
+     without stale packet leaks, and graceful drain) and verify refusal/drop
+     tests fail if their guards are removed.
 
 Tests: `just prove`, `just rattle`, `just ci`, and ≥ 5 alternating A/B
 `swole` benchmark trials under `quest gate`.

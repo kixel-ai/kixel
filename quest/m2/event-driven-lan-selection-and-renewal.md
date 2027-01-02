@@ -48,13 +48,14 @@ Implementation guidance:
    - Selection rules:
      - Explicit non-wildcard `--cluster-listen <ip>:<port>` remains
        authoritative (still requiring a private IP and nonzero port).
-     - Default-route-selected private IP always wins if eligible and not a
-       local bridge.
-     - Otherwise, filter out local bridges; if exactly one unique private
-       candidate remains, select it. If zero remain (including the only-bridge
-       case), return an actionable error explaining that only local bridge
-       interface(s) were found and to pass an explicit private IP on
-       `--cluster-listen`.
+     - Default-route-selected private IP always wins if eligible, even when it
+       sits on a bridge (e.g. Proxmox/libvirt/NixOS/OpenWrt `vmbr0`/`br0`/`br-lan`
+       carrying the real LAN default route).
+     - Only in the no-route / public-default-route fallback, filter out local
+       bridges; if exactly one unique private candidate remains, select it. If
+       zero remain (including the only-bridge case), return an actionable error
+       explaining that only local bridge interface(s) were found and to pass an
+       explicit private IP on `--cluster-listen`.
    - Log the selected IP and interface name on every startup enrollment and
      renewal decision.
 2. **Sticky-interface renewal under later ambiguity (`#45`):**
@@ -74,18 +75,33 @@ Implementation guidance:
    - On macOS, open a non-blocking `PF_ROUTE` routing socket via `AsyncFd`
      listening for `RTM_NEWADDR`, `RTM_DELADDR`, `RTM_IFINFO`, and route
      changes.
-   - Trigger immediate `lan` re-evaluation on every notification (coalescing
-     bursts with a small debounce or drain-before-detect pass, zero periodic
-     polling loop). Preserve the `Detector` trait seam so tests inject events
+   - Subscribe to the notification socket **before** the initial `detect()` so
+     no change between startup and watch is missed. On `ENOBUFS` (multicast
+     overflow) or any watcher socket error, trigger an immediate full
+     re-detect (and re-establish the watcher socket if needed) so dropped
+     events never leave a dead IP advertised.
+   - Convert both the renewal watch loop (`renew()` in `control.rs`) and the
+     ambiguity/loss wait inside `replacement()` (`crates/kixel/src/control.rs:188`)
+     from `state.detector.interval()` polling to awaiting the event stream
+     (coalescing bursts with a drain-before-detect pass, zero periodic polling
+     loop). Preserve the `Detector` trait seam so tests inject events
      deterministically without sleeps.
-4. **Tests & fixtures:**
+4. **Update operator documentation (`README.md`):**
+   - Update `README.md` lines 25-34 (which currently state that a lone
+     container bridge qualifies, that the node polls every five seconds, and
+     that persistent ambiguity can expire the certificate) to match the new
+     bridge-fallback exclusion, sticky-interface renewal, and event-driven roam
+     behavior.
+5. **Tests & fixtures:**
    - Unit + real-node fixtures in `crates/kixel/src/control/test/roam.rs`
-     covering: `docker0` + public default route (fails loud), multiple bridges,
+     covering: `br0`/`vmbr0` carrying the default route (must still enroll),
+     `docker0` + public default route (fails loud), multiple bridges,
      VPN/Tailscale (`utun`/`tailscale0`), no-default-route single LAN, IPv4 &
      IPv6 wildcard, `docker0` appearing after enrollment on `eth1` (keeps
      renewing `eth1`), enrolled `eth1` address disappearing while `docker0`
-     exists (does not silently enroll `docker0`), route changes, and event-
-     driven roam notification triggering immediate re-enrollment.
+     exists (does not silently enroll `docker0`), route changes, `ENOBUFS`
+     recovery triggering full re-detect, and event-driven roam notification
+     triggering immediate re-enrollment (including from `replacement()`).
    - Verify refusal tests fail if bridge exclusion or ambiguity guards are
      removed.
 

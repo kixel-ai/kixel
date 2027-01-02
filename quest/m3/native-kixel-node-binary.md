@@ -40,17 +40,21 @@ cut over.
      `epoll`/`io_uring` (Linux) and `kqueue` (macOS), enforcing `TCP_NODELAY`,
      `TcpStream::set_zero_linger()` on incomplete TCP closes
      ([kixel-ai/rattle#253](https://github.com/kixel-ai/rattle/issues/253)),
-     backpressure on `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, DNS multi-IP
-     failover, direct live `Flow::send` dispatch (bounded handshake queue only
-     while `DIAL` is in flight), idle eviction, and parity with the `m2`
-     `swole` physics-limit benchmarks.
+     FD-headroom reservation for control/relay state, worker-release wait /
+     bounded accept backoff on `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, DNS
+     multi-IP failover, direct live `Flow::send` dispatch (bounded handshake
+     queue only while `DIAL` is in flight) with immediate worker-exit table
+     reaping, idle eviction, and parity with the `m2` `swole` physics-limit
+     benchmarks.
    - Private LAN IP discovery & roam (`lan_io.rt`): use `std::os::linux::net`
      `NETLINK_ROUTE` dump + multicast watcher (`RTM_GETADDR` /
-     `RTMGRP_*_IFADDR` from `kixel-ai/rattle#248`) on Linux and `getifaddrs` +
-     `PF_ROUTE` on macOS + non-sending UDP route probe, preserving local bridge
-     exclusion and sticky-interface renewal in `kixel_control`'s `lan` state
-     machine and reloading `leaf.pem` without dropping live listeners or
-     proxies.
+     `RTMGRP_IPV4_IFADDR` / `RTMGRP_IPV6_IFADDR` / `RTMGRP_LINK` /
+     `RTMGRP_IPV4_ROUTE` / `RTMGRP_IPV6_ROUTE` from `kixel-ai/rattle#248`,
+     re-detecting on `ENOBUFS`) on Linux and `getifaddrs` + `PF_ROUTE` on macOS
+     + non-sending UDP route probe, preserving default-route bridge
+     eligibility, fallback bridge exclusion, and sticky-interface renewal in
+     `kixel_control`'s `lan` state machine and reloading `leaf.pem` without
+     dropping live listeners or proxies.
    - Cross-generation graceful drain & confinement: use `std::signal::Signals`
      (`SIGINT`/`SIGTERM`) across `snapshot.kixel` rebuilds, and declare
      explicit `specs/Allows.antt` syscall bounds + Linux Landlock confinement
@@ -93,8 +97,8 @@ Linux (`x86_64`, `aarch64`) and macOS (`aarch64`), and `just ci`.
 ## Waiting
 
 - moq-dev/moq: native-Rattle MoQ/QUIC/relay runtime crates (covering QUIC/mTLS transport, `moq_relay`, `moq_auth`, `moq_json`, and `moq_stats`) are importable via `snek.toml` `[external]`. Check: an external Rattle program can instantiate a native MoQ/QUIC relay and mount `kixel-ai/kixel`'s `kixel-00` tunnel/flow/push crates without Rust `moq-relay`/`moq-tokio`.
-- kixel-ai/rattle: [kixel-ai/rattle#253](https://github.com/kixel-ai/rattle/issues/253) (`TcpStream::set_zero_linger()`), `quest/m1/linux-quic-tcp-sockopts-affinity-netlink.md` + [kixel-ai/rattle#248](https://github.com/kixel-ai/rattle/issues/248) (`NETLINK_ROUTE` dump + multicast watcher), and [kixel-ai/rattle#10](https://github.com/kixel-ai/rattle/issues/10) (`io_uring` / UDP offload). Check: all three are present in the pinned `rattle` stdlib bundle.
-- kixel-ai/snek: [kixel-ai/snek#597](https://github.com/kixel-ai/snek/issues/597) (`io_uring` hosted runtime) and [kixel-ai/snek#955](https://github.com/kixel-ai/snek/issues/955) (hosted Linux/macOS networking, `SO_LINGER`, `NETLINK_ROUTE`/`getifaddrs`, signals, and `MacArm64` socket parity). Check: `snek` builds and runs `kixel_bin` on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
+- kixel-ai/rattle: [kixel-ai/rattle#253](https://github.com/kixel-ai/rattle/issues/253) (`TcpStream::set_zero_linger()`), `quest/m1/linux-quic-tcp-sockopts-affinity-netlink.md` + [kixel-ai/rattle#248](https://github.com/kixel-ai/rattle/issues/248) (`NETLINK_ROUTE` dump + multicast watcher covering `IFADDR`, `LINK`, and `ROUTE` groups, plus macOS `PF_ROUTE`), and [kixel-ai/rattle#10](https://github.com/kixel-ai/rattle/issues/10) (`io_uring` / UDP offload). Check: all three are present in the pinned `rattle` stdlib bundle.
+- kixel-ai/snek: [kixel-ai/snek#597](https://github.com/kixel-ai/snek/issues/597) (`io_uring` hosted runtime) and [kixel-ai/snek#955](https://github.com/kixel-ai/snek/issues/955) (hosted Linux/macOS networking, `SO_LINGER`, `NETLINK_ROUTE` `IFADDR`/`LINK`/`ROUTE` + macOS `getifaddrs`/`PF_ROUTE`, signals, and `MacArm64` socket parity). Check: `snek` builds and runs `kixel_bin` on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
 
 ## Related
 

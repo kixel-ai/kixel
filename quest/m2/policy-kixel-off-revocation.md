@@ -37,7 +37,11 @@ Implementation guidance (cold bugfix — keep simple):
      `Bounded`, `Clear`, and listed-or-expired).
    - Run `just mir` (`snek prove --write`, `snek rs materialize`, and upload
      when credentials are present) and `just rattle`.
-3. **Add focused regression tests in `crates/kixel/src/policy/test.rs`:**
+3. **Update existing property test and add focused regression tests in `crates/kixel/src/policy/test.rs`:**
+   - Update `replacement_histories_match_live_leases` (`crates/kixel/src/policy/test.rs:309-324`):
+     move change `11` (`rules.kixel = false`) into the revoked set and rewrite
+     its comment to reflect that policy replacement enforces `kixel: false`
+     independently of the caller.
    - Cover `kixel` `true -> false` with identical nonempty peer scopes (must
      revoke without caller sanitization), `true -> false` with empty scopes
      (may renew), `false -> true` with nonempty scopes (revokes old empty-scope

@@ -33,6 +33,12 @@ Implementation guidance:
    - Follow `quest context rust` (`swole sim <base>` for deterministic
      iteration/gates, `swole bench <base>` for wall-clock/hardware runs; never
      hand-rolled timing).
+   - Because `crates/kixel` is currently binary-only (no `src/lib.rs`), split a
+     thin `crates/kixel/src/lib.rs` (keeping `crates/kixel` unpublished with
+     `main.rs` delegating to it, and zero private `_` Cargo features) so
+     `crates/kixel/benches/` drives `run_expose`, `run_dial`, `udp`, and relay
+     fan-out in-process — giving `swole sim` direct visibility into cycles,
+     syscalls, and allocations without cross-process blind spots.
    - Keep benchmark-only dev-dependencies out of default binary features and
      keep `nix build .#kixel --no-link` fast and offline-reproducible.
 2. **Cover all three hot paths plus hardware reference ceilings:**

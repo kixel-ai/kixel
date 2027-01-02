@@ -37,12 +37,24 @@ Implementation guidance:
      throughput, and `kixel` TCP proxy throughput/latency (1 stream and 256+
      concurrent streams), naming the exact profiled limiters (cycles/byte,
      syscalls/MiB, allocations/MiB, lock contention) before changing code.
-2. **Delete crutches in `rattle/kixel_proxy/src/tcp.rt` and `crates/kixel/src/proxy.rs`:**
-   - Remove the hardcoded `128` `Permits` pool and `Arc<Mutex<Permits>>` lock
-     on every accepted connection; rely on `kixel-net`'s peer/stream capacity
-     limits and OS FD/memory admission errors (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`,
-     mapping capacity exhaustion to `RefuseCode::NO_CAPACITY` without an
-     arbitrary 128 ceiling or blind 100 ms sleep crutch).
+2. **Delete the hardcoded `128` cap while preserving FD headroom and non-spinning accept recovery (`rattle/kixel_proxy/src/tcp.rt` and `crates/kixel/src/proxy.rs`):**
+   - Remove the hardcoded `128` `Permits` constant and `Arc<Mutex<Permits>>`
+     lock on every accepted connection.
+   - **Reserve FD headroom for relay and control state:** raise the process
+     soft `RLIMIT_NOFILE` toward `rlim_max` at startup (and set appropriate
+     `LimitNOFILE` in `nix/nixos.nix`), and derive aggregate proxy socket
+     headroom dynamically from `RLIMIT_NOFILE` minus reserved FDs for control
+     snapshot writes (`state.write("snapshot.json", ...)`) and relay/cluster
+     sockets — so a single peer opening up to `kixel-net`'s 1024-tunnel limit
+     never starves `control.rs` into `EMFILE` shutdown. On `--expose`, refuse
+     tunnels exceeding available FD headroom (or `EMFILE`/`ENFILE`) with
+     `RefuseCode::NO_CAPACITY`.
+   - **No busy-loop on local `accept()` exhaustion (`run_dial`):** a failed
+     local `listener.accept()` has no tunnel to refuse with `NO_CAPACITY`. On
+     `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, wait explicitly on worker
+     socket-release notification (with a bounded fallback backoff when
+     exhaustion is external to this mapping) so `run_dial` never spins a CPU
+     core or floods logs while a client sits in the listen backlog.
    - Keep protocol/hygiene contracts in `rattle/kixel_proxy/src/tcp.rt`
      (`needs_zero_linger_rst`, socket error classification, setup deadlines
      preventing leaked FDs on hung remotes) proven in AnTT, and rematerialize
@@ -59,18 +71,29 @@ Implementation guidance:
      multiple immediately-ready chunks via `AsyncWrite::poll_write_vectored`
      (`writev`) to cut kernel transitions per megabyte.
    - Evaluate socket buffer sizing / `Workers` reaping overhead / per-core
-     accept scaling (`SO_REUSEPORT` or direct task spawning without central
-     `JoinSet` contention) and keep only verified wins (≥ 5 alternating A/B
-     trials via `quest gate`).
+     accept scaling (if `SO_REUSEPORT` is evaluated for multi-core accept,
+     require an exclusive bind/ownership check first plus a two-process refusal
+     test so a second `kixel` node cannot silently share a `--dial` port) and
+     keep only verified wins (≥ 5 alternating A/B trials via `quest gate`).
    - If profiling proves the remaining ceiling lives in upstream `kixel-net` or
      `moq-tokio` (e.g. `pipe::Store` locking or QUIC stream pacing), file a
      data-backed upstream issue in `moq-dev/moq` instead of adding a local
      workaround.
-4. **Verify all real-node TCP proxy invariants:**
-   - Keep every real-node integration and refusal test green (`TCP_NODELAY`,
-     zero-linger RST on abort, refusal on target failure/timeout, 256+
-     concurrent streams without artificial 128-cap refusal, graceful drain) and
-     verify refusal/RST tests fail if their guards are removed.
+4. **Verify all real-node TCP proxy invariants and update cap tests:**
+   - Replace the old hardcoded-128 cap tests (`PROXY_MAX_CONNECTIONS` /
+     `mapping_permits_match_owned_semaphore` in `crates/kixel/src/proxy/test.rs`
+     and `tcp_proxy_refuses_connections_over_the_mapping_limit` at
+     `crates/kixel/src/integration/proxy.rs:459`) with:
+     - a real-node 256+ concurrent stream test proving the artificial 128-cap
+       cliff is gone, and
+     - a real-node FD-exhaustion survival test (under a tight `RLIMIT_NOFILE`)
+       proving proxy saturation refuses excess `--expose` tunnels with
+       `RefuseCode::NO_CAPACITY` without causing control `snapshot.json` writes
+       or the relay to fail.
+   - Keep every other real-node integration and refusal test green
+     (`TCP_NODELAY`, zero-linger RST on abort, refusal on target
+     failure/timeout, graceful drain) and verify refusal/RST tests fail if
+     their guards are removed.
 
 Tests: `just prove`, `just rattle`, `just ci`, and ≥ 5 alternating A/B
 `swole` benchmark trials under `quest gate`.
