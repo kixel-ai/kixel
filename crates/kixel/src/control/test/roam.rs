@@ -872,6 +872,114 @@ async fn offline_wildcard_requires_the_detected_san_and_committed_pair() {
 }
 
 #[tokio::test]
+async fn revoked_issuer_during_lan_loss_keeps_watching_across_both_rebuilds() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let old = Mesh::direct();
+            let new = Mesh::direct();
+            let mut panel = Panel::new(old.clone(), "roaming", false).await;
+            let first = panel.addr.ip();
+            let second = other_address(first);
+            let network = Network::new(&[first], None);
+            panel.bind.set_ip(ip("0.0.0.0"));
+            panel.detector = network.clone();
+            let mut node = panel.start(&[]).await;
+            let original = panel.certificate().await;
+            panel.attempted().await;
+
+            // With the LAN down, revoking the only issuer forces replacement
+            // to re-detect, then wait for the original interface to return.
+            network.change(&[]).await;
+            let mut seen = network.seen.subscribe();
+            let mut shutdown = node.live.shutdown.clone();
+            panel.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
+            panel.apply(&mut node).await;
+            timeout(WAIT, shutdown.started()).await.unwrap();
+            timeout(WAIT, seen.changed()).await.unwrap().unwrap();
+            assert!(node.live.roots.borrow().is_empty());
+            assert!(panel.attempts.try_recv().is_err());
+
+            // Restore trust while replacement is blocked. The old CA is
+            // still listed and still answering CSRs, but is no longer trusted.
+            let mut shutdown = node.live.shutdown.clone();
+            panel.snapshot["mesh_ca"] = json!(format!("{}{}", old.root, new.root));
+            panel.apply(&mut node).await;
+            timeout(WAIT, shutdown.started()).await.unwrap();
+            assert_eq!(
+                fingerprint(&node.live.roots.borrow()),
+                fingerprint(&new.root)
+            );
+            panel.expected_ip.send_replace(second);
+            network.change(&[second]).await;
+            panel.certificate().await;
+            panel.certificate().await; // Retrying proves the first response was rejected.
+            assert_eq!(
+                fingerprint(&fs::read_to_string(panel.path("leaf.pem")).unwrap()),
+                original["hash"]
+            );
+            panel.authority.send_replace(new);
+            let renewed = panel.certificate().await;
+            panel.installed(&renewed).await;
+
+            // The same subscription continues watching after replacement.
+            panel.expected_ip.send_replace(first);
+            network.change(&[first]).await;
+            let returned = panel.certificate().await;
+            panel.installed(&returned).await;
+            node.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn offline_wildcard_skips_unavailable_dial_and_renews_on_the_enrolled_interface() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut panel = Panel::new(Mesh::direct(), "offline", false).await;
+            let first = panel.addr.ip();
+            let network = Network::new(&[first], None);
+            panel.bind.set_ip(ip("0.0.0.0"));
+            panel.detector = network.clone();
+            let path = panel.dir.path().join("node.toml");
+            let config = fs::read_to_string(&path).unwrap();
+            fs::write(path, format!("{config}\n[connect.websocket]\nenabled = false\n")).unwrap();
+            let node = panel.start(&[]).await;
+            let original = panel.certificate().await;
+            panel.attempted().await;
+
+            // A verified but locally undialable update is saved before the
+            // online node stops. It must still allow cached startup.
+            let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+            let mut update = panel.snapshot.clone();
+            update["upstreams"] = json!([{
+                "url":"wss://localhost/project", "root":"project", "token": token(&signing, "offline")
+            }]);
+            panel.events.send(update).unwrap();
+            let error = timeout(WAIT, node.task).await.unwrap().unwrap().unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<moq_tokio::Error>(),
+                Some(moq_tokio::Error::Undialable { .. })
+            ));
+            let cached: Value = serde_json::from_slice(&fs::read(panel.path("snapshot.json")).unwrap()).unwrap();
+            assert_eq!(cached["upstreams"].as_array().unwrap().len(), 1);
+
+            panel.status.set([503, 200]);
+            let offline = panel.start(&[]).await;
+            let failed = panel.attempted().await;
+            panel.installed(&original).await;
+            // Startup was unambiguous. A second NIC appears during backoff.
+            network.change(&[first, other_address(first)]).await;
+            let retried = panel.attempted().await;
+            assert!(retried - failed >= api::backoff(None));
+            let renewed = panel.certificate().await;
+            panel.installed(&renewed).await;
+            assert_ne!(renewed["hash"], original["hash"]);
+            offline.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn real_node_sticky_renewal_and_event_driven_replacement_recovery() {
     tokio::task::LocalSet::new()
         .run_until(async {
