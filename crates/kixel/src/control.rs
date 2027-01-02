@@ -80,30 +80,25 @@ impl Control {
         let mut feed = Feed::default();
         let online = async {
             let identity = self.api.enroll(&csr).await?;
-            identity.verify(&state.key, ip, &identity.mesh_ca_pem)?;
+            let lifetime = identity.verify(&state.key, ip, &identity.mesh_ca_pem)?;
             let (snapshot, plan) = feed.read(&self.api).await?;
-            Ok((identity, snapshot, plan))
+            Ok((Installed::after(identity, ip, lifetime / 2), snapshot, plan))
         }
         .await;
         let (installed, snapshot, plan) = match online {
-            Ok((identity, mut snapshot, mut plan)) => {
+            Ok((enrolled, mut snapshot, mut plan)) => {
                 // Local bind or mapping failures must not lose verified revocations.
                 plan.save(&state, &snapshot, &node.relay.connect)?;
-                let active_ca = plan.mesh_ca.as_deref().unwrap_or("");
-                let installed = match identity.verify(&state.key, ip, active_ca) {
-                    Ok(lifetime) => Installed::after(identity, ip, lifetime / 2),
-                    Err(_) => {
-                        rejoin(
-                            &self.api,
-                            &state,
-                            &node.relay.connect,
-                            &mut feed,
-                            &mut snapshot,
-                            &mut plan,
-                        )
-                        .await?
-                    }
-                };
+                let installed = rejoin(
+                    &self.api,
+                    &state,
+                    &node.relay.connect,
+                    &mut feed,
+                    &mut snapshot,
+                    &mut plan,
+                    enrolled,
+                )
+                .await?;
                 (installed, snapshot, plan)
             }
             Err(error) => {
@@ -154,8 +149,10 @@ impl Installed {
     }
 }
 
-// The issuer changed between enrollment and the first snapshot. Follow
-// revocations while rejoining, even if the issuer changes again.
+// The issuer can change between enrollment and the first snapshot. Follow
+// revocations while rejoining, even if the issuer changes again. With every CA
+// revoked no certificate can be trusted, so serve without the mesh until trust
+// returns.
 async fn rejoin(
     api: &Api,
     state: &State,
@@ -163,7 +160,18 @@ async fn rejoin(
     feed: &mut Feed,
     snapshot: &mut Snapshot,
     plan: &mut snapshot::Plan,
+    enrolled: Installed,
 ) -> Result<Installed> {
+    let Some(ca) = &plan.mesh_ca else {
+        return Ok(enrolled);
+    };
+    if enrolled
+        .identity
+        .verify(&state.key, enrolled.ip, ca)
+        .is_ok()
+    {
+        return Ok(enrolled);
+    }
     tracing::warn!("mesh CA changed during enrollment, requesting a new certificate");
     let (roots, mut current) = watch::channel(plan.mesh_ca.clone().unwrap_or_default());
     let mut joining = std::pin::pin!(replacement(
@@ -179,7 +187,10 @@ async fn rejoin(
             event = feed.next(api, Phase::Startup) => {
                 (*snapshot, *plan) = event?;
                 plan.save(state, snapshot, connect)?;
-                roots.send_replace(plan.mesh_ca.clone().unwrap_or_default());
+                let Some(ca) = &plan.mesh_ca else {
+                    return Ok(enrolled);
+                };
+                roots.send_replace(ca.clone());
             }
         }
     }
@@ -196,6 +207,8 @@ async fn replacement(
         if let Some(delay) = retry {
             tokio::time::sleep(delay).await;
         }
+        // No certificate can verify until the panel trusts a CA again.
+        roots.wait_for(|ca| !ca.is_empty()).await?;
         let ip = loop {
             match state.advertised() {
                 Ok(ip) => break ip,
