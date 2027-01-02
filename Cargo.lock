@@ -1307,6 +1307,7 @@ dependencies = [
  "kixel-net",
  "kixel_policy",
  "kixel_proxy",
+ "kuic-sock",
  "libc",
  "moq-auth",
  "moq-crypto",

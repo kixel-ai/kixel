@@ -24,17 +24,17 @@ thread_local! {
 pub(super) struct Socket {
     pub(super) io: UdpSocket,
     #[cfg(target_os = "linux")]
-    gso: bool,
+    state: kuic_sock::udp::UdpSocketState,
 }
 
 impl Socket {
     pub(super) fn new(io: UdpSocket) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
-        let gso = linux::setup(&io)?;
+        let state = linux::setup(&io)?;
         Ok(Self {
             io,
             #[cfg(target_os = "linux")]
-            gso,
+            state,
         })
     }
 
@@ -64,7 +64,7 @@ impl Socket {
                     Interest::READABLE
                 };
                 self.io.try_io(interest, || {
-                    SLAB.with_borrow_mut(|slab| linux::receive(&self.io, slab, &mut deliver))
+                    SLAB.with_borrow_mut(|slab| linux::receive(&self.state, &self.io, slab, &mut deliver))
                 })
             };
             #[cfg(not(target_os = "linux"))]
@@ -100,7 +100,7 @@ impl Socket {
             return self
                 .io
                 .async_io(tokio::io::Interest::WRITABLE, || {
-                    linux::send(&self.io, self.gso, packets, addr)
+                    linux::send(&self.io, self.state.max_gso_segments() >= packets.len(), packets, addr)
                 })
                 .await;
         }
@@ -117,8 +117,7 @@ mod linux {
     use super::*;
     use arrayvec::ArrayVec;
     use nix::sys::socket::{
-        ControlMessage, ControlMessageOwned, MsgFlags, MultiHeaders, SockaddrStorage, getsockopt,
-        recvmmsg, sendmsg, setsockopt, sockopt,
+        ControlMessage, MsgFlags, SockaddrStorage, sendmsg, setsockopt, sockopt,
     };
     use rustix::net::{MMsgHdr, SendAncillaryBuffer, SendFlags, SocketAddrAny, sendmmsg};
     use std::{
@@ -126,64 +125,42 @@ mod linux {
         os::fd::AsRawFd,
     };
 
-    pub(super) fn setup(socket: &UdpSocket) -> io::Result<bool> {
-        use nix::errno::Errno;
-        match setsockopt(socket, sockopt::UdpGroSegment, &true) {
-            Ok(()) | Err(Errno::ENOPROTOOPT) => (),
-            Err(e) => return Err(e.into()),
+    use kuic_sock::udp::{RecvMeta, UdpSocketState};
+
+    pub(super) fn setup(socket: &UdpSocket) -> io::Result<UdpSocketState> {
+        use rustix::net::sockopt as ip;
+        // kuic-sock uses probe/DF for QUIC. A transparent UDP socket must
+        // keep the kernel's original fragmentation and path MTU policy.
+        let v4 = ip::ip_mtu_discover(socket)?;
+        let v6 = socket.local_addr()?.is_ipv6()
+            .then(|| ip::ipv6_mtu_discover(socket)).transpose()?;
+        let state = UdpSocketState::new(socket.into())?;
+        ip::set_ip_mtu_discover(socket, v4)?;
+        if let Some(v6) = v6 {
+            ip::set_ipv6_mtu_discover(socket, v6)?;
+            setsockopt(socket, sockopt::Ipv6DontFrag, &false)?;
         }
-        match getsockopt(socket, sockopt::UdpGsoSegment) {
-            Ok(_) => Ok(true),
-            Err(Errno::ENOPROTOOPT) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        Ok(state)
     }
 
     pub(super) fn receive(
+        state: &UdpSocketState,
         socket: &UdpSocket,
         slab: &mut [u8],
         deliver: &mut impl FnMut(SocketAddr, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut slots = slab.chunks_exact_mut(SLOT);
-        let mut buffers: [_; WIDTH] =
-            std::array::from_fn(|_| [IoSliceMut::new(slots.next().unwrap())]);
-        // The kernel overwrites msg_controllen and msg_namelen. Fresh
-        // headers prevent a plain datagram from disabling GRO metadata on
-        // the next call, or IPv4 from truncating a later IPv6 address.
-        let mut headers =
-            MultiHeaders::<SockaddrStorage>::preallocate(WIDTH, Some(nix::cmsg_space!(i32)));
-        let received = recvmmsg(
-            socket.as_raw_fd(),
-            &mut headers,
-            &mut buffers,
-            MsgFlags::MSG_DONTWAIT,
-            None,
-        )?;
-        for msg in received {
-            if msg
-                .flags
-                .intersects(MsgFlags::MSG_TRUNC | MsgFlags::MSG_CTRUNC)
-            {
-                return Err(io::Error::other("truncated UDP batch"));
-            }
-            let src = msg.address.expect("recvmmsg requests source addresses");
-            let addr = src
-                .as_sockaddr_in()
-                .copied()
-                .map(SocketAddr::from)
-                .or_else(|| src.as_sockaddr_in6().copied().map(SocketAddr::from))
-                .ok_or_else(|| io::Error::other("missing UDP source"))?;
-            let packet = msg.iovs().next().unwrap_or_default();
-            let stride = msg.cmsgs()?.find_map(|cmsg| match cmsg {
-                ControlMessageOwned::UdpGroSegments(n) => Some(n as usize),
-                _ => None,
-            });
-            if let Some(stride) = stride.filter(|n| *n != 0) {
-                for segment in packet.chunks(stride) {
-                    deliver(addr, segment)?;
+        let mut buffers: [_; WIDTH] = std::array::from_fn(|_| IoSliceMut::new(slots.next().unwrap()));
+        let mut meta = [RecvMeta::default(); WIDTH];
+        let count = state.recv(socket.into(), &mut buffers, &mut meta)?;
+        for (buf, info) in buffers.iter().zip(&meta[..count]) {
+            let packet = &buf[..info.len];
+            if info.stride < info.len && info.stride != 0 {
+                for segment in packet.chunks(info.stride) {
+                    deliver(info.addr, segment)?;
                 }
             } else {
-                deliver(addr, packet)?;
+                deliver(info.addr, packet)?;
             }
         }
         Ok(())
