@@ -43,9 +43,6 @@ pub struct DialMapping {
 pub struct ProxyConfig {
     pub expose: Vec<ExposeMapping>,
     pub dial: Vec<DialMapping>,
-    /// Optional upper bound on aggregate proxy sockets across all mappings.
-    /// Always clamped to the OS `RLIMIT_NOFILE`-derived headroom.
-    pub fd_headroom: Option<usize>,
 }
 
 // Independent limits for the node tests (including the control fixtures).
@@ -146,6 +143,23 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
+fn process_open_fds() -> usize {
+    #[cfg(target_os = "linux")]
+    let path = "/proc/self/fd";
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let path = "/dev/fd";
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
+    {
+        std::fs::read_dir(path)
+            .map(|entries| entries.count().saturating_sub(1))
+            .unwrap_or(0)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    {
+        0
+    }
+}
+
 impl FdBudget {
     pub(crate) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
@@ -157,16 +171,29 @@ impl FdBudget {
         })
     }
 
-    pub(crate) fn from_process(
-        listeners: usize,
-        dial_tcp_listeners: usize,
-        cap: Option<usize>,
-    ) -> Arc<Self> {
-        let os_limit = match process_nofile_limit() {
+    pub(crate) fn from_process(listeners: usize, dial_tcp_listeners: usize) -> Arc<Self> {
+        let limit = match process_nofile_limit() {
             Some(nofile) => kixel_proxy::fd_headroom(nofile, listeners, dial_tcp_listeners),
             None => usize::MAX,
         };
-        let limit = cap.map_or(os_limit, |cap| os_limit.min(cap));
+        Self::new(limit)
+    }
+
+    /// Derive proxy headroom for a real `kixel` node, subtracting the relay's
+    /// live open descriptors (e.g. per-core QUIC worker sockets/epolls) plus a
+    /// 64-FD safety margin on top of the proven `fd_headroom` reservation.
+    pub(crate) fn from_live_process(listeners: usize, dial_tcp_listeners: usize) -> Arc<Self> {
+        const MIN_FREE_FDS: usize = 64;
+        let limit = match process_nofile_limit() {
+            Some(nofile) => {
+                let proven = kixel_proxy::fd_headroom(nofile, listeners, dial_tcp_listeners);
+                let live_reserved = process_open_fds()
+                    .saturating_add(MIN_FREE_FDS)
+                    .saturating_add(dial_tcp_listeners);
+                proven.min(nofile.saturating_sub(live_reserved))
+            }
+            None => usize::MAX,
+        };
         Self::new(limit)
     }
 
@@ -295,6 +322,7 @@ impl CopyError {
 }
 
 const TCP_READ_CHUNK: usize = 64 * 1024;
+const TCP_MIN_SLAB_TAIL: usize = 4 * 1024;
 const MAX_IOVECS: usize = 8;
 
 fn refresh_waiter<'a>(
@@ -327,16 +355,27 @@ impl TcpToTunnel {
         }
     }
 
-    fn ensure_slab(&mut self, min_cap: usize) {
-        if self.slab.capacity() >= min_cap || self.slab.try_reclaim(min_cap) {
+    /// Reclaim a unique slab to full `max` capacity when possible; otherwise
+    /// pack sub-64 KiB reads into the remaining tail of `slab`/`spare` down to
+    /// `TCP_MIN_SLAB_TAIL` so small segments under backpressure never pin a new
+    /// 64 KiB allocation per read.
+    fn ensure_slab(&mut self, max: usize) {
+        let floor = max.min(TCP_MIN_SLAB_TAIL);
+        if self.slab.capacity() >= max
+            || self.slab.try_reclaim(max)
+            || self.slab.capacity() >= floor
+        {
             return;
         }
-        if self.spare.capacity() >= min_cap || self.spare.try_reclaim(min_cap) {
+        if self.spare.capacity() >= max
+            || self.spare.try_reclaim(max)
+            || self.spare.capacity() >= floor
+        {
             std::mem::swap(&mut self.slab, &mut self.spare);
             return;
         }
         std::mem::swap(&mut self.slab, &mut self.spare);
-        self.slab.reserve(TCP_READ_CHUNK.max(min_cap));
+        self.slab.reserve(TCP_READ_CHUNK.max(max));
     }
 
     /// Poll local TCP input into `tunnel`, stopping once `budget` bytes have
@@ -386,7 +425,8 @@ impl TcpToTunnel {
                 Poll::Pending => return Poll::Pending,
             }
             self.ensure_slab(max);
-            let mut limited = (&mut self.slab).limit(max);
+            let read_cap = self.slab.capacity().min(max);
+            let mut limited = (&mut self.slab).limit(read_cap);
             match tcp.try_read_buf(&mut limited) {
                 Ok(0) => {
                     tunnel
@@ -890,12 +930,29 @@ pub(crate) async fn spawn_proxies(
     proxy: &ProxyConfig,
     relay: &moq_relay::Relay,
 ) -> Result<Proxies> {
+    let (listeners, dial_tcp_listeners) = proxy.listener_counts();
+    let budget = FdBudget::from_live_process(listeners, dial_tcp_listeners);
     proxy
-        .spawn(relay.cluster(), &relay.config().kixel, relay.shutdown())
+        .spawn_with_budget(
+            relay.cluster(),
+            &relay.config().kixel,
+            relay.shutdown(),
+            budget,
+        )
         .await
 }
 
 impl ProxyConfig {
+    fn listener_counts(&self) -> (usize, usize) {
+        let listeners = self.dial.len();
+        let dial_tcp_listeners = self
+            .dial
+            .iter()
+            .filter(|mapping| mapping.protocol == ProxyProtocol::Tcp)
+            .count();
+        (listeners, dial_tcp_listeners)
+    }
+
     /// Start both sides on an embedded relay and report the actual dial addresses.
     /// `config` is the tunnel configuration the cluster was built with.
     pub async fn spawn(
@@ -904,18 +961,24 @@ impl ProxyConfig {
         config: &moq_relay::kixel::Config,
         shutdown: &shutdown::Observer,
     ) -> Result<Proxies> {
+        let (listeners, dial_tcp_listeners) = self.listener_counts();
+        let budget = FdBudget::from_process(listeners, dial_tcp_listeners);
+        self.spawn_with_budget(cluster, config, shutdown, budget)
+            .await
+    }
+
+    async fn spawn_with_budget(
+        &self,
+        cluster: &moq_relay::cluster::Cluster,
+        config: &moq_relay::kixel::Config,
+        shutdown: &shutdown::Observer,
+        budget: Arc<FdBudget>,
+    ) -> Result<Proxies> {
         let mut proxies = Proxies::default();
         if self.expose.is_empty() && self.dial.is_empty() {
             return Ok(proxies);
         }
         let kixel = cluster.kixel().context("kixel proxies are not enabled")?;
-        let listeners = self.dial.len();
-        let dial_tcp_listeners = self
-            .dial
-            .iter()
-            .filter(|mapping| mapping.protocol == ProxyProtocol::Tcp)
-            .count();
-        let budget = FdBudget::from_process(listeners, dial_tcp_listeners, self.fd_headroom);
         for mapping in self.expose.clone() {
             let shutdown = shutdown.clone();
             let budget = budget.clone();

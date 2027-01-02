@@ -220,3 +220,36 @@ async fn fd_budget_parks_until_release_and_respects_fallback() {
     drop((g2, g3));
     assert_eq!(budget.active(), 0);
 }
+
+#[test]
+fn stalled_small_reads_pack_into_existing_slabs_without_amplification() {
+    // Simulate 40 Ethernet-sized (1,448 B) segments arriving while the peer
+    // is stalled and pinning every frozen Bytes slice in the pipe. Packing
+    // into the slab tail must keep every slice inside a single 64 KiB backing
+    // allocation instead of allocating a new 64 KiB slab per segment.
+    let mut copier = TcpToTunnel::new();
+    let mut pinned = Vec::new();
+    let mut base_ranges: Vec<(usize, usize)> = Vec::new();
+    for i in 0..40usize {
+        copier.ensure_slab(TCP_READ_CHUNK);
+        let cap = copier.slab.capacity().min(TCP_READ_CHUNK);
+        assert!(cap >= 1448);
+        copier.slab.extend_from_slice(&vec![i as u8; 1448]);
+        let chunk = copier.slab.split().freeze();
+        let addr = chunk.as_ptr() as usize;
+        if !base_ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi) {
+            base_ranges.push((addr, addr + TCP_READ_CHUNK));
+        }
+        pinned.push(chunk);
+    }
+    assert_eq!(
+        base_ranges.len(),
+        1,
+        "40 x 1448 B (57,920 B) reads must pack into a single 64 KiB slab, got {} allocations",
+        base_ranges.len()
+    );
+    // Once all pinned slices drop, ensure_slab reclaims the slab to full 64 KiB in place.
+    drop(pinned);
+    copier.ensure_slab(TCP_READ_CHUNK);
+    assert_eq!(copier.slab.capacity(), TCP_READ_CHUNK);
+}

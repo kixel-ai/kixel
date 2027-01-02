@@ -1,5 +1,4 @@
 use futures_util::future::join_all;
-use kixel_net::stream;
 use swole::{Counter, bench};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -7,11 +6,10 @@ use tokio::{
     runtime::Runtime,
 };
 
-use super::{LOCAL, PER_MAPPING, Proxy, ProxyProtocol, delivered, runtime};
+use super::{LOCAL, Proxy, ProxyProtocol, delivered, runtime};
 
 static STREAMS: Counter = Counter::new("streams");
 static IO: Counter = Counter::new("endpoint_io_calls");
-static REFUSED: Counter = Counter::new("refused");
 
 struct Pair {
     client: TcpStream,
@@ -65,7 +63,7 @@ impl Pair {
 struct Tcp {
     round: u32,
     pairs: Vec<Pair>,
-    proxy: Option<Proxy>,
+    _proxy: Option<Proxy>,
     rt: Runtime,
 }
 
@@ -105,7 +103,7 @@ fn setup(count: usize, size: usize, proxy: bool, workers: usize) -> Tcp {
     Tcp {
         round: 0,
         pairs,
-        proxy,
+        _proxy: proxy,
         rt,
     }
 }
@@ -197,69 +195,4 @@ fn raw_rpc(tcp: &mut Tcp) {
 #[bench(setup = || setup(1, 64, true, 1), before = stamp, after = verify)]
 fn proxy_rpc(tcp: &mut Tcp) {
     transfer(tcp, true);
-}
-
-// Probe the full expose mapping directly. Each refusal must come from the
-// shared headroom guard, never a connect failure, a reset or an unanswered dial.
-fn setup_capacity() -> Tcp {
-    // 128 proxied streams hold 256 proxy sockets (128 dial + 128 expose).
-    super::prepare_sockets(PER_MAPPING);
-    let rt = runtime(1);
-    let (pairs, proxy) = rt.block_on(async {
-        let listener = TcpListener::bind(LOCAL).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let proxy = Proxy::with_headroom(
-            ProxyProtocol::Tcp,
-            Some(addr),
-            PER_MAPPING,
-            Some(2 * PER_MAPPING),
-        )
-        .await;
-        let mut pairs = Vec::new();
-        for i in 0..PER_MAPPING {
-            let client = TcpStream::connect(proxy.addr(i)).await.unwrap();
-            let (server, _) = listener.accept().await.unwrap();
-            client.set_nodelay(true).unwrap();
-            server.set_nodelay(true).unwrap();
-            pairs.push(Pair {
-                client,
-                server,
-                payload: (0..64 / 8)
-                    .flat_map(|word| ((i as u64) << 56 | word as u64).to_le_bytes())
-                    .collect(),
-                received: vec![0; 64],
-            });
-        }
-        (pairs, Some(proxy))
-    });
-    Tcp {
-        round: 0,
-        pairs,
-        proxy,
-        rt,
-    }
-}
-
-#[bench(setup = setup_capacity, before = stamp, after = verify)]
-fn capacity(tcp: &mut Tcp) {
-    let tunnels = tcp
-        .proxy
-        .as_ref()
-        .unwrap()
-        .cluster
-        .kixel()
-        .unwrap()
-        .tunnels();
-    tcp.rt.block_on(async {
-        for _ in 0..PER_MAPPING {
-            let dial = stream::Dial::new(moq_net::Path::new("bench/0").unwrap());
-            let mut dialed = tunnels.dial(dial, None).await.unwrap();
-            assert_eq!(
-                dialed.answer.accepted().await.unwrap_err(),
-                stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)
-            );
-        }
-    });
-    REFUSED.add(PER_MAPPING as u64);
-    transfer(tcp, false);
 }

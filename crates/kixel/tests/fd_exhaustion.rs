@@ -52,12 +52,21 @@ const CONTROL_TOKEN: &str = "fd-exhaustion-test-token";
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Tight `RLIMIT_NOFILE` applied to the child `kixel` process only.
-/// With 1 bound `--dial` listener and 1 TCP `--dial` listener:
-///   reserved_fds(80, 1, 1) = 64 + 1 + 1 = 66
-///   fd_headroom(80, 1, 1)  = 80 - 66 = 14 proxy socket slots
-/// leaving 66 FDs for runtime, relay/cluster, and control `snapshot.json`.
-const CHILD_NOFILE: usize = 80;
-const EXPECTED_HEADROOM: usize = 14;
+/// On Linux we run 24 dedicated QUIC workers (~72 FDs for worker sockets +
+/// epoll/eventfd on top of baseline runtime/control FDs, exceeding the flat
+/// 64-FD reserve) so `FdBudget::from_live_process` must account for live open
+/// descriptors to prevent EMFILE under saturation.
+#[cfg(target_os = "linux")]
+const CHILD_NOFILE: usize = 256;
+#[cfg(target_os = "linux")]
+const CHILD_RUNTIME_CONFIG: &str = "[runtime]\nworkers = 24\n";
+
+#[cfg(not(target_os = "linux"))]
+const CHILD_NOFILE: usize = 112;
+#[cfg(not(target_os = "linux"))]
+const CHILD_RUNTIME_CONFIG: &str = "[runtime]\nworkers = \"shared\"\n";
+
+const DIAL_SATURATION_COUNT: usize = 4;
 
 struct ChildGuard(Child);
 
@@ -250,14 +259,14 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
         axum::serve(panel_listener, app).await.unwrap();
     });
 
-    // 4. Spawn the real `kixel` binary in a child process with tight `RLIMIT_NOFILE = 80`.
-    // Use shared QUIC workers so high-core hosts (e.g. 128-core ARM64) don't
-    // try to open 128 SO_REUSEPORT UDP sockets before proxies even start.
+    // 4. Spawn the real `kixel` binary in a child process with tight `RLIMIT_NOFILE`.
+    // On Linux, 24 QUIC workers open ~72 descriptors before proxies start,
+    // exercising live open-FD accounting in `spawn_proxies`.
     let xdg_state = dir.path().join("state");
     fs::create_dir_all(&xdg_state).unwrap();
     let snapshot_path = state_dir_for(&xdg_state, &panel_url).join("snapshot.json");
     let config_path = dir.path().join("node.toml");
-    fs::write(&config_path, "[runtime]\nworkers = \"shared\"\n").unwrap();
+    fs::write(&config_path, CHILD_RUNTIME_CONFIG).unwrap();
 
     let child = Command::new("sh")
         .args([
@@ -358,10 +367,7 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
 
     // Wait until child's `svc/expose` claim propagates to parent peer; keep this
     // first connection as `held_expose[0]` so there is no teardown race.
-    let dial_count = EXPECTED_HEADROOM / 2;
-    let expose_count = EXPECTED_HEADROOM - dial_count;
-
-    let mut held_expose = Vec::with_capacity(expose_count);
+    let mut held_expose = Vec::new();
     let first_expose = timeout(TEST_TIMEOUT, async {
         loop {
             let dial =
@@ -392,7 +398,7 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
 
     // Wait until child's `--dial` listener is bound and reaches `svc/dial`;
     // keep this first connection as `held_dial[0]` so there is no teardown race.
-    let mut held_dial = Vec::with_capacity(dial_count);
+    let mut held_dial = Vec::with_capacity(DIAL_SATURATION_COUNT);
     let first_client = timeout(TEST_TIMEOUT, async {
         loop {
             match TcpStream::connect(child_dial_addr).await {
@@ -408,7 +414,7 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
         .expect("probe dial accept timeout");
     held_dial.push((first_client, first_incoming.accept()));
 
-    for _ in 1..dial_count {
+    for _ in 1..DIAL_SATURATION_COUNT {
         let client = timeout(TEST_TIMEOUT, TcpStream::connect(child_dial_addr))
             .await
             .expect("held dial connect timeout")
@@ -419,22 +425,49 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
         held_dial.push((client, incoming.accept()));
     }
 
-    for _ in 1..expose_count {
+    // Fill the remaining shared FD headroom via `--expose` until the first
+    // `RefuseCode::NO_CAPACITY`. With live open-FD accounting, saturation MUST
+    // trigger well before `CHILD_NOFILE - 64` (preserving >=64 free FDs even
+    // with 24 dedicated QUIC workers on Linux).
+    let max_expected_total = CHILD_NOFILE - 64;
+    let mut hit_no_capacity = false;
+    while held_dial.len() + held_expose.len() <= max_expected_total {
         let dial = stream::Dial::new(KixelPath::new("svc/expose").unwrap()).with_protocol("tcp");
         let mut dialed = timeout(TEST_TIMEOUT, peer_tunnels.dial(dial, None))
             .await
-            .expect("held expose dial timeout")
-            .expect("held expose dial");
-        let recv = timeout(TEST_TIMEOUT, dialed.answer.accepted())
+            .expect("saturation expose dial timeout")
+            .expect("saturation expose dial");
+        match timeout(TEST_TIMEOUT, dialed.answer.accepted())
             .await
-            .expect("held expose accept timeout")
-            .expect("held expose accepted");
-        let (backend, _) = timeout(TEST_TIMEOUT, target_listener.accept())
-            .await
-            .expect("held target accept timeout")
-            .expect("held target accept");
-        held_expose.push((dialed.send, recv, backend));
+            .expect("saturation expose answer timeout")
+        {
+            Ok(recv) => {
+                let (backend, _) = timeout(TEST_TIMEOUT, target_listener.accept())
+                    .await
+                    .expect("saturation target accept timeout")
+                    .expect("saturation target accept");
+                held_expose.push((dialed.send, recv, backend));
+            }
+            Err(stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)) => {
+                hit_no_capacity = true;
+                break;
+            }
+            Err(err) => panic!("unexpected expose error during saturation: {err}"),
+        }
     }
+    assert!(
+        hit_no_capacity,
+        "shared FD headroom did not refuse with NO_CAPACITY before reserving 64 FDs (held dial={}, expose={})",
+        held_dial.len(),
+        held_expose.len()
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        held_dial.len() + held_expose.len() < CHILD_NOFILE - 120,
+        "live open-FD accounting must reserve space for the 24 QUIC workers (held dial={}, expose={})",
+        held_dial.len(),
+        held_expose.len()
+    );
 
     // 6. Saturate `--expose` far beyond headroom (and beyond CHILD_NOFILE = 80 if unguarded):
     //    every excess tunnel MUST be refused with `NO_CAPACITY`.
