@@ -904,6 +904,9 @@ async fn renewal(revoke: Revoke) {
 impl Panel {
     fn static_cli(&self, leaf: &str) -> crate::Cli {
         crate::Cli {
+            // Without a cluster listener the static node dials from its public
+            // socket. macOS rejects loopback-to-LAN UDP sends.
+            listen: Some(SocketAddr::new(self.addr.ip(), 0).to_string()),
             config: Some(self.dir.path().join("node.toml")),
             mesh_ca: vec![self.path("ca.pem")],
             peer_cert: Some(self.path(leaf)),
@@ -1587,7 +1590,10 @@ fn token(signing: &moq_auth::SigningKey, id: &str) -> String {
 async fn public(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) -> Panel {
     let mut panel = Panel::new(mesh.clone(), name, false).await;
     let key = KeyPair::generate().unwrap();
-    let csr = CertificateParams::new(["localhost".to_owned()])
+    // Replies to a cluster socket must also originate on the LAN. Use
+    // that same IP for the certificate SAN and the verified client URL.
+    let bind = SocketAddr::new(panel.addr.ip(), 0);
+    let csr = CertificateParams::new([bind.ip().to_string()])
         .unwrap()
         .serialize_request(&key)
         .unwrap()
@@ -1603,7 +1609,7 @@ async fn public(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) ->
     fs::write(
         root.join("node.toml"),
         format!(
-            "[listen]\nbind='127.0.0.1:0'\n[listen.tls]\ncert={:?}\nkey={:?}\n",
+            "[listen]\nbind='{bind}'\n[listen.tls]\ncert={:?}\nkey={:?}\n",
             root.join("public.pem"),
             root.join("public.key")
         ),
@@ -1620,8 +1626,12 @@ async fn upstream(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) 
     (panel, node)
 }
 
+fn public_url(addr: SocketAddr, root: &str) -> String {
+    format!("https://{addr}/{root}")
+}
+
 fn upstream_entry(node: &Node, jwt: &str) -> Value {
-    json!({"url":format!("https://localhost:{}/project",node.live.public.port()),"root":"project","token":jwt,"dial":[],"accept":[]})
+    json!({"url":public_url(node.live.public, "project"),"root":"project","token":jwt,"dial":[],"accept":[]})
 }
 
 #[tokio::test]
@@ -1703,11 +1713,9 @@ async fn upstreams() {
     // A newly dialed client sees the latest project verification keys.
     let mut config = moq_tokio::connect::Config::default();
     config.tls.root = vec![edge.path("ca.pem")];
-    let port = a.live.public.port();
+    let addr = a.live.public;
     let connect = || {
-        let url: url::Url = format!("https://localhost:{}/project", port)
-            .parse()
-            .unwrap();
+        let url: url::Url = public_url(addr, "project").parse().unwrap();
         config
             .clone()
             .init(Default::default())
@@ -2240,10 +2248,10 @@ async fn offline_withdrawal(change: Withdrawal) {
     panel.snapshot["peers"] = json!([kept.peer(&allowed), lost.peer(&withdrawn)]);
     let node = panel.start(&[]).await;
     node.links(1).await;
-    let viewer = |port: u16, key: &moq_auth::SigningKey| {
+    let viewer = |addr: SocketAddr, key: &moq_auth::SigningKey| {
         let mut config = moq_tokio::connect::Config::default();
         config.tls.root = vec![kept.path("ca.pem")];
-        let url: url::Url = format!("https://localhost:{port}/project").parse().unwrap();
+        let url: url::Url = public_url(addr, "project").parse().unwrap();
         config
             .init(Default::default())
             .unwrap()
@@ -2264,7 +2272,7 @@ async fn offline_withdrawal(change: Withdrawal) {
         .close()
         .await
         .unwrap();
-    viewer(node.live.public.port(), &signing)
+    viewer(node.live.public, &signing)
         .await
         .unwrap()
         .close()
@@ -2349,12 +2357,12 @@ async fn offline_withdrawal(change: Withdrawal) {
             );
         }
         Withdrawal::Key => {
-            let port = offline.live.public.port();
+            let addr = offline.live.public;
             assert!(
-                viewer(port, &signing).await.is_err(),
+                viewer(addr, &signing).await.is_err(),
                 "removed key still authorizes clients"
             );
-            viewer(port, &replacement)
+            viewer(addr, &replacement)
                 .await
                 .unwrap()
                 .close()
