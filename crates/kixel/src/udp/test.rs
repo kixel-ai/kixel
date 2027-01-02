@@ -353,13 +353,14 @@ proptest::proptest! {
 async fn socket_batches_preserve_gro_segments_empty_packets_and_mixed_sizes() {
     for bind in ["127.0.0.1:0", "[::1]:0"] {
         let rx = Socket::new(UdpSocket::bind(bind).await.unwrap()).unwrap();
-        let tx = Socket::new(UdpSocket::bind(bind).await.unwrap()).unwrap();
-        let src = tx.io.local_addr().unwrap();
         let dst = rx.io.local_addr().unwrap();
         for connected in [false, true] {
+            let tx = UdpSocket::bind(bind).await.unwrap();
+            let src = tx.local_addr().unwrap();
             if connected {
-                tx.io.connect(dst).await.unwrap();
+                tx.connect(dst).await.unwrap();
             }
+            let tx = Socket::new(tx).unwrap();
             for sizes in [vec![64; WIDTH], vec![0, 1, 0, 1500, 7], vec![1200; WIDTH]] {
                 let packets: Vec<_> = sizes
                     .into_iter()

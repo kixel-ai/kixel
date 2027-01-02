@@ -25,6 +25,8 @@ pub(super) struct Socket {
     pub(super) io: UdpSocket,
     #[cfg(target_os = "linux")]
     state: kuic_sock::udp::UdpSocketState,
+    #[cfg(target_os = "linux")]
+    connected_loopback: bool,
 }
 
 impl Socket {
@@ -32,6 +34,8 @@ impl Socket {
         #[cfg(target_os = "linux")]
         let state = linux::setup(&io)?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            connected_loopback: io.peer_addr().is_ok_and(|addr| addr.ip().is_loopback()),
             io,
             #[cfg(target_os = "linux")]
             state,
@@ -107,7 +111,10 @@ impl Socket {
                 .async_io(tokio::io::Interest::WRITABLE, || {
                     linux::send(
                         &self.io,
-                        self.state.max_gso_segments() >= packets.len(),
+                        // UDP_SEGMENT cannot fragment a segment above path MTU.
+                        // Use sendmmsg on routed paths with unknown/changing MTU.
+                        self.state.max_gso_segments() >= packets.len()
+                            && addr.map_or(self.connected_loopback, |a| a.ip().is_loopback()),
                         packets,
                         addr,
                     )
