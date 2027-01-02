@@ -54,6 +54,12 @@ Release procedure:
      `kixel 0.1.0`.
    - `nix run github:kixel-ai/kixel/v0.1.0 -- --version` prints `kixel 0.1.0`.
 
+## Required
+
+- [Harden NixOS secret guards and release archive verification](/quest/m1/nixos-and-release-verify-hardening.md) - closes the NixOS `tokens` store-leak bypass and verifies release archives against `SHA256SUMS` before cutting `v0.1.0`
+- [Fix control-plane reliability bugs, isolate node reports, and drop pre-v0.1.0 identity migration](/quest/m1/control-reliability-and-report-isolation.md) - makes telemetry non-fatal and isolated, fixes snapshot/API/CA-write bugs, and drops legacy pre-`v0.1.0` `identity.json` migration
+- [Revert Wave 1 kixel_config and kixel_hash Cargo crates until Wave 2 native Rattle](/quest/m1/revert-wave1-config-and-hash-crates.md) - removes ~50k LOC of unproven generated `unsafe` config/hash code and 3 CLI regressions before cutting `v0.1.0`
+
 ## Waiting
 
 - kixel.ai: deploy the node control endpoint. Check: a `kixel --control` node enrolls, receives a snapshot, renews, and drops a revoked peer against the live `kixel.ai` endpoint, which refuses a CSR for an IP another live node advertises.

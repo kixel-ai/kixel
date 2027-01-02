@@ -76,8 +76,13 @@ Tests: `just ci`, `snek rs verify-package`, `snek release plan`,
 ## Required
 
 - [Rewrite kixel-test-client in native Rattle and cut Nix, OCI, and releases over](/quest/m3/native-test-client-and-packaging.md) - ensures Nix, OCI, and release pipelines run on native Rattle binaries before deleting `crates/`
-- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m2/stable-moq-deps.md) - settles published crates.io dependency coordinates for `kixel-00` and upstream `moq-*` crates
+- [Port kixel-00 1:1 stream tunnels and datagram flows to native Rattle](/quest/m3/rattle-kixel-00-stream-datagram.md) - ensures `kixel-00` is pure Rattle before publishing via `snek release`
 
 ## Waiting
 
+- moq-dev/moq: `kixel-00`'s direct `mir2rs` wire dependencies (e.g. `moq-net`) are published on crates.io without private `_kixel` feature gates (deleting `crates/kixel` does not wait on publishing `moq-relay`, `moq-tokio`, `kio`, or `moq-stats` for the deleted Rust binary). Check: crates.io serves the `kixel-00` wire dependency releases needed by `snek rs verify-package`.
 - kixel-ai/snek: [kixel-ai/snek#945](https://github.com/kixel-ai/snek/issues/945) (pure-Rattle `snek release` publishing without a checked-in Cargo workspace), [kixel-ai/snek#960](https://github.com/kixel-ai/snek/issues/960) (`mir2rs` cross-crate dependency linking so `kixel-00` shares types with upstream `moq-*` `mir2rs` crates), and [kixel-ai/snek#972](https://github.com/kixel-ai/snek/issues/972) (if `kixel-00` is materialized from a multi-crate `library.toml`). Check: `snek rs verify-package` and `snek release plan` succeed on `kixel-00` with zero checked-in Cargo workspace.
+
+## Related
+
+- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m3/stable-moq-deps.md) - upgrades `crates/kixel` while the Rust binary still exists, without blocking Rust retirement if Wave 2 arrives first

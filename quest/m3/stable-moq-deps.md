@@ -78,6 +78,7 @@ native Linux `nix flake check`.
 ## Required
 
 - [Split and move kixel-00 extensions and draft-lcurley-kixel from moq-dev/moq into kixel-ai/kixel](/quest/m2/extract-kixel-net.md) - establishes the final crate boundary and local `kixel-00` Rattle crate before publishing and switching to crates.io
+- [Port kixel-00 1:1 stream tunnels and datagram flows to native Rattle](/quest/m3/rattle-kixel-00-stream-datagram.md) - ensures `kixel-00` is pure Rattle before publishing via `snek release`
 
 ## Waiting
 

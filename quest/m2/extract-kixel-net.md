@@ -125,6 +125,6 @@ Rattle crates, `just ci`, `nix build .#kixel --no-link`, native Linux
 
 ## Related
 
-- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m2/stable-moq-deps.md) - publishes the extracted `kixel-00` `mir2rs` library crate via `snek release` and switches upstream `moq-dev/moq` dependencies to crates.io
+- [Graduate kixel off moq-dev/moq git-main pins onto stable crates.io releases](/quest/m3/stable-moq-deps.md) - publishes the extracted `kixel-00` `mir2rs` library crate via `snek release` and switches upstream `moq-dev/moq` dependencies to crates.io
 - [Port kixel-00 1:1 stream tunnels and datagram flows to native Rattle](/quest/m3/rattle-kixel-00-stream-datagram.md) - completes the native Rattle port of `Service::Stream` (`0x10`) and `Service::Datagram` (`0x11`) after extraction
 - [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - consumes the extracted `kixel-00` native Rattle crates directly without `mir2rs`

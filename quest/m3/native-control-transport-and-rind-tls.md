@@ -65,12 +65,22 @@ Implementation guidance:
      bounded output buffers, constant-time/zeroized keys via `rind`) and
      configure `[foreign.hosted]` in `snek.toml` so `snek` builds and links it
      cleanly on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`.
-2. **Native Rattle HTTP/1.1 + SSE client and durable state store (`rattle/kixel_control_io/`):**
+2. **Native Rattle control state machines, HTTP/1.1 + SSE client, and durable
+   state store (`rattle/kixel_control/` & `rattle/kixel_control_io/`):**
+   - Implement the proven sans-IO control logic directly in native Rattle (not
+     via a throwaway Wave 1 `mir2rs` Rust adapter, per the 2027-01-02 audit
+     decision): strict control URL validation, bounded SSE framing
+     (`MAX_DOCUMENT = 2 MiB`), `Phase::{Startup, Running}` retry policy
+     (`401`/`403` never retried), `Snapshot::plan` + `Dials::apply` (retaining
+     naturally expired leaf pins for live sessions while immediately dropping
+     revoked leaves/issuers and withdrawn unexpired leaves), private LAN IP
+     selection, generation-drain lifecycle, and zero-cardinality `.kixel/node/<id>`
+     report aggregation — proving the bounded SSE, 401/403 non-retry,
+     private-IP, and pin-revocation invariants in AnTT.
    - Implement bounded HTTP/1.1 request/response framing (or adopt
      `kixel-ai/snek#953`'s shared native-Rattle HTTP/1.1 client if ready) over
      Rattle `std::net::TcpStream` + `kixel_tls_rind`, feeding chunks directly
-     into proven `rattle/kixel_control`'s SSE framer and `Phase`/`Feed` state
-     machines.
+     into the proven SSE framer and `Phase`/`Feed` state machines.
    - Implement private state-directory open (`0700` dir, `0600` lock file with
      non-blocking `flock`), CSPRNG temporary staging (`getrandom`), `fsync` +
      atomic `rename` + parent-dir `fsync`, and `leaf.pem`/`ca.pem` reload
@@ -78,9 +88,9 @@ Implementation guidance:
    - **Backward compatibility with shipped Rust `v0.1.x` state directories:**
      preserve the exact `$XDG_STATE_HOME/kixel/<base64url(SHA-256(control_url))>`
      directory path and exact file formats (`key.pem`, `leaf.pem`, `ca.pem`,
-     `snapshot.json`, `identity.json` plus PR #42's PEM-addressed JSON
-     migration, and `lock`) so upgrading an offline `v0.1.x` node to the native
-     Rattle binary boots cleanly from its cached verified state.
+     `snapshot.json`, PEM-addressed `identity-<sha256>.json`, and `lock`) so
+     upgrading an offline `v0.1.x` node to the native Rattle binary boots
+     cleanly from its cached verified state.
 3. **Verification (proven vs. tested):**
    - **Proven (64-bit Rattle MIR, conditional on `kixel_tls_rind` axioms):**
      `kixel_control_io` proves panic freedom, bounded HTTP/SSE buffers, and
@@ -101,10 +111,6 @@ tests on Linux (`x86_64`, `aarch64`) and macOS (`aarch64`).
 
 - linux - exercises `x86_64` and `aarch64` hosted builds, `flock`, and `inotify`
 - macos - exercises `aarch64-darwin` hosted builds, `flock`, and `kqueue`
-
-## Required
-
-- [Rewrite control-plane state machines into proven Rattle crate kixel_control](/quest/m3/rattle-control-core.md) - provides the proven SSE, snapshot, dials, LAN-IP, and lifecycle state machines
 
 ## Waiting
 
