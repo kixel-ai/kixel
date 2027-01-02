@@ -1,0 +1,25 @@
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.kixel_proxy.types use udp-Address as Address, udp-Targets as Targets
+from Rattle.std.specs.Collections.Hashed use Set, has
+from RattleGenerated.Prelude use
+    Bool, None, Option, Some, false, length, true, ℕ, ⊤, ◌&&◌, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌
+
+abbrev pub same : Address → Address → Bool
+same a b =
+    is_eq (nat_cmp a.ip b.ip)
+    && (is_eq (nat_cmp a.port b.port)
+        && (is_eq (nat_cmp a.flow b.flow)
+            && (is_eq (nat_cmp a.scope b.scope) && (is_eq (nat_cmp a.family b.family) && true))))
+
+abbrev pub visited : Set Address → Address → Bool
+visited seen a = has seen (same a)
+
+abbrev pub Advances : Targets → Option Address → Targets → Type 0
+Advances old result new =
+    ((a : Address) → visited old.seen a ≡ true → visited new.seen a ≡ true) × elim result [
+      | Some a ↦
+          (visited old.seen a ≡ false)
+          × (visited new.seen a ≡ true)
+          × (length new.pending < length old.pending)
+      | None ↦ length new.pending ≡ 0
+    ]

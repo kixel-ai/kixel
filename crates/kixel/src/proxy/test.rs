@@ -29,3 +29,53 @@ fn resource_errors_are_transient() {
         libc::EBADF
     )));
 }
+
+#[test]
+fn only_two_successful_half_closes_allow_fin() {
+    for request in [Ok(()), Err(())] {
+        for response in [Ok(()), Err(())] {
+            assert_eq!(
+                kixel_proxy::needs_zero_linger_rst(request.is_ok(), response.is_ok()),
+                request.and(response).is_err()
+            );
+        }
+    }
+    let budgets = kixel_proxy::timeouts();
+    assert_eq!(Duration::from_secs(budgets.dial), PROXY_DIAL_TIMEOUT);
+    assert_eq!(Duration::from_secs(budgets.target), PROXY_DIAL_TIMEOUT / 2);
+}
+
+proptest::proptest! {
+    #[test]
+    fn mapping_permits_match_owned_semaphore(ops in proptest::collection::vec(0..4u8, 0..512)) {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(PROXY_MAX_CONNECTIONS));
+        let mut held = Vec::new();
+        let permits = Pool::new();
+        for op in ops.into_iter().chain(std::iter::repeat_n(1, PROXY_MAX_CONNECTIONS + 1)) {
+            if op == 0 {
+                held.pop();
+            } else {
+                let acquired = semaphore.clone().try_acquire_owned();
+                let guard = permits.acquire();
+                proptest::prop_assert_eq!(guard.is_some(), acquired.is_ok());
+                if let Ok(permit) = acquired {
+                    held.push((permit, guard.unwrap()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accept_errors_match_platform_policy(code in -1..=12000i32) {
+        use kixel_proxy::AcceptAction;
+        let error = io::Error::from_raw_os_error(code);
+        let exhausted = resource_exhausted(&error);
+        let expected = match error.kind() {
+            io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset | io::ErrorKind::WouldBlock => AcceptAction::Transient,
+            _ if exhausted => AcceptAction::ResourceExhausted(100),
+            _ => AcceptAction::Fatal,
+        };
+        proptest::prop_assert_eq!(kixel_proxy::accept_error(socket_error(&error), exhausted), expected);
+    }
+}

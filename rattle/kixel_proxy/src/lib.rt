@@ -1,0 +1,7 @@
+//! Sans-IO decisions for TCP tunnels and UDP flows.
+
+#![never_panics]
+#![total]
+
+pub mod tcp;
+pub mod udp;

@@ -1,0 +1,7 @@
+//! Admission and revalidation. Only the caller owns clocks, keys and lease handles.
+
+#![never_panics]
+#![total]
+
+pub mod client;
+pub mod engine;
