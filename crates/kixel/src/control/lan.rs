@@ -82,7 +82,7 @@ pub(super) fn advertised(bind: SocketAddr, detector: &dyn Detector) -> Result<Ip
         .map(|index| index + 1)
         .unwrap_or(0);
     let selected = kixel_control::select_candidate(&candidates, route);
-    let index = selected.checked_sub(1).map(usize::from).context(
+    let index = selected.checked_sub(1).context(
         "multiple private LAN addresses, pass an explicit private IP on --cluster-listen",
     )?;
     addresses

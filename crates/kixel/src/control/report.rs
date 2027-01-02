@@ -143,7 +143,7 @@ fn timestamp(now: kio::clock::Instant) -> Result<Timestamp> {
         .saturating_duration_since(moq_net::clock::EPOCH)
         .saturating_add(now.saturating_duration_since(start));
     let millis = kixel_control::timestamp_millis(0, since.as_millis().try_into()?);
-    Ok(Timestamp::from_millis(millis.try_into()?)?)
+    Ok(Timestamp::from_millis(millis)?)
 }
 
 fn totals(registry: &Registry) -> TotalsFrame {
