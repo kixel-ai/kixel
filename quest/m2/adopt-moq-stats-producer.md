@@ -41,8 +41,7 @@ Implementation guidance:
      `.kixel/self`.
    - Run one totals-only `moq_stats::Producer` per relay generation at
      `.kixel/self/node/<id>` (placed directly beneath `.kixel/` so it is
-     automatically covered by
-     [control-reliability-and-report-isolation.md](/quest/m1/control-reliability-and-report-isolation.md)'s
+     automatically covered by `rattle/kixel_policy`'s
      `.kixel` AnTT reservation and
      [isolate-kixel-node-reports.md](/quest/m1/isolate-kixel-node-reports.md)'s
      `Grant::subscribe.exclude_hidden` / `Peer::with_export_exclude_hidden`
@@ -84,6 +83,5 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 
 ## Related
 
-- [Fix control-plane reliability bugs, align pull telemetry, and drop pre-v0.1.0 identity migration](/quest/m1/control-reliability-and-report-isolation.md) - lands immediate `v0.1.0` pull-telemetry fixes
 - [Isolate .kixel node reports from client and peer subscriptions](/quest/m1/isolate-kixel-node-reports.md) - lands `.kixel/` subscribe isolation covering `.kixel/self/node/<id>`
 - [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - carries single-mounted totals-only telemetry into Wave 2

@@ -13,12 +13,14 @@ pub(super) struct Candidates {
     pub route: Option<IpAddr>,
 }
 
+/// How often control-mode nodes poll interface addresses and wall-clock renewal deadlines.
+pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(5);
+
 pub(super) trait Detector: Send + Sync {
     fn detect(&self, family: IpAddr) -> Result<Candidates>;
 
     fn interval(&self) -> Duration {
-        // Check at least as often as a disconnected node retries control.
-        moq_net::reconnect::Backoff::default().max.unwrap()
+        POLL_INTERVAL
     }
 }
 

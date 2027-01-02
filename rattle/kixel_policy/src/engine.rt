@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use crate::client::{Claims, project, query_jwts};
+use crate::client::{Claims, filter_subscribe, has_kixel, project, query_jwts};
 
 #[derive(Clone, Copy)]
 pub enum Refusal {
@@ -206,13 +206,23 @@ fn peer_grant(rules: &Rules, peer: &Peer, expires: Option<u64>) -> Grant
     ensures { result.peer ≡ true }
     ensures expiry { specs.Bounded result.expires }
     ensures off { rules.now.kixel ≡ false → specs.Disabled result.directions }
+    ensures subscribe { specs.PeerSubscribeSafe result }
 {
+    let root_kixel = match &peer.root {
+        Some(root) => has_kixel(root.as_bytes()),
+        None => false,
+    };
+    let subscribe = if root_kixel {
+        Vec::new()
+    } else {
+        filter_subscribe(peer.subscribe.clone())
+    };
     Grant {
         peer: true,
         root: peer.root.clone(),
         tier: rules.tier.clone(),
         publish: peer.publish.clone(),
-        subscribe: peer.subscribe.clone(),
+        subscribe,
         publish_rate: None,
         subscribe_rate: None,
         directions: if rules.kixel {
@@ -239,6 +249,7 @@ pub fn admit_peer(
           | Ok pair ↦ specs.Clear engine.old.rules cert
               × (attached ≡ false) × (setup ≡ false) × specs.NoJwt fields
               × (pair.1.peer ≡ true) × specs.Bounded pair.1.expires
+              × specs.PeerSubscribeSafe pair.1
               × specs.Registered engine.old.active engine.new.active pair.0 cert
               × (engine.old.rules.kixel ≡ false → specs.Disabled pair.1.directions)
           | Err _ ↦ ⊤
@@ -270,7 +281,7 @@ pub fn admit_peer(
 }
 
 pub fn admit_client(engine: &PolicyEngine, claims: Claims, path: &str) -> Result<Grant, Refusal>
-    ensures { elim result [ Ok g ↦ specs.Client engine.now.rules.kixel claims g | Err _ ↦ ⊤ ] }
+    ensures { elim result [ Ok g ↦ specs.Client engine.now.rules.kixel claims path.now g | Err _ ↦ ⊤ ] }
 {
     project(claims, path, engine.rules.kixel)
 }

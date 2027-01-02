@@ -11,9 +11,8 @@ receiving live totals and authorized uplink JWTs keep publishing
 `.kixel/node/<id>`.
 
 Non-goals: control-plane reliability, non-fatal report fixes, `#56`, and the
-local `rattle/kixel_policy` explicit `.kixel` subscribe reservation (built now
-in
-[control-reliability-and-report-isolation.md](/quest/m1/control-reliability-and-report-isolation.md));
+local `rattle/kixel_policy` explicit `.kixel` subscribe reservation (already
+landed separately);
 blocking non-`.kixel` hidden routes between static mTLS peers (static nodes
 collect and publish no node reports); replacing hand-rolled `control/report.rs`
 with `moq_stats::Producer` and `Peer::with_mount_exact` (deferred to
@@ -108,7 +107,6 @@ Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux
 
 ## Related
 
-- [Fix control-plane reliability bugs, align pull telemetry, and drop pre-v0.1.0 identity migration](/quest/m1/control-reliability-and-report-isolation.md) - sibling `m1` quest landing the local `rattle/kixel_policy` `.kixel` reservation, non-fatal pull telemetry, control-plane fixes, and `#56`
 - [Adopt totals-only moq_stats::Producer and single mounted report broadcast](/quest/m2/adopt-moq-stats-producer.md) - relies on this `.kixel/` isolation for its `.kixel/self/node/<id>` internal report path
 - [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - adds `Grant::publish.exclude_hidden` on wildcard client JWTs with matching constant-exclusion in-band refresh semantics
 - [Close remaining kixel_policy and kixel_hash AnTT proof gaps](/quest/m3/harden-kixel-policy-proofs.md) - extends `kixel_policy`'s remaining AnTT theorems

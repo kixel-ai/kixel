@@ -14,7 +14,47 @@ use super::{
 const HEARTBEAT: Duration = Duration::from_secs(25);
 const STALL: Duration = Duration::from_secs(2 * HEARTBEAT.as_secs());
 // Use the same JSON envelope as moq-auth's HTTP service (2 MiB, including JWTs).
-const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
+pub(super) const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(segment: &str) -> Result<String> {
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            ensure!(
+                i + 2 < bytes.len(),
+                "incomplete percent-encoding in control node id"
+            );
+            let hi =
+                hex_nibble(bytes[i + 1]).context("invalid percent-encoding in control node id")?;
+            let lo =
+                hex_nibble(bytes[i + 2]).context("invalid percent-encoding in control node id")?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).context("control node id is not valid UTF-8")
+}
+
+pub(super) fn is_event_stream_content_type(header: &str) -> bool {
+    header
+        .split(';')
+        .next()
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("text/event-stream"))
+}
 
 pub(super) struct Api {
     http: Client,
@@ -55,7 +95,8 @@ impl Api {
             [project, site, node].iter().all(|id| !id.is_empty()),
             "empty control URL identifier"
         );
-        let id = node.to_string();
+        let id = percent_decode(node)?;
+        ensure!(!id.is_empty(), "empty control URL identifier");
         ensure!(
             !token.is_empty() && header::HeaderValue::from_str(&token).is_ok(),
             "invalid control token"
@@ -95,10 +136,9 @@ impl Api {
         )?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                bytes.len() + chunk.len() <= MAX_DOCUMENT,
-                "oversize CSR response"
-            );
+            if bytes.len() + chunk.len() > MAX_DOCUMENT {
+                return Err(anyhow::Error::new(OversizeResponse));
+            }
             bytes.extend_from_slice(&chunk);
         }
         Ok(serde_json::from_slice(&bytes)?)
@@ -117,14 +157,15 @@ impl Api {
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .is_some_and(|s| s.split(';').next() == Some("text/event-stream"))
+            .is_some_and(is_event_stream_content_type)
         {
             return Err(anyhow::anyhow!("expected control event stream").context(InvalidSnapshot));
         }
         Ok(Stream {
             response,
-            buffer: Vec::new(),
-            event: Event::default(),
+            parser: SseParser::default(),
+            pending: Vec::new(),
+            offset: 0,
         })
     }
 }
@@ -175,6 +216,7 @@ impl Phase {
                 Some(e) if e.is_timeout() => "request timed out",
                 Some(e) if e.is_connect() => "connection failed",
                 Some(_) => "HTTP transport failure",
+                None if error.is::<OversizeResponse>() => "oversize CSR response",
                 None if error.is::<std::io::Error>() => "control stream closed",
                 None if error.is::<InvalidSnapshot>() => "invalid control snapshot",
                 None if error.is::<serde_json::Error>() => "invalid CSR response",
@@ -189,6 +231,7 @@ impl Phase {
 #[derive(Default)]
 struct Event {
     snapshot: bool,
+    has_data: bool,
     data: String,
 }
 
@@ -209,12 +252,16 @@ impl Event {
         match field {
             "event" => self.snapshot = value == "snapshot",
             "data" => {
+                let sep = usize::from(self.has_data);
                 ensure!(
-                    self.data.len() + value.len() < MAX_DOCUMENT,
+                    self.data.len() + sep + value.len() <= MAX_DOCUMENT,
                     "oversize snapshot"
                 );
+                if self.has_data {
+                    self.data.push('\n');
+                }
                 self.data.push_str(value);
-                self.data.push('\n');
+                self.has_data = true;
             }
             _ => {}
         }
@@ -222,38 +269,98 @@ impl Event {
     }
 }
 
+/// Incremental SSE line/event parser that bounds each unfinished line and
+/// accumulated `data:` payload to `MAX_DOCUMENT` without rejecting valid events
+/// sharing one transport chunk across newline boundaries.
+#[derive(Default)]
+pub(super) struct SseParser {
+    line: Vec<u8>,
+    event: Event,
+}
+
+impl SseParser {
+    /// Consume bytes from `chunk[*offset..]`, advancing `*offset`, until a
+    /// complete snapshot event is decoded or `chunk` is exhausted.
+    pub(super) fn next_in_chunk(
+        &mut self,
+        chunk: &[u8],
+        offset: &mut usize,
+    ) -> Result<Option<Snapshot>> {
+        while *offset < chunk.len() {
+            let rest = &chunk[*offset..];
+            if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+                let segment = &rest[..pos];
+                *offset += pos + 1;
+                let raw = if self.line.is_empty() {
+                    segment
+                } else {
+                    ensure!(
+                        self.line.len() + segment.len() <= MAX_DOCUMENT + 1,
+                        "oversize SSE line"
+                    );
+                    self.line.extend_from_slice(segment);
+                    &self.line
+                };
+                let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+                ensure!(trimmed.len() <= MAX_DOCUMENT, "oversize SSE line");
+                let text = std::str::from_utf8(trimmed)?;
+                let snapshot = self.event.line(text);
+                self.line.clear();
+                if let Some(snapshot) = snapshot? {
+                    return Ok(Some(snapshot));
+                }
+            } else {
+                ensure!(
+                    self.line.len() + rest.len() <= MAX_DOCUMENT + 1,
+                    "oversize SSE line"
+                );
+                self.line.extend_from_slice(rest);
+                *offset = chunk.len();
+                ensure!(
+                    self.line.len() <= MAX_DOCUMENT
+                        || (self.line.len() == MAX_DOCUMENT + 1
+                            && self.line.last() == Some(&b'\r')),
+                    "oversize SSE line"
+                );
+            }
+        }
+        Ok(None)
+    }
+}
+
 struct Stream {
     response: Response,
-    buffer: Vec<u8>,
-    event: Event,
+    parser: SseParser,
+    pending: Vec<u8>,
+    offset: usize,
 }
 
 impl Stream {
     async fn next(&mut self) -> Result<Snapshot> {
-        let mut scanned = 0;
         loop {
-            let mut consumed = 0;
-            while let Some(offset) = self.buffer[scanned..].iter().position(|&b| b == b'\n') {
-                let end = scanned + offset;
-                ensure!(end - consumed <= MAX_DOCUMENT, "oversize SSE line");
-                let line = std::str::from_utf8(&self.buffer[consumed..end])?.trim_end_matches('\r');
-                consumed = end + 1;
-                scanned = consumed;
-                if let Some(snapshot) = self.event.line(line)? {
-                    self.buffer.drain(..consumed);
-                    return Ok(snapshot);
-                }
+            if let Some(snapshot) = self.parser.next_in_chunk(&self.pending, &mut self.offset)? {
+                return Ok(snapshot);
             }
-            self.buffer.drain(..consumed);
-            scanned = self.buffer.len();
-            ensure!(scanned <= MAX_DOCUMENT, "oversize SSE line");
             let Some(chunk) = self.response.chunk().await? else {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             };
-            self.buffer.extend_from_slice(&chunk);
+            self.pending.clear();
+            self.pending.extend_from_slice(&chunk);
+            self.offset = 0;
         }
     }
 }
+
+#[derive(Debug)]
+pub(super) struct OversizeResponse;
+
+impl std::fmt::Display for OversizeResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("oversize CSR response")
+    }
+}
+
+impl std::error::Error for OversizeResponse {}
 
 // A bad snapshot permits cached startup. A rejected credential, invalid
 // initial CSR response or local failure applying a plan does not.

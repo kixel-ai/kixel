@@ -539,11 +539,12 @@ pub(crate) fn read_token(path: &Path) -> Result<String> {
     );
     Ok(token.trim().to_owned())
 }
+#[cfg(test)]
 pub(crate) fn token_root(token: &str) -> Result<String> {
     upstream_root(token, "")
 }
 
-fn upstream_root(token: &str, url_root: &str) -> Result<String> {
+pub(crate) fn upstream_root(token: &str, url_root: &str) -> Result<String> {
     use base64::DecodeError;
 
     let bytes = kixel_config::token_payload(token).map_err(|error| {

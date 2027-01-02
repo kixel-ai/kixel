@@ -13,6 +13,7 @@ use anyhow::{Context, Result};
 use api::{Api, Feed, Phase};
 use base64::Engine;
 use identity::{Identity, State};
+use kio::clock::Wall;
 use snapshot::{Dials, Snapshot};
 use std::{
     net::IpAddr,
@@ -88,12 +89,9 @@ impl Control {
             Ok((identity, mut snapshot, mut plan)) => {
                 // Local bind or mapping failures must not lose verified revocations.
                 state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
-                let installed = match identity.verify(&state.key, ip, &snapshot.mesh_ca) {
-                    Ok(lifetime) => Installed {
-                        identity,
-                        ip,
-                        delay: lifetime / 2,
-                    },
+                let active_ca = plan.mesh_ca.as_deref().unwrap_or("");
+                let installed = match identity.verify(&state.key, ip, active_ca) {
+                    Ok(lifetime) => Installed::after(identity, ip, lifetime / 2),
                     Err(_) => {
                         rejoin(&self.api, &state, &mut feed, &mut snapshot, &mut plan).await?
                     }
@@ -109,13 +107,10 @@ impl Control {
                     .plan(&self.api.id)
                     .context("invalid cached mesh policy")?;
                 let identity = state.cached().context("no cached mesh identity")?;
-                identity.verify(&state.key, ip, &snapshot.mesh_ca)?;
+                let active_ca = plan.mesh_ca.as_deref().unwrap_or("");
+                identity.verify(&state.key, ip, active_ca)?;
                 (
-                    Installed {
-                        identity,
-                        ip,
-                        delay: Duration::ZERO,
-                    },
+                    Installed::after(identity, ip, api::backoff(None)),
                     snapshot,
                     plan,
                 )
@@ -137,6 +132,18 @@ struct Installed {
     identity: Identity,
     ip: IpAddr,
     delay: Duration,
+    renew_at: Wall,
+}
+
+impl Installed {
+    fn after(identity: Identity, ip: IpAddr, delay: Duration) -> Self {
+        Self {
+            identity,
+            ip,
+            delay,
+            renew_at: Wall::now().saturating_add(delay),
+        }
+    }
 }
 
 // The issuer changed between enrollment and the first snapshot. Follow
@@ -149,7 +156,7 @@ async fn rejoin(
     plan: &mut snapshot::Plan,
 ) -> Result<Installed> {
     tracing::warn!("mesh CA changed during enrollment, requesting a new certificate");
-    let (roots, mut current) = watch::channel(snapshot.mesh_ca.clone());
+    let (roots, mut current) = watch::channel(plan.mesh_ca.clone().unwrap_or_default());
     let mut joining = std::pin::pin!(replacement(
         api,
         state,
@@ -163,7 +170,7 @@ async fn rejoin(
             event = feed.next(api, Phase::Startup) => {
                 (*snapshot, *plan) = event?;
                 state.write("snapshot.json", &serde_json::to_vec(snapshot)?)?;
-                roots.send_replace(snapshot.mesh_ca.clone());
+                roots.send_replace(plan.mesh_ca.clone().unwrap_or_default());
             }
         }
     }
@@ -196,11 +203,7 @@ async fn replacement(
             // The CA can change while the CSR is in flight.
             let lifetime = identity.verify(&state.key, ip, &roots.borrow_and_update())?;
 
-            Ok(Installed {
-                identity,
-                ip,
-                delay: lifetime / 2,
-            })
+            Ok(Installed::after(identity, ip, lifetime / 2))
         });
         match result {
             Ok(verified) => {
@@ -232,24 +235,35 @@ async fn renew(
     mut installed: Installed,
 ) -> Result<std::convert::Infallible> {
     loop {
-        let mut timer = std::pin::pin!(tokio::time::sleep(installed.delay));
-        let period = state.detector.interval();
-        let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                () = &mut timer => break,
-                _ = poll.tick(), if state.bind.ip().is_unspecified() => {
-                    match state.advertised() {
-                        Ok(ip) if ip != installed.ip => break,
-                        Ok(_) => (),
-                        Err(error) => tracing::warn!(%error, "keeping current mesh identity during LAN change"),
+        if Wall::now() < installed.renew_at {
+            let mut timer = std::pin::pin!(tokio::time::sleep(installed.delay));
+            let period = state.detector.interval();
+            let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    () = &mut timer => break,
+                    _ = poll.tick() => {
+                        // Monotonic sleeps pause during OS suspend; check the
+                        // wall-clock renewal deadline on every poll tick.
+                        if Wall::now() >= installed.renew_at {
+                            break;
+                        }
+                        if state.bind.ip().is_unspecified() {
+                            match state.advertised() {
+                                Ok(ip) if ip != installed.ip => break,
+                                Ok(_) => (),
+                                Err(error) => tracing::warn!(%error, "keeping current mesh identity during LAN change"),
+                            }
+                        }
                     }
-                }
-                changed = roots.changed() => {
-                    changed?;
-                    if installed.identity.verify(&state.key, installed.ip, &roots.borrow_and_update()).is_err() {
-                        break;
+                    changed = roots.changed() => {
+                        changed?;
+                        if Wall::now() >= installed.renew_at
+                            || installed.identity.verify(&state.key, installed.ip, &roots.borrow_and_update()).is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -271,7 +285,7 @@ async fn serve(
     // Own signals across generations so SIGTERM during a rebuild cannot
     // be mistaken for completion of the old relay's drain.
     let mut signals = moq_relay::shutdown::Signals::new()?;
-    let (roots, current) = watch::channel(snapshot.mesh_ca.clone());
+    let (roots, current) = watch::channel(plan.mesh_ca.clone().unwrap_or_default());
     let mut renewal = std::pin::pin!(renew(api, state, current, installed));
     // A generation owns its relay, admissions and dial handles. Rebuild only
     // when the relay's construction-time tunnel switch changes.
@@ -281,16 +295,21 @@ async fn serve(
         }
         let enabled = snapshot.kixel;
         node.relay.kixel.enabled = Some(enabled);
-        state.write("ca.pem", snapshot.mesh_ca.as_bytes())?;
+        let mut active_ca = plan.mesh_ca.clone();
+        if let Some(ca) = &active_ca {
+            state.write("ca.pem", ca.as_bytes())?;
+        }
         let registry = report::registry();
         let relay = moq_relay::Relay::builder(node.relay.clone())
             .with_stats(registry.clone())
             .load()
             .await?
             .with_signals(false);
+        #[cfg(test)]
         let shutdown = relay.shutdown().clone();
         let cluster = relay.cluster().clone();
         let trigger = relay.shutdown_trigger().clone();
+        let accepted_left = relay.accepted_left();
         let proxies = if enabled {
             crate::spawn_proxies(&node.proxy, &relay).await?
         } else {
@@ -300,23 +319,22 @@ async fn serve(
             Default::default()
         };
         let reporter = report::Reporter::new(cluster.origin.clone(), registry);
-        reporter.replace(&plan.reports)?;
-        let mut reporting = std::pin::pin!(reporter.clone().run());
+        reporter.replace(&plan.reports);
         let mut dials = Dials::default();
         #[cfg(test)]
         let public = relay.quic_addr().unwrap();
         #[cfg(test)]
         let bound = proxies.bound.clone();
         node.policy.replace(dials.apply(&cluster, plan)?);
-        let mut draining = shutdown.clone();
         let running = crate::run_node(relay, node.policy.clone(), proxies);
         let mut running = std::pin::pin!(async {
             let mut running = std::pin::pin!(running);
+            let mut reporting = std::pin::pin!(reporter.clone().run(accepted_left));
             tokio::select! {
                 result = &mut running => return result,
-                // No other route serves a report, so an open dashboard would
-                // hold its uplink for the whole drain.
-                () = draining.started() => reporter.retire(),
+                // Wait for accepted sessions to leave, flush final totals and
+                // finish report tracks cleanly while holding DrainGuard.
+                () = &mut reporting => {}
             }
             running.await
         });
@@ -336,13 +354,16 @@ async fn serve(
                     });
                 }
                 let (incoming, next_plan) = feed.next(api, Phase::Running).await?;
-                // A valid CA withdrawal takes effect even if it invalidates
-                // our own certificate. Wake renewal on the new trust bundle.
-                if *roots.borrow() != incoming.mesh_ca {
-                    roots.send_replace(incoming.mesh_ca.clone());
-                }
+                let next_ca = next_plan.mesh_ca.clone();
+                let next_roots = next_ca.clone().unwrap_or_default();
                 if rebuild.is_some() || incoming.kixel != enabled {
                     state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
+                    if next_ca != active_ca {
+                        if let Some(ca) = &next_ca {
+                            state.write("ca.pem", ca.as_bytes())?;
+                        }
+                        active_ca = next_ca;
+                    }
                     node.policy.replace(next_plan.draining_rules());
                     if rebuild.is_none() {
                         // The relay freezes its dial set at GOAWAY. Wait
@@ -356,17 +377,29 @@ async fn serve(
                         }
                         trigger.start();
                     }
+                    if *roots.borrow() != next_roots {
+                        roots.send_replace(next_roots);
+                    }
                     // Continue consuming complete snapshots during drain.
                     // Only the next generation can admit or dial peers.
                     rebuild = Some((incoming, next_plan));
                     continue;
                 }
-                reporter.replace(&next_plan.reports)?;
+                reporter.replace(&next_plan.reports);
                 let rules = dials.apply(&cluster, next_plan)?;
                 node.policy.replace(rules);
                 state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
-                if incoming.mesh_ca != snapshot.mesh_ca {
-                    state.write("ca.pem", incoming.mesh_ca.as_bytes())?;
+                if next_ca != active_ca {
+                    if let Some(ca) = &next_ca {
+                        state.write("ca.pem", ca.as_bytes())?;
+                    }
+                    active_ca = next_ca;
+                }
+                // Notify renewal only after snapshot.json and ca.pem are durable
+                // on disk and dials.apply succeeded, so renewal cannot publish a
+                // new-CA leaf.pem ahead of the matching snapshot.json.
+                if *roots.borrow() != next_roots {
+                    roots.send_replace(next_roots);
                 }
                 snapshot = incoming;
             }
@@ -376,7 +409,6 @@ async fn serve(
             () = signals.recv() => Some(Ok(())),
             result = &mut running => { result?; None },
             result = &mut renewal => Some(result.map(|never| match never {})),
-            result = &mut reporting => Some(result.map(|never| match never {})),
             result = updates => Some(result),
         };
         if let Some(result) = stop {

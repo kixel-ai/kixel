@@ -152,21 +152,6 @@ impl State {
             .truncate(false)
             .open(dir.join("lock"))?;
         lock.try_lock().context("control state already in use")?;
-        // Upgrade the old two-file cache under the exclusive lock. The
-        // next publication must never leave a stale unversioned identity.
-        let legacy = dir.join("identity.json");
-        if legacy.try_exists()? {
-            // Old versions could crash on first enrollment after writing
-            // only JSON. Quarantine that orphan until the next good publish.
-            let pem = match fs::read(dir.join("leaf.pem")) {
-                Ok(pem) => pem,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e.into()),
-            };
-            fs::rename(legacy, dir.join(identity_name(&pem)?))?;
-            #[cfg(unix)]
-            File::open(&dir)?.sync_all()?;
-        }
         let path = dir.join("key.pem");
         let key = if path.try_exists()? {
             KeyPair::from_pem(&fs::read_to_string(path)?)?
