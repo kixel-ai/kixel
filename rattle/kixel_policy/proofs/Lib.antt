@@ -1,12 +1,21 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.alloc.specs.Vec use Retains
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.core.specs.Lemmas.Text.Pattern use text_eq-eq
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes, text_eq-eq
+from Rattle.core.specs.Traits.Cmp use nat_cmp
 from Rattle.kixel_policy.crate.needs use
-    client-filter_subscribe-returns-goal, engine-replace_rules-returns-goal
-from Rattle.kixel_policy.specs use Events, NoKixelSubscribe
-from std.List use [], append-nil, append_assoc
-from std.Path use subst
+    client-filter_subscribe-returns-goal, engine-certificate-returns-goal,
+    engine-new_rules-returns-goal, engine-release-ids-preserved-goal, engine-release-returns-goal,
+    engine-replace_rules-returns-goal
+from Rattle.kixel_policy.specs use
+    Chain, Entries, IdSet, NoKixelSubscribe, includes, remaining, requested
+from Rattle.kixel_policy.types use engine-Lease as Lease
+from Rattle.std.specs.Collections.BTree use altered
+from RattleGenerated.Prelude use Bool, Lift, Some, eqb, not, ℕ, ◌||◌, ◌≡◌
+from RattleOwnership.References use RefValue
+from std.List use List, [], append-nil, append_assoc, reverse-append, ◌∷◌
+from std.Path use refl, subst
 
 pub client-filter_subscribe-returns {𝓁} : client-filter_subscribe-returns-goal {𝓁}
 client-filter_subscribe-returns known =
@@ -15,8 +24,56 @@ client-filter_subscribe-returns known =
 
 pub engine-replace_rules-returns {𝓁} : engine-replace_rules-returns-goal {𝓁}
 engine-replace_rules-returns known =
-    subst (Events known.args.rules known.args.now known.args.engine.old.active)
-      (append-nil known.leases.events)
-      (known.leases.invariant [] (grind (known.next.ensures.value, known.in-None.is)))
+    let all = known.leases.invariant [] [] (grind (known.next.ensures.value, known.in-None.is)) in
+    grind (all, append-nil)
 
-pub ruleset default_tactic = (auto, append_assoc, append-nil, text_eq-eq)
+pub engine-new_rules-returns {𝓁} : engine-new_rules-returns-goal {𝓁}
+engine-new_rules-returns k = (refl, refl,
+    subst (Entries k.args.peers) (append-nil k.entries.entries)
+      (k.entries.invariant [] (grind (k.next.ensures.value, k.in-None.is))),
+    k.blocked.invariant k.blocked.blocked (grind (k.next-2.ensures.value, k.in-None-next.is)))
+
+pub engine-certificate-returns {𝓁} : engine-certificate-returns-goal {𝓁}
+engine-certificate-returns k = (grind,
+    subst (Chain k.args.chain) (append-nil k.chain.normalized)
+      (k.chain.invariant [] (grind (k.next.ensures.value, k.in-None.is))),
+    refl, grind (auto, same_bytes))
+
+-- Inserting a requested ID changes membership for exactly that key.
+insert_id : (set : IdSet) (x id : ℕ)
+    → includes (altered (nat_cmp x) (Some (x, tt)) (Some tt) set) id ≡ (eqb x id || includes set id)
+insert_id [] x id = grind
+insert_id (entry ∷ rest) x id = grind (insert_id rest x id)
+
+pub engine-release-ids-preserved {𝓁} : engine-release-ids-preserved-goal {𝓁}
+engine-release-ids-preserved k id =
+    grind (k.ids.invariant id, insert_id k.ids.gone k.in-Some.field-0 id)
+
+-- The in-place retain closure observes the same set throughout the scan.
+retain_exact {𝓁} :
+    {State : Type 0} {post : State → RefValue Lease → Bool → State → Type 𝓁} {state : State}
+    (ids : List ℕ) (old kept : List Lease)
+    → Retains post state old kept
+    → (matches : State → Type 0) → matches state
+    → ((s : State) (l : RefValue Lease) (keep : Bool) (next : State)
+        → matches s
+        → post s l keep next
+        → (keep ≡ not (requested ids l.now.id)) × matches next)
+    → kept ≡ remaining ids old
+retain_exact ids [] kept none _ _ _ = none.lower
+retain_exact ids (l ∷ rest) kept (keep, next, later, gave, more, same) matches start step =
+    let answer = step _ (record { now = l }) keep next start gave in
+    let tail = retain_exact ids rest later more matches answer.1 step in grind (tail, answer.0)
+
+pub engine-release-returns {𝓁} : engine-release-returns-goal {𝓁}
+engine-release-returns k =
+    let kept =
+      retain_exact
+        {post = λ s l keep next.
+          Lift {0, 𝓁} ((keep ≡ not (includes s.set.now l.now.id)) × (next.set ≡ s.set))}
+        k.args.ids k.args.engine.old.active k.borrow-retain.new k.retain.ensures.value
+        (λ s. s.set.now ≡ k.ids.gone) refl
+        λ s l keep next same post. grind (k.ids.invariant l.now.id) in
+    grind kept
+
+pub ruleset default_tactic = (auto, reverse-append, append_assoc, append-nil, text_eq-eq)

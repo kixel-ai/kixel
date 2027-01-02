@@ -1,4 +1,7 @@
-from RattleGenerated.Prelude use List, [], ℕ, ◌∷◌, ◌≤◌, ◌⊎◌
+from RattleGenerated.Prelude use
+    Bool, List, None, Some, [], cond, drop, eqb, false, leb, length, ltb, true, ℕ, ◌&&◌, ◌+◌, ◌||◌,
+    ◌∷◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?
 
 abbrev pub Digit : ℕ → Type 0
 Digit n = (48 ≤ n × n ≤ 57) ⊎ (97 ≤ n × n ≤ 102)
@@ -6,3 +9,36 @@ Digit n = (48 ≤ n × n ≤ 57) ⊎ (97 ≤ n × n ≤ 102)
 abbrev pub Hex : List ℕ → Type 0
 Hex [] = Unit {0}
 Hex (x ∷ xs) = Digit x × Hex xs
+
+abbrev at_byte : List ℕ → ℕ → ℕ
+at_byte xs i = elim (get_elem? xs i) [ None ↦ 0 | Some b ↦ b ]
+
+abbrev pub body : List ℕ → List ℕ
+body xs =
+    cond
+      ((eqb (at_byte xs 0) 115 || eqb (at_byte xs 0) 83)
+        && (eqb (at_byte xs 1) 104 || eqb (at_byte xs 1) 72)
+        && (eqb (at_byte xs 2) 97 || eqb (at_byte xs 2) 65)
+        && eqb (at_byte xs 3) 50
+        && eqb (at_byte xs 4) 53
+        && eqb (at_byte xs 5) 54
+        && eqb (at_byte xs 6) 58
+        && leb 7 (length xs))
+      (drop 7 xs) xs
+
+abbrev pub groups : Bool → ℕ → List ℕ → Bool
+groups false _ [] = true
+groups true w [] = eqb w 2 || eqb w 0
+groups g w (b ∷ bs) =
+    cond (eqb b 58) (eqb w 2 && groups true 0 bs) (groups g (cond (ltb w 3) (w + 1) w) bs)
+
+abbrev pub fold : ℕ → ℕ
+fold b = cond (leb 65 b && leb b 70) (b + 32) b
+
+abbrev pub digest : List ℕ → List ℕ
+digest [] = []
+digest (b ∷ bs) = cond (eqb b 58) (digest bs) (fold b ∷ digest bs)
+
+abbrev pub Normalized : List ℕ → List ℕ → Type 0
+Normalized xs out =
+    (length out ≡ 64) × Hex out × (groups false 0 (body xs) ≡ true) × (out ≡ digest (body xs))

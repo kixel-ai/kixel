@@ -279,6 +279,7 @@ impl Rules {
             .map(|hash| hash.as_bytes().to_vec())
             .collect();
         engine::new_rules(peers, revoked, self.kixel, self.tier.clone())
+            .expect("configuration and snapshot hashes were validated before compilation")
     }
 }
 
