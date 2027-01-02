@@ -61,7 +61,13 @@ const CHILD_NOFILE: usize = 256;
 #[cfg(target_os = "linux")]
 const CHILD_RUNTIME_CONFIG: &str = "[runtime]\nworkers = 24\n";
 
-#[cfg(not(target_os = "linux"))]
+// On macOS the shared runtime and certificate watchers already hold 51
+// descriptors (27 directories and 12 kqueues on the arm64 test host).
+// Leave the 64-FD reserve, listener and accept race, and 11 worker sockets
+// so we can fill the budget with both protocols before testing refusal.
+#[cfg(target_os = "macos")]
+const CHILD_NOFILE: usize = 128;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const CHILD_NOFILE: usize = 112;
 #[cfg(not(target_os = "linux"))]
 const CHILD_RUNTIME_CONFIG: &str = "[runtime]\nworkers = \"shared\"\n";
@@ -153,6 +159,15 @@ fn zero_proxy_headroom_fails_before_binding_listeners() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_relay() {
+    saturate(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn udp_expose_shares_tight_nofile_headroom_with_tcp_control_and_relay() {
+    saturate(true).await;
+}
+
+async fn saturate(udp: bool) {
     moq_tokio::crypto::install_default();
     kio::clock::host_time();
 
@@ -208,6 +223,7 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
     // 2. Local TCP target that accepts exposed connections and echoes bytes until EOF.
     let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_addr = target_listener.local_addr().unwrap();
+    let udp_target = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
     // 3. Minimal mock control panel serving `/csr` and SSE `/stream`.
     let panel_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -328,6 +344,8 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
             public_key_path.to_str().unwrap(),
             "--expose",
             &format!("svc/expose={target_addr}"),
+            "--expose",
+            &format!("svc/expose=udp://{}", udp_target.local_addr().unwrap()),
             "--dial",
             &format!("{child_dial_addr}=svc/dial"),
         ])
@@ -374,6 +392,7 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
         .expect("load peer relay");
     let peer_ready = peer_relay.ready();
     let peer_tunnels = peer_relay.cluster().kixel().unwrap().tunnels();
+    let peer_flows = peer_relay.cluster().kixel().unwrap().flows();
     let mut peer_peers = peer_relay.cluster().peers();
     let peer_shutdown = peer_relay.shutdown_trigger().clone();
     let peer_dial_acceptor = peer_tunnels
@@ -470,7 +489,27 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
     // with 24 dedicated QUIC workers on Linux).
     let max_expected_total = CHILD_NOFILE - 64;
     let mut hit_no_capacity = false;
-    while held_dial.len() + held_expose.len() <= max_expected_total {
+    let mut held_udp = Vec::new();
+    let dial_udp = || async {
+        let dial = stream::Dial::new(KixelPath::new("svc/expose").unwrap()).with_protocol("udp");
+        let mut dialing = peer_flows.dial(dial, None).await?;
+        kio::wait(|w| dialing.poll_accepted(w)).await
+    };
+    while held_dial.len() + held_expose.len() + held_udp.len() <= max_expected_total {
+        if udp {
+            match timeout(TEST_TIMEOUT, dial_udp())
+                .await
+                .expect("UDP expose timeout")
+            {
+                Ok(flow) => held_udp.push(flow),
+                Err(stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)) => {
+                    hit_no_capacity = true;
+                    break;
+                }
+                Err(err) => panic!("unexpected UDP expose error during saturation: {err}"),
+            }
+            continue;
+        }
         let dial = stream::Dial::new(KixelPath::new("svc/expose").unwrap()).with_protocol("tcp");
         let mut dialed = timeout(TEST_TIMEOUT, peer_tunnels.dial(dial, None))
             .await
@@ -502,11 +541,29 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
     );
     #[cfg(target_os = "linux")]
     assert!(
-        held_dial.len() + held_expose.len() < CHILD_NOFILE - 120,
+        held_dial.len() + held_expose.len() + held_udp.len() < CHILD_NOFILE - 120,
         "live open-FD accounting must reserve space for the 24 QUIC workers (held dial={}, expose={})",
         held_dial.len(),
         held_expose.len()
     );
+
+    if udp {
+        let live = held_udp.first().expect("opened UDP target");
+        live.send(b"live".to_vec()).unwrap();
+        let mut buf = [0; 8];
+        let n = timeout(TEST_TIMEOUT, udp_target.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"live");
+        assert_eq!(
+            timeout(TEST_TIMEOUT, dial_udp())
+                .await
+                .unwrap()
+                .unwrap_err(),
+            stream::Error::Refused(stream::RefuseCode::NO_CAPACITY)
+        );
+    }
 
     // 6. Saturate `--expose` far beyond headroom:
     //    every excess tunnel MUST be refused with `NO_CAPACITY`.
@@ -606,7 +663,11 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
 
     // 10. Release ONE held `--expose` worker and verify the parked `--dial` listener wakes
     //     immediately and delivers the queued client's payload intact.
-    held_expose.pop();
+    if udp {
+        held_udp.pop().unwrap();
+    } else {
+        held_expose.pop();
+    }
     let woken_incoming = timeout(TEST_TIMEOUT, peer_dial_acceptor.accept())
         .await
         .expect("parked --dial did not wake after --expose released a slot");
@@ -630,6 +691,7 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
     drop((
         held_dial,
         held_expose,
+        held_udp,
         queued_dial_clients,
         woken_send,
         woken_recv,

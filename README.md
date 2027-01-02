@@ -114,6 +114,20 @@ to it. Restart the service after replacing it. An `environmentFile` that sets
 file named in `settings`. Node state stays in `/var/lib/kixel`, which only that
 user can read.
 
+## UDP bursts
+
+A UDP dial opens a flow for each local source address and port. Until
+the destination accepts, the proxy keeps the first two datagrams in order
+and drops later arrivals. If the first burst matters, wait for a reply
+before sending it. A flow expires after 60 seconds of inactivity.
+
+Once accepted, UDP remains best effort. A burst can fill the flow even
+in a single batched receive. Under pressure the relay discards older
+packets without a per-packet warning. For peer links, the existing
+`buffer` setting under `[kixel.peer]` defaults to 64 KiB per direction,
+including packet bookkeeping. Increasing it allows larger bursts at the
+cost of extra memory and potentially older queued data.
+
 ## Environment
 
 `KIXEL_TOKEN_FILE` sets `--token-file`, and an empty value counts as unset.
