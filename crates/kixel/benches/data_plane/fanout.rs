@@ -16,6 +16,7 @@ struct Fanout {
     readers: Vec<track::Subscriber>,
     stats: stats::Registry,
     sequence: u64,
+    received: Vec<Frame>,
     _route: origin::Route,
     _sessions: (moq_net::Session, moq_net::Session),
     _upstream: origin::Producer,
@@ -97,6 +98,7 @@ fn setup(n: usize) -> Fanout {
         readers,
         stats,
         sequence: 0,
+        received: Vec::with_capacity(n),
         _route: route,
         _sessions: sessions,
         _upstream: upstream,
@@ -108,6 +110,10 @@ fn setup(n: usize) -> Fanout {
 // Count the edge's actual session traffic independently of what the
 // publisher wrote. Keep the registry snapshot out of the cost per reader.
 fn verify(fan: &mut Fanout) {
+    assert_eq!(fan.received.len(), fan.readers.len());
+    for frame in fan.received.drain(..) {
+        assert_eq!(frame.payload[..], FRAME);
+    }
     let traffic = fan
         .stats
         .snapshot()
@@ -137,8 +143,8 @@ fn local(fan: &mut Fanout) {
             let mut group = subscriber.recv_group().await.unwrap().unwrap();
             let frame = group.read_frame().await.unwrap().unwrap();
             assert_eq!(frame.timestamp, timestamp);
-            assert_eq!(frame.payload[..], FRAME);
             sum += u64::from(frame.payload[0]);
+            fan.received.push(frame);
             assert!(group.read_frame().await.unwrap().is_none());
         }
     });

@@ -65,6 +65,10 @@ fn setup(case: Case, proxy: bool, workers: usize) -> Udp {
             let mut packet = [0; 2];
             let (n, src) = target.recv_from(&mut packet).await.unwrap();
             assert_eq!(&packet[..n], id);
+            // Resolve the target and leave pre-reply failover before measuring.
+            assert_eq!(target.send_to(&id, src).await.unwrap(), 1);
+            let n = socket.recv(&mut packet).await.unwrap();
+            assert_eq!(&packet[..n], id);
             assert!(!sources.contains(&src));
             sources.push(src);
             clients.push(socket);
@@ -84,7 +88,7 @@ fn setup(case: Case, proxy: bool, workers: usize) -> Udp {
     }
 }
 
-fn transfer(udp: &mut Udp, drops: usize) {
+fn transfer<const REPLY: bool>(udp: &mut Udp, drops: usize) {
     let flows = udp.clients.len();
     let mut checksum = 0;
     udp.rt.block_on(async {
@@ -92,16 +96,34 @@ fn transfer(udp: &mut Udp, drops: usize) {
         for (batch, payloads) in udp.payloads.chunks_mut(BURST).enumerate() {
             for (i, payload) in payloads.iter_mut().enumerate() {
                 payload[1] = payload[1].wrapping_add(1);
-                let client = &udp.clients[(batch * BURST + i) % flows];
-                assert_eq!(client.send(payload).await.unwrap(), payload.len());
+                let flow = (batch * BURST + i) % flows;
+                let sent = if REPLY {
+                    udp.target
+                        .send_to(payload, udp.sources[flow])
+                        .await
+                        .unwrap()
+                } else {
+                    udp.clients[flow].send(payload).await.unwrap()
+                };
+                assert_eq!(sent, payload.len());
             }
             let mut seen = [false; BURST];
-            for _ in payloads.iter() {
-                let (n, src) = udp.target.recv_from(&mut received).await.unwrap();
+            for i in 0..payloads.len() {
+                let flow = (batch * BURST + i) % flows;
+                let n = if REPLY {
+                    // The connected client filters the sender. Also verify that
+                    // the reply reached the right client on this shared dial.
+                    let n = udp.clients[flow].recv(&mut received).await.unwrap();
+                    assert_eq!(received[0] as usize % flows, flow);
+                    n
+                } else {
+                    let (n, src) = udp.target.recv_from(&mut received).await.unwrap();
+                    assert_eq!(src, udp.sources[received[0] as usize % flows]);
+                    n
+                };
                 let id = received[0] as usize;
                 assert_eq!(id / BURST, batch);
                 assert!(!std::mem::replace(&mut seen[id % BURST], true));
-                assert_eq!(src, udp.sources[id % flows]);
                 assert_eq!(received[..n], payloads[id % BURST]);
                 checksum += u64::from(received[0]) + u64::from(received[n - 1]);
             }
@@ -114,17 +136,27 @@ fn transfer(udp: &mut Udp, drops: usize) {
 
 #[bench(args = cases(), setup = |c| setup(c, false, 1), items = |c: Case| c.flows.max(BURST))]
 fn raw(udp: &mut Udp) {
-    transfer(udp, 0);
+    transfer::<false>(udp, 0);
 }
 
 #[bench(args = cases(), setup = |c| setup(c, true, 1), items = |c: Case| c.flows.max(BURST))]
 fn proxy(udp: &mut Udp) {
-    transfer(udp, 0);
+    transfer::<false>(udp, 0);
+}
+
+#[bench(args = cases(), setup = |c| setup(c, false, 1), items = |c: Case| c.flows.max(BURST))]
+fn raw_reply(udp: &mut Udp) {
+    transfer::<true>(udp, 0);
+}
+
+#[bench(args = cases(), setup = |c| setup(c, true, 1), items = |c: Case| c.flows.max(BURST))]
+fn proxy_reply(udp: &mut Udp) {
+    transfer::<true>(udp, 0);
 }
 
 #[bench(args = [2,4], setup = |w| setup(Case {flows: 32, size: 1200}, true, w), items = BURST)]
 fn workers(udp: &mut Udp) {
-    transfer(udp, 0);
+    transfer::<false>(udp, 0);
 }
 
 struct Full {
@@ -172,7 +204,7 @@ fn capacity(full: &mut Full) {
             );
         }
     });
-    transfer(&mut full.udp, full.excess.len());
+    transfer::<false>(&mut full.udp, full.excess.len());
     assert!(warnings.try_recv().is_err());
 }
 

@@ -28,11 +28,11 @@ staying on the pre-flip lease).
      `moq-relay/src/cluster/dial.rs:55-57` canceling and redialing the peer
      link or uplink when `dial`/`accept`/`push`/`listen` scopes change).
 2. **Replace relay-generation rebuilds with in-place toggling
-   (`crates/kixel/src/control.rs`, `crates/kixel/src/main.rs`):**
+   (`crates/kixel/src/control.rs`, `crates/kixel/src/lib.rs`):**
    - Remove the outer relay-rebuild loop in `serve()` that tears down `Relay`,
      withdraws all dials, and retires telemetry when `incoming.kixel != enabled`.
    - Decouple proxy tasks from `run_node`'s node-scoped `JoinSet` in
-     `crates/kixel/src/main.rs:73-80` (where any task exit calls
+     `crates/kixel/src/lib.rs:73-81` (where any task exit calls
      `trigger.start()` and drains the whole relay): run control-mode proxies in
      their own stoppable task set / cancellation scope so intentionally
      stopping `--expose`/`--dial` proxy tasks on `kixel: false` cleanly closes

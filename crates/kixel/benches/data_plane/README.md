@@ -29,14 +29,17 @@ and check work counters before comparing costs.
   request and its 64-byte echo. Swole verifies every received buffer
   after each call so bulk comparisons stay outside the timed region.
 - UDP names are flows × payload bytes. 1472 bytes fills a 1500-byte IPv4
-  packet with UDP and no IP options. A single flow sends 32 packets.
+  packet with UDP and no IP options. Setup exchanges one packet each way.
+  `raw` and `proxy` measure client to target. `raw_reply` and `proxy_reply`
+  measure target to client separately. A single flow sends 32 packets.
   With 32 or 256 resident flows, each sends one packet in batches of 32.
   Multiply items/s by payload size for bytes/s. Each source, packet ID,
   round tag, length and payload must match, allowing reordering within
   each burst.
 - Local fan-out sends a 16 KiB frame through one in-memory MoQ Lite
   session into the relay cache. Each of 1, 8 or 64 local readers checks
-  the timestamp, contents and group boundary. After each call the edge
+  the timestamp and group boundary. After each call Swole checks all
+  received payloads against the source frame, and the edge
   session's traffic must show one upstream subscription and exactly one
   frame's ingress per round. Throughput counts local bytes. Subtract
   the one-reader cost and divide by N−1 for marginal cycles or allocations.
@@ -44,6 +47,9 @@ and check work counters before comparing costs.
 Raw and proxied traffic use the same Tokio clients, targets and validation
 on IPv4 loopback. Proxy runs add the node's dial and expose workers on a
 single embedded relay cluster, including the local kixel-net switch.
+The package’s existing test dependencies enable moq-relay’s `_test` and
+kio simulation bookkeeping in these binaries. That overhead affects the
+proxy and cache paths, so compare builds with the same features.
 Connection setup and teardown, remote peer transport, TLS and admission
 are outside these measurements. The standard cases use one current-thread
 runtime. Compare the 16-stream and 32×1200 proxy cases with `workers`
