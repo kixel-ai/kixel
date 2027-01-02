@@ -66,7 +66,7 @@ fn jwt(signing: &moq_auth::SigningKey, id: &str, root: &str, publish: &str) -> S
 }
 
 fn url(node: &Node, root: &str) -> String {
-    format!("https://localhost:{}/{root}", node.live.public.port())
+    public_url(node.live.public, root)
 }
 
 /// An uplink that omits import and export scopes and opens every other one.

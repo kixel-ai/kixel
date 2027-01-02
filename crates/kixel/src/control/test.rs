@@ -45,11 +45,19 @@ fn fingerprint(pem: &str) -> String {
 
 // A public default route does not preclude a usable private interface.
 fn address() -> SocketAddr {
-    let ip = lan::interfaces()
-        .unwrap()
-        .into_iter()
-        .find(|ip| ip.is_ipv4() && identity::private(*ip))
-        .expect("test needs a private LAN interface");
+    let candidates = lan::interfaces().unwrap();
+    let ip = candidates
+        .iter()
+        .find(|candidate| {
+            candidate.ip.is_ipv4() && identity::private(candidate.ip) && !candidate.local_bridge
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.ip.is_ipv4() && identity::private(candidate.ip))
+        })
+        .expect("test needs a private LAN interface")
+        .ip;
     unused(ip)
 }
 
@@ -896,6 +904,9 @@ async fn renewal(revoke: Revoke) {
 impl Panel {
     fn static_cli(&self, leaf: &str) -> crate::Cli {
         crate::Cli {
+            // Without a cluster listener the static node dials from its public
+            // socket. macOS rejects loopback-to-LAN UDP sends.
+            listen: Some(SocketAddr::new(self.addr.ip(), 0).to_string()),
             config: Some(self.dir.path().join("node.toml")),
             mesh_ca: vec![self.path("ca.pem")],
             peer_cert: Some(self.path(leaf)),
@@ -1579,7 +1590,10 @@ fn token(signing: &moq_auth::SigningKey, id: &str) -> String {
 async fn public(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) -> Panel {
     let mut panel = Panel::new(mesh.clone(), name, false).await;
     let key = KeyPair::generate().unwrap();
-    let csr = CertificateParams::new(["localhost".to_owned()])
+    // Replies to a cluster socket must also originate on the LAN. Use
+    // that same IP for the certificate SAN and the verified client URL.
+    let bind = SocketAddr::new(panel.addr.ip(), 0);
+    let csr = CertificateParams::new([bind.ip().to_string()])
         .unwrap()
         .serialize_request(&key)
         .unwrap()
@@ -1595,7 +1609,7 @@ async fn public(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) ->
     fs::write(
         root.join("node.toml"),
         format!(
-            "[listen]\nbind='127.0.0.1:0'\n[listen.tls]\ncert={:?}\nkey={:?}\n",
+            "[listen]\nbind='{bind}'\n[listen.tls]\ncert={:?}\nkey={:?}\n",
             root.join("public.pem"),
             root.join("public.key")
         ),
@@ -1612,8 +1626,12 @@ async fn upstream(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) 
     (panel, node)
 }
 
+fn public_url(addr: SocketAddr, root: &str) -> String {
+    format!("https://{addr}/{root}")
+}
+
 fn upstream_entry(node: &Node, jwt: &str) -> Value {
-    json!({"url":format!("https://localhost:{}/project",node.live.public.port()),"root":"project","token":jwt,"dial":[],"accept":[]})
+    json!({"url":public_url(node.live.public, "project"),"root":"project","token":jwt,"dial":[],"accept":[]})
 }
 
 #[tokio::test]
@@ -1695,11 +1713,9 @@ async fn upstreams() {
     // A newly dialed client sees the latest project verification keys.
     let mut config = moq_tokio::connect::Config::default();
     config.tls.root = vec![edge.path("ca.pem")];
-    let port = a.live.public.port();
+    let addr = a.live.public;
     let connect = || {
-        let url: url::Url = format!("https://localhost:{}/project", port)
-            .parse()
-            .unwrap();
+        let url: url::Url = public_url(addr, "project").parse().unwrap();
         config
             .clone()
             .init(Default::default())
@@ -2232,10 +2248,10 @@ async fn offline_withdrawal(change: Withdrawal) {
     panel.snapshot["peers"] = json!([kept.peer(&allowed), lost.peer(&withdrawn)]);
     let node = panel.start(&[]).await;
     node.links(1).await;
-    let viewer = |port: u16, key: &moq_auth::SigningKey| {
+    let viewer = |addr: SocketAddr, key: &moq_auth::SigningKey| {
         let mut config = moq_tokio::connect::Config::default();
         config.tls.root = vec![kept.path("ca.pem")];
-        let url: url::Url = format!("https://localhost:{port}/project").parse().unwrap();
+        let url: url::Url = public_url(addr, "project").parse().unwrap();
         config
             .init(Default::default())
             .unwrap()
@@ -2256,7 +2272,7 @@ async fn offline_withdrawal(change: Withdrawal) {
         .close()
         .await
         .unwrap();
-    viewer(node.live.public.port(), &signing)
+    viewer(node.live.public, &signing)
         .await
         .unwrap()
         .close()
@@ -2341,12 +2357,12 @@ async fn offline_withdrawal(change: Withdrawal) {
             );
         }
         Withdrawal::Key => {
-            let port = offline.live.public.port();
+            let addr = offline.live.public;
             assert!(
-                viewer(port, &signing).await.is_err(),
+                viewer(addr, &signing).await.is_err(),
                 "removed key still authorizes clients"
             );
-            viewer(port, &replacement)
+            viewer(addr, &replacement)
                 .await
                 .unwrap()
                 .close()
@@ -2580,11 +2596,6 @@ async fn sse_eof_reconnects_rfc9110_content_type_and_oversize_csr() {
 async fn suspend_safe_renewal_and_offline_startup_backoff() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            assert_eq!(
-                lan::Detector::interval(&lan::System),
-                Duration::from_secs(5)
-            );
-
             // 1. Offline startup waits at least initial backoff before first renewal /csr.
             let mut panel = Panel::new(Mesh::direct(), "server", false).await;
             panel.start(&[]).await.stop().await;
@@ -2603,20 +2614,10 @@ async fn suspend_safe_renewal_and_offline_startup_backoff() {
             panel.installed(&renewed).await;
             node.stop().await;
 
-            // 2. Suspend-safe renewal: with an explicit (non-wildcard) IP and a long
-            // monotonic sleep delay, a wall-clock renew_at that expires shortly after
-            // entering the sleep loop triggers renewal on the poll tick.
-            struct FastPoll;
-            impl lan::Detector for FastPoll {
-                fn detect(&self, family: IpAddr) -> Result<lan::Candidates> {
-                    lan::System.detect(family)
-                }
-                fn interval(&self) -> Duration {
-                    Duration::from_millis(25)
-                }
-            }
+            // 2. Suspend-safe renewal: with an explicit (non-wildcard) IP and no
+            // polling loop, a wall-clock renew_at in the past triggers immediate
+            // renewal, and a near-future wall-clock renew_at wakes at the deadline.
             let mut panel = Panel::new(Mesh::direct(), "suspend", false).await;
-            panel.detector = Arc::new(FastPoll);
             panel.start(&[]).await.stop().await;
             panel.attempted().await;
             panel.certificate().await;
@@ -2627,15 +2628,34 @@ async fn suspend_safe_renewal_and_offline_startup_backoff() {
             let overdue = Installed {
                 identity: cached,
                 ip: panel.addr.ip(),
-                delay: Duration::from_hours(1),
-                renew_at: kio::clock::Wall::now() + Duration::from_millis(60),
+                interface: None,
+                renew_at: kio::clock::Wall::UNIX_EPOCH,
             };
             let task = tokio::task::spawn_local(async move {
-                let _ = renew(&api_client, &state, rx, overdue).await;
+                let _ = renew(&api_client, &state, rx, None, overdue).await;
             });
             let renewed = panel.certificate().await;
             panel.installed(&renewed).await;
             task.abort();
+            let _ = task.await;
+
+            let api_client = Api::new(&panel.url, TOKEN.into()).unwrap();
+            let state = State::open(panel.path(""), panel.bind, panel.detector.clone()).unwrap();
+            let cached = state.cached().unwrap();
+            let (_tx, rx) = watch::channel(panel.snapshot["mesh_ca"].as_str().unwrap().to_owned());
+            let soon = Installed {
+                identity: cached,
+                ip: panel.addr.ip(),
+                interface: None,
+                renew_at: kio::clock::Wall::now().saturating_add(Duration::from_millis(50)),
+            };
+            let task = tokio::task::spawn_local(async move {
+                let _ = renew(&api_client, &state, rx, None, soon).await;
+            });
+            let renewed = panel.certificate().await;
+            panel.installed(&renewed).await;
+            task.abort();
+            let _ = task.await;
         })
         .await;
 }

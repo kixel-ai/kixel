@@ -64,6 +64,9 @@ rustix = { version = "1", features = ["process"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 kuic-sock = { git = "https://github.com/moq-dev/moq.git", branch = "main" }
 nix = { version = "0.32", features = ["net", "uio"] }
+rustix = { version = "1", features = ["net", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1", features = ["net"] }
 
 [target.'cfg(windows)'.dependencies]

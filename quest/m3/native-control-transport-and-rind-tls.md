@@ -74,8 +74,7 @@ Implementation guidance:
      (`401`/`403` never retried), `Snapshot::plan` + `Dials::apply` (retaining
      naturally expired leaf pins for live sessions while immediately dropping
      revoked leaves/issuers and withdrawn unexpired leaves), private LAN IP
-     selection (matching
-     [event-driven-lan-selection-and-renewal.md](/quest/m2/event-driven-lan-selection-and-renewal.md):
+     selection (matching `crates/kixel/src/control/lan.rs`:
      default-route selection, fallback local-bridge exclusion, strict startup,
      and sticky `(ip, interface)` renewal on later ambiguity), generation-drain
      lifecycle, and zero-cardinality `.kixel/node/<id>` report aggregation —
