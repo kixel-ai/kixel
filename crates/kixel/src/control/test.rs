@@ -470,6 +470,25 @@ impl Panel {
         self.connect_trusting(addr, self.path("ca.pem")).await
     }
 
+    /// The listener reloads its identity and roots from disk on a file watcher
+    /// that signals nobody, so dial until it presents `cert`.
+    async fn connect_renewed(&self, addr: SocketAddr, cert: &Value) -> moq_tokio::Connection {
+        timeout(WAIT, async {
+            loop {
+                if let Ok(connection) = self.connect(addr).await
+                    && let Some(live) = connection.live()
+                    && let Some(identity) = live.peer_identity
+                    && identity.fingerprint().unwrap() == cert["hash"].as_str().unwrap()
+                {
+                    return connection;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("listener never presented the renewed certificate")
+    }
+
     async fn connect_trusting(
         &self,
         addr: SocketAddr,
@@ -807,17 +826,7 @@ async fn renewal(revoke: Revoke) {
     assert_eq!(ids, dialing.links(1).await);
     serving.live.policy.assert_live_grant(expiry(&new_client));
     // Fresh handshakes use the reloaded listener and client identities.
-    let fresh = client.connect(server.addr).await.unwrap();
-    assert_eq!(
-        fresh
-            .live()
-            .unwrap()
-            .peer_identity
-            .unwrap()
-            .fingerprint()
-            .unwrap(),
-        new_server["hash"]
-    );
+    let fresh = client.connect_renewed(server.addr, &new_server).await;
     // A retired authority has no effect on an established connection.
     if matches!(
         revoke,
