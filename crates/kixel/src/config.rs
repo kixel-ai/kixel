@@ -385,7 +385,10 @@ impl Cli {
                 }
                 peer = peer
                     .with_import(publish.clone())
-                    .with_export(subscribe.clone());
+                    .with_export(crate::policy::peer_export(
+                        endpoint.root.as_deref().unwrap_or_default(),
+                        &subscribe,
+                    )?);
                 match pins {
                     Pins::Unpinned => relay.cluster.connect.push(peer),
                     Pins::Require(pins) => relay.cluster.connect.push(peer.with_fingerprints(pins)),

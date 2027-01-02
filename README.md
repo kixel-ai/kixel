@@ -61,6 +61,10 @@ relay and carry no broadcast name or session label. The node sends them only
 while someone is subscribed, and only if its uplink token may publish that
 path. Control mode therefore refuses `[stats]` and `cluster.tier` settings.
 
+The node strips explicit subscribe prefixes containing a `.kixel` segment
+from client JWTs and mTLS peer grants. A reserved root clears all subscriptions.
+Wildcard clients and mTLS peers can still read these reports.
+
 Keep `$XDG_STATE_HOME/kixel` (by default `~/.local/state/kixel`) on private,
 persistent storage. Each control URL has its own directory with the private
 key, certificate and last validated policy, including upstream credentials and

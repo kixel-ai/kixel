@@ -25,9 +25,9 @@ and [PR #58 comment](https://github.com/kixel-ai/kixel/pull/58#issuecomment-8300
 
 - **Split upstream-dependent wildcard client and mTLS peer `.kixel` subscribe
   isolation into its own `m1` quest waiting on `moq-dev/moq#15265` and keep it
-  `Required` by `release-v0-1-0.md`.** ✅ Unblocks everything in
-  `control-reliability-and-report-isolation.md` that needs no upstream change
-  while still preventing `v0.1.0` from shipping with readable node reports
+  `Required` by `release-v0-1-0.md`.** ✅ Unblocks the control-plane reliability
+  and local `.kixel` reservation work (already landed) that needs no upstream
+  change while still preventing `v0.1.0` from shipping with readable node reports
   (rejected: shipping `v0.1.0` without isolation; holding the entire control
   reliability quest on `moq#15265`; relying on `announced()` discovery hiding
   and `node_id` obscurity).
@@ -87,6 +87,8 @@ Implementation guidance:
      Assert every request is refused with `Unauthorized` while the upstream
      still receives live totals (updating the peer visibility assertions in
      `control/test/reports.rs:209,262`).
+   - Drain with a peer attached and verify its denied report request cannot
+     hold the relay open until the drain deadline.
    - Add an in-band JWT refresh test widening `subscribe: ["cam"]` ->
      `["cam", "mic"]` verifying the refresh succeeds in place without closing
      the session.

@@ -458,6 +458,44 @@ fn control_owns_collection_and_refuses_unpublishable_reports() {
 }
 
 #[tokio::test]
+async fn revoking_every_ca_withdraws_uplinks_until_trust_returns() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mesh = Mesh::new();
+            let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+            let (_cdn_panel, cdn) = upstream(&mesh, "cdn", &signing).await;
+            let mut edge = public(&mesh, "edge", &signing).await;
+            edge.snapshot["upstreams"] = json!([uplink(
+                &cdn,
+                "project",
+                &jwt(&signing, "edge", "project", ".kixel/node/edge")
+            )]);
+            let mut node = edge.start(&[]).await;
+            node.links(1).await;
+            edge.snapshot["revoked_certs"] = json!([fingerprint(&mesh.root)]);
+            edge.apply(&mut node).await;
+            assert!(fs::read(edge.path("ca.pem")).unwrap().is_empty());
+            assert!(node.live.roots.borrow().is_empty());
+            assert!(node.live.cluster.peers().snapshot().peers.is_empty());
+            assert!(
+                node.live
+                    .cluster
+                    .origin
+                    .consume()
+                    .request("project/.kixel/node/edge", None)
+                    .await
+                    .is_err()
+            );
+            edge.snapshot["revoked_certs"] = json!([]);
+            edge.apply(&mut node).await;
+            node.links(1).await;
+            node.stop().await;
+            cdn.stop().await;
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn report_mount_errors_are_non_fatal_and_recover_with_backoff() {
     tokio::task::LocalSet::new()
         .run_until(async {
@@ -467,10 +505,8 @@ async fn report_mount_errors_are_non_fatal_and_recover_with_backoff() {
             let (_cdn_panel, cdn) = upstream(&mesh, "cdn", &signing).await;
             let mut edge = public(&mesh, "edge", &signing).await;
             let mut node = edge.start(&[]).await;
-            // Occupy the exact report path before configuring the uplink so
-            // Reporter::replace fails with Duplicate. The node must stay alive
-            // and keep serving data-plane traffic.
-            let conflict = publish(&node, REPORT);
+            let mut mounts = node.live.reporter.fail_first_mount();
+            let mut upstream = Watch::new(&cdn.live.cluster.origin);
             let _cam = publish(&node, "project/cam");
             edge.snapshot["upstreams"] = json!([uplink(
                 &cdn,
@@ -481,28 +517,11 @@ async fn report_mount_errors_are_non_fatal_and_recover_with_backoff() {
             node.links(1).await;
             let client = jwt(&signing, "viewer", "", "unused");
             let viewer = view(&edge, &node, &client, "project/cam").await;
-            // Release the conflicting route; the reporter retries and serves totals.
-            drop(conflict);
-            let mut totals = timeout(WAIT, async {
-                loop {
-                    if let Ok(broadcast) = cdn
-                        .live
-                        .cluster
-                        .origin
-                        .consume()
-                        .request(REPORT, None)
-                        .await
-                        && let Ok(mut consumer) = moq_stats::Consumer::new(broadcast).totals()
-                        && let Ok(Ok(Some(_))) =
-                            timeout(Duration::from_millis(250), consumer.next()).await
-                    {
-                        return consumer;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-            })
-            .await
-            .expect("node report did not recover after conflict cleared");
+            let failed = timeout(WAIT, mounts.recv()).await.unwrap().unwrap();
+            let retried = timeout(WAIT, mounts.recv()).await.unwrap().unwrap();
+            assert!(retried - failed >= api::backoff(None));
+            upstream.until(&[REPORT]).await;
+            let mut totals = read(&cdn, REPORT).await;
             report(&mut totals, |f| f[""].sessions.subscribers == Some(1)).await;
             drop(viewer);
             node.stop().await;
@@ -764,6 +783,11 @@ async fn explicit_kixel_subscribe_grants_are_refused_on_real_nodes() {
             // subscribe-only connection is refused at admission, and a bidirectional peer
             // connects for publish only while subscribing to `node/edge` is denied.
             let mut peer_panel = Panel::new(mesh.clone(), "peer", false).await;
+            let edge_cert = edge.certificate().await;
+            let mut inbound = edge.peer(&edge_cert);
+            let unused = UdpSocket::bind((edge.addr.ip(), 0)).unwrap();
+            inbound["url"] = json!(format!("https://{}", unused.local_addr().unwrap()));
+            peer_panel.snapshot["peers"] = json!([inbound]);
             let peer_node = peer_panel.start(&[]).await;
             let peer_cert = peer_panel.certificate().await;
             let mut kixel_peer = peer_panel.peer(&peer_cert);
@@ -771,6 +795,10 @@ async fn explicit_kixel_subscribe_grants_are_refused_on_real_nodes() {
             edge.snapshot["peers"] = json!([kixel_peer]);
             let mut node = node;
             edge.apply(&mut node).await;
+            // The edge also dials the peer. Its local mount cannot export
+            // the report in that direction either.
+            node.links(2).await;
+            assert!(peer_node.live.cluster.origin.consume().request("node/edge", None).await.is_err());
             let mut peer_cfg = moq_tokio::connect::Config::default();
             peer_cfg.tls.root = vec![peer_panel.path("ca.pem")];
             peer_cfg.tls.cert = Some(peer_panel.path("leaf.pem"));
@@ -812,6 +840,9 @@ async fn explicit_kixel_subscribe_grants_are_refused_on_real_nodes() {
                 "mTLS peer with .kixel root must not subscribe to node/edge"
             );
             peer_conn.close().await.unwrap();
+            edge.snapshot["peers"] = json!([]);
+            edge.apply(&mut node).await;
+            node.links(1).await;
             peer_node.stop().await;
 
             node.stop().await;

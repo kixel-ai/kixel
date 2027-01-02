@@ -13,7 +13,7 @@ use engine::{
 fn main() -> u8 {
     let mut engine = new_engine(new_rules(Vec::new(), Vec::new(), false, None));
     if let Ok(cert) = certificate(b"00", Vec::new(), None) {
-        let _ = admit_peer(&mut engine, cert, false, false, Vec::new());
+        let _ = admit_peer(&mut engine, cert, false, false, Vec::new(), "");
     }
     let _ = replace_rules(
         &mut engine,

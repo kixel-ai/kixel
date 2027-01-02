@@ -408,7 +408,7 @@ async fn renew(
 async fn serve(
     api: &Api,
     state: &State,
-    mut node: NodeConfig,
+    node: NodeConfig,
     mut snapshot: Snapshot,
     mut plan: snapshot::Plan,
     mut feed: Feed,
@@ -421,19 +421,29 @@ async fn serve(
     let (roots, current) = watch::channel(plan.mesh_ca.clone().unwrap_or_default());
     let mut renewal = std::pin::pin!(renew(api, state, current, watcher, installed));
     // A generation owns its relay, admissions and dial handles. Rebuild only
-    // when the relay's construction-time tunnel switch changes.
+    // when the tunnel switch or availability of mesh trust changes.
     loop {
         if signals.pending() {
             return Ok(());
         }
         let enabled = snapshot.kixel;
-        node.relay.kixel.enabled = Some(enabled);
+        let mut config = node.relay.clone();
+        config.kixel.enabled = Some(enabled);
         let mut active_ca = plan.mesh_ca.clone();
-        if let Some(ca) = &active_ca {
-            state.write("ca.pem", ca.as_bytes())?;
+        state.write(
+            "ca.pem",
+            active_ca.as_deref().unwrap_or_default().as_bytes(),
+        )?;
+        if active_ca.is_none() {
+            // An empty file alone would leave the TLS watcher using its last
+            // valid roots. Serve public clients without mesh TLS or any dials.
+            config.cluster.listen = Default::default();
+            config.connect.tls.root.clear();
+            config.connect.tls.cert = None;
+            config.connect.tls.key = None;
         }
         let registry = report::registry();
-        let relay = moq_relay::Relay::builder(node.relay.clone())
+        let relay = moq_relay::Relay::builder(config)
             .with_stats(registry.clone())
             .load()
             .await?
@@ -458,7 +468,9 @@ async fn serve(
         let public = relay.quic_addr().unwrap();
         #[cfg(test)]
         let bound = proxies.bound.clone();
-        node.policy.replace(dials.apply(&cluster, plan)?);
+        let plan_now = plan.now;
+        node.policy
+            .replace_at(dials.apply(&cluster, plan).await?, plan_now);
         let running = crate::run_node(relay, node.policy.clone(), proxies);
         let mut running = std::pin::pin!(async {
             let mut running = std::pin::pin!(running);
@@ -480,24 +492,32 @@ async fn serve(
                 {
                     let _ = tx.send(test::Observed {
                         cluster: cluster.clone(),
+                        reporter: reporter.clone(),
+                        roots: roots.subscribe(),
                         trigger: trigger.clone(),
                         shutdown: shutdown.clone(),
                         public,
                         bound: bound.clone(),
                     });
                 }
-                let (incoming, next_plan) = feed.next(api, Phase::Running).await?;
+                // Poll renewal between snapshots. During a dial withdrawal the
+                // files can already reflect new roots while the watch still
+                // contains the previous ones. Never publish a CSR in that gap.
+                let (incoming, next_plan) = tokio::select! {
+                    result = &mut renewal => return result.map(|never| match never {}),
+                    event = feed.next(api, Phase::Running) => event?,
+                };
                 let next_ca = next_plan.mesh_ca.clone();
                 let next_roots = next_ca.clone().unwrap_or_default();
-                if rebuild.is_some() || incoming.kixel != enabled {
-                    state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
-                    if next_ca != active_ca {
-                        if let Some(ca) = &next_ca {
-                            state.write("ca.pem", ca.as_bytes())?;
-                        }
-                        active_ca = next_ca;
-                    }
-                    node.policy.replace(next_plan.draining_rules());
+                let trust_changed = next_ca.is_some() != active_ca.is_some();
+                state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
+                if next_ca != active_ca {
+                    state.write("ca.pem", next_roots.as_bytes())?;
+                    active_ca = next_ca;
+                }
+                if rebuild.is_some() || incoming.kixel != enabled || trust_changed {
+                    node.policy
+                        .replace_at(next_plan.draining_rules(), next_plan.now);
                     if rebuild.is_none() {
                         // The relay freezes its dial set at GOAWAY. Wait
                         // for mesh to process the dial withdrawals first.
@@ -519,15 +539,9 @@ async fn serve(
                     continue;
                 }
                 reporter.replace(&next_plan.reports);
-                let rules = dials.apply(&cluster, next_plan)?;
-                node.policy.replace(rules);
-                state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
-                if next_ca != active_ca {
-                    if let Some(ca) = &next_ca {
-                        state.write("ca.pem", ca.as_bytes())?;
-                    }
-                    active_ca = next_ca;
-                }
+                let next_now = next_plan.now;
+                let rules = dials.apply(&cluster, next_plan).await?;
+                node.policy.replace_at(rules, next_now);
                 // Notify renewal only after snapshot.json and ca.pem are durable
                 // on disk and dials.apply succeeded, so renewal cannot publish a
                 // new-CA leaf.pem ahead of the matching snapshot.json.
@@ -541,7 +555,6 @@ async fn serve(
             biased;
             () = signals.recv() => Some(Ok(())),
             result = &mut running => { result?; None },
-            result = &mut renewal => Some(result.map(|never| match never {})),
             result = updates => Some(result),
         };
         if let Some(result) = stop {

@@ -36,15 +36,15 @@ scan_kixel state (b ∷ rest) = (eqb b 47 && is_kixel state) || scan_kixel (step
 abbrev pub has_kixel : List ℕ → Bool
 has_kixel = scan_kixel Segment.Start
 
-abbrev pub RootHasKixel : Option (List ℕ) → Bool
-RootHasKixel None = false
-RootHasKixel (Some root) = has_kixel root
+abbrev pub RootHasKixel : Option (List ℕ) → List ℕ → Bool
+RootHasKixel None path = has_kixel path
+RootHasKixel (Some root) _ = has_kixel root
 
 abbrev pub NoKixelSubscribe : List (List ℕ) → Type 0
 NoKixelSubscribe = Each λ (path : List ℕ). has_kixel path ≡ false
 
-abbrev pub PeerSubscribeSafe : Grant → Type 0
-PeerSubscribeSafe g = NoKixelSubscribe g.subscribe × (RootHasKixel g.root ≡ true → g.subscribe ≡ [])
+abbrev pub PeerSubscribeSafe : List ℕ → Grant → Type 0
+PeerSubscribeSafe path g = NoKixelSubscribe g.subscribe × (RootHasKixel g.root path ≡ true → g.subscribe ≡ [])
 
 abbrev pub Disabled : Directions → Type 0
 Disabled d = (d.dial ≡ []) × (d.accept ≡ []) × (d.push ≡ []) × (d.listen ≡ [])

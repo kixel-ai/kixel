@@ -108,7 +108,7 @@ impl Link {
 }
 
 pub(super) struct Plan {
-    now: Wall,
+    pub now: Wall,
     rules: Rules,
     authorities: Arc<BTreeSet<String>>,
     /// Unrevoked CAs from `snapshot.mesh_ca` (empty/`None` if every CA in the
@@ -208,8 +208,13 @@ impl Snapshot {
             let url = url::Url::parse(peer.url())?;
             let url_root = url.path().trim_matches('/');
             upstream_root(&upstream.token, url_root)?;
-            reports.insert(report::path(&upstream.link.root, id)?);
-            dials.push((peer, None));
+            let path = report::path(&upstream.link.root, id)?;
+            // Uplinks share the mesh trust store. With no active roots, drop
+            // their registrations too, including any in-flight reconnect.
+            if mesh_ca.is_some() {
+                reports.insert(path);
+                dials.push((peer, None));
+            }
         }
         for local in &self.peers {
             ensure!(
@@ -217,7 +222,10 @@ impl Snapshot {
                 "invalid or repeated peer id"
             );
             let link = &local.link;
-            let target = link.peer(self.kixel, &mut urls)?.with_cost(LOCAL_COST);
+            let target = link
+                .peer(self.kixel, &mut urls)?
+                .with_cost(LOCAL_COST)
+                .with_export(crate::policy::peer_export(&link.root, &Prefixes::all())?);
             let url = url::Url::parse(&link.url)?;
             let ip = url
                 .host_str()
@@ -318,7 +326,7 @@ fn union_authorities(
 }
 
 impl Dials {
-    pub fn apply(&mut self, cluster: &Cluster, plan: Plan) -> Result<Rules> {
+    pub async fn apply(&mut self, cluster: &Cluster, plan: Plan) -> Result<Rules> {
         let live = cluster.peers().snapshot();
         let live: BTreeMap<_, _> = live
             .peers
@@ -337,30 +345,26 @@ impl Dials {
                 .unwrap_or_default()
                 .iter()
                 .map(|hash| {
-                    let authorities = old
-                        .as_ref()
-                        .filter(|entry| entry.id == id)
-                        .and_then(|entry| entry.allowed.get(hash))
-                        .map_or_else(
-                            || plan.authorities.clone(),
-                            |pin| union_authorities(&pin.authorities, &plan.authorities),
-                        );
+                    // A new connection starts with this snapshot alone. Only a
+                    // live connection can carry issuer history across snapshots.
                     (
                         hash.clone(),
                         Pin {
                             expires: rules.deadlines[hash],
-                            authorities,
+                            authorities: plan.authorities.clone(),
                         },
                     )
                 })
                 .collect();
             let mut sessions = BTreeMap::new();
+            let mut reauthenticate = false;
             if id.is_some()
                 && let Some(previous) = old.as_mut().filter(|entry| entry.id == id)
                 && let Some(peer) = live.get(key)
             {
                 let mut pins: BTreeSet<_> = allowed.keys().cloned().collect();
                 for connection in &peer.connections {
+                    // A relay leg keeps its ID across transport reconnects.
                     let owner = (connection.id, peer.reconnects);
                     let mut candidates = previous
                         .sessions
@@ -372,6 +376,12 @@ impl Dials {
                     // identity that could have authenticated the live session.
                     candidates.retain(|hash, pin| {
                         if let Some(current) = allowed.get(hash) {
+                            // A listed pin cannot be withdrawn by shrinking the
+                            // pin set. Require a new handshake under current roots.
+                            if !pin.authorities.is_disjoint(&rules.revoked) {
+                                reauthenticate = true;
+                                return false;
+                            }
                             pin.authorities =
                                 union_authorities(&pin.authorities, &current.authorities);
                             pin.expires = current.expires;
@@ -384,7 +394,24 @@ impl Dials {
                     pins.extend(candidates.keys().cloned());
                     sessions.insert(owner, candidates);
                 }
-                target = target.with_fingerprints(pins);
+                if reauthenticate {
+                    drop(old.take());
+                    sessions.clear();
+                    // The relay coalesces registrations for a URL. Observe the
+                    // withdrawal before restoring just the current pins.
+                    let mut peers = cluster.peers();
+                    while let Some(snapshot) = peers.changed().await {
+                        if !snapshot
+                            .peers
+                            .iter()
+                            .any(|p| p.url.trim_end_matches('/') == key)
+                        {
+                            break;
+                        }
+                    }
+                } else {
+                    target = target.with_fingerprints(pins);
+                }
             }
             // The newer handle supersedes its predecessor on this running
             // dial. Keep the old registration until its replacement exists.

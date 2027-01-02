@@ -20,6 +20,12 @@ grants are fixed and have no lease ID.
   root alias, dial or accept. It preserves both rates and expiry. An
   attachment must supply its own out-of-band token. With `kixel` off,
   both kinds of admission have empty dial, accept, push and listen.
+- Both `admit_client` (`NoKixelSubscribe`) and `admit_peer`
+  (`PeerSubscribeSafe`) strip subscribe prefixes containing a `.kixel`
+  path segment at any position and clear subscribe entirely when the
+  root or client request path contains a `.kixel` segment, while leaving
+  publish grants intact so uplink JWTs can still publish
+  `.kixel/node/<id>`.
 
 These guarantees start at the engine's rule sets, normalized certificate
 and decoded query fields. Tests cover construction of those inputs, token
