@@ -11,6 +11,7 @@ fn main() -> u8 {
     let _ = permits.acquire();
     permits.release();
     let _ = tcp::needs_zero_linger_rst(false, false);
+    let _ = tcp::supports_tcp(b"tcp");
     let _ = tcp::timeouts();
     let _ = tcp::accept_error(tcp::SocketError::Other, true);
     let mut sessions = udp::Sessions::new();
