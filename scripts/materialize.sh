@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Git exports GIT_DIR to a hook run from a linked worktree. Left set, the
+# git init below reinitializes that repository and marks it bare.
+git_env=$(git rev-parse --local-env-vars)
+# shellcheck disable=SC2086
+unset $git_env
+
 # snek list selects [rs] programs. A library used only by Rattle has no Rust.
 materialize() {
     local programs crate
