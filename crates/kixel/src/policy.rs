@@ -328,25 +328,42 @@ fn verify_refusal(error: moq_auth::Error) -> Error {
     if let moq_auth::Error::Refused(refusal) = error {
         return Error::Refused(refusal);
     }
-    let reason = match &error {
-        moq_auth::Error::TokenExpired => RefusalReason::Expired,
-        moq_auth::Error::Jwt(message) if message == "InvalidSignature" => RefusalReason::Forbidden,
+    let (reason, message) = match &error {
+        moq_auth::Error::TokenExpired => (RefusalReason::Expired, "client JWT is expired"),
+        moq_auth::Error::Jwt(message) if message == "InvalidSignature" => {
+            (RefusalReason::Forbidden, "client JWT signature is invalid")
+        }
         moq_auth::Error::Jwt(_)
         | moq_auth::Error::Base64(_)
         | moq_auth::Error::Json(_)
         | moq_auth::Error::Utf8(_)
         | moq_auth::Error::InvalidRoot(_)
         | moq_auth::Error::Prefix(_)
-        | moq_auth::Error::InvalidAlgorithm(_) => RefusalReason::Malformed,
-        moq_auth::Error::Key(_)
-        | moq_auth::Error::TokenNotYetValid
-        | moq_auth::Error::UselessToken
-        | moq_auth::Error::ScopeExceeded
-        | moq_auth::Error::RootMismatch(_)
-        | moq_auth::Error::NoAccess(_) => RefusalReason::Forbidden,
-        _ => RefusalReason::Refused,
+        | moq_auth::Error::InvalidAlgorithm(_) => {
+            (RefusalReason::Malformed, "client JWT is malformed")
+        }
+        moq_auth::Error::Key(_) => (
+            RefusalReason::Forbidden,
+            "client JWT signing key is not trusted",
+        ),
+        moq_auth::Error::TokenNotYetValid => {
+            (RefusalReason::Forbidden, "client JWT is not yet valid")
+        }
+        moq_auth::Error::UselessToken => (RefusalReason::Forbidden, "client JWT grants no scopes"),
+        moq_auth::Error::ScopeExceeded => (
+            RefusalReason::Forbidden,
+            "client JWT exceeds permitted scope",
+        ),
+        moq_auth::Error::RootMismatch(_) => {
+            (RefusalReason::Forbidden, "client JWT root does not match")
+        }
+        moq_auth::Error::NoAccess(_) => (
+            RefusalReason::Forbidden,
+            "client JWT does not permit this path",
+        ),
+        _ => (RefusalReason::Refused, "client JWT verification failed"),
     };
-    refused_with(reason, &error.to_string())
+    refused_with(reason, message)
 }
 
 fn policy_refusal(reason: Refusal) -> Error {
@@ -398,8 +415,8 @@ fn policy_refusal(reason: Refusal) -> Error {
     refused_with(code, message)
 }
 
-fn refused_with(reason: moq_auth::refusal::Reason, message: &str) -> Error {
-    tracing::warn!(%reason, %message, "admission refused");
+fn refused_with(reason: moq_auth::refusal::Reason, message: &'static str) -> Error {
+    tracing::warn!(%reason, ?message, "admission refused");
     let mut refusal = moq_auth::Refusal::default();
     refusal.reason = reason;
     Error::Refused(refusal)

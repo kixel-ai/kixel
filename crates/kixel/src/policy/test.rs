@@ -712,9 +712,74 @@ fn client_jwt_metadata_and_hidden_publish_exclusions_follow_contract() {
     let at_leaf = admit(&rooted, "/org/.kixel/node/edge");
     assert_eq!(at_leaf.publish.path, prefixes(&[""]));
     assert_eq!(at_leaf.publish.exclude_hidden, prefixes(&[""]));
+    let at_leaf_sub = admit(&rooted, "/org/.kixel/node/edge/sub");
+    assert_eq!(at_leaf_sub.publish.path, prefixes(&[""]));
+    assert_eq!(at_leaf_sub.publish.exclude_hidden, prefixes(&[""]));
     let at_org = admit(&rooted, "/org");
     assert_eq!(at_org.publish.path, prefixes(&[".kixel/node/edge"]));
     assert!(at_org.publish.exclude_hidden.is_empty());
+
+    // Dialing a hidden connect path beneath a non-hidden publish prefix must not
+    // bypass exclude_hidden, while explicit hidden prefixes stay allowed.
+    let admit_raw = |claims: &Claims, path: &str| {
+        let mut req = moq_auth::Request::new("client", Transport::Quic, path);
+        req.token = Some(Token::new(Token::OUT_OF_BAND, key.sign(claims).unwrap()));
+        policy.admit(&req)
+    };
+    let wildcard = Claims::default()
+        .with_root("org")
+        .with_publish(prefixes(&[""]));
+    for hidden_dial in [
+        "/org/.kixel/node/edge",
+        "/org/.kixel",
+        "/org/.stats/node",
+        "/org/a/.kixel/node/edge",
+        r"/org/a\\/.kixel",
+    ] {
+        assert!(
+            admit_raw(&wildcard, hidden_dial).is_err(),
+            "wildcard publish token must be refused when dialing {hidden_dial}"
+        );
+    }
+    // Escaped slash is inside a single non-hidden segment, not a hidden segment.
+    assert_eq!(
+        admit(&wildcard, r"/org/a\/.kixel").publish.path,
+        prefixes(&[""])
+    );
+
+    let cam_only = Claims::default()
+        .with_root("org")
+        .with_publish(prefixes(&["cam"]));
+    assert!(admit_raw(&cam_only, "/org/cam/.secret").is_err());
+    assert_eq!(
+        admit(&cam_only, "/org/cam/sub").publish.path,
+        prefixes(&[""])
+    );
+
+    assert!(admit_raw(&rooted, "/org/.kixel/node/edge/.secret").is_err());
+    assert_eq!(
+        admit(&explicit, "/org/.kixel/node/edge").publish.path,
+        prefixes(&[""])
+    );
+    assert_eq!(
+        admit(&explicit, "/org/.kixel").publish.path,
+        prefixes(&["node/edge"])
+    );
+    assert_eq!(
+        admit(&explicit, "/org/.kixel/node/edge/sub").publish.path,
+        prefixes(&[""])
+    );
+    assert!(admit_raw(&explicit, "/org/.kixel/node/edge/.secret").is_err());
+
+    // Wildcard publish + subscribe dialing /org/.stats/node keeps subscribe only, dropping publish.
+    let wild_both = Claims::default()
+        .with_root("org")
+        .with_publish(prefixes(&[""]))
+        .with_subscribe(prefixes(&[""]));
+    let stats_grant = admit(&wild_both, "/org/.stats/node");
+    assert!(stats_grant.publish.path.is_empty());
+    assert_eq!(stats_grant.subscribe.path, prefixes(&[""]));
+    assert!(admit_raw(&wild_both, "/org/.kixel/node/edge").is_err());
 
     // mTLS peers never set publish.exclude_hidden so cluster forwarding of .kixel works.
     let peer_grant = policy.admit(&tls_request(&leaf, &[])).unwrap().grant();
@@ -730,6 +795,8 @@ fn structured_admission_refusal_reasons_map_to_session_errors() {
     moq_tokio::crypto::install_default();
     let key = SigningKey::generate(Algorithm::EdDSA, None).unwrap();
     let other_key = SigningKey::generate(Algorithm::EdDSA, None).unwrap();
+    let unknown_kid_key =
+        SigningKey::generate(Algorithm::EdDSA, Some("unknown-kid".parse().unwrap())).unwrap();
     let leaf = "bb".repeat(32);
     let revoked_leaf = "cc".repeat(32);
     let policy = Policy::new(
@@ -812,6 +879,34 @@ fn structured_admission_refusal_reasons_map_to_session_errors() {
                     .with_publish(prefixes(&[""])),
             )
             .unwrap(),
+    ));
+    expect(
+        policy.admit(&req).unwrap_err(),
+        RefusalReason::Forbidden,
+        SessionError::Unauthorized,
+    );
+
+    req.token = Some(Token::new(
+        Token::OUT_OF_BAND,
+        unknown_kid_key
+            .sign(
+                &Claims::default()
+                    .with_root("org")
+                    .with_publish(prefixes(&[""])),
+            )
+            .unwrap(),
+    ));
+    expect(
+        policy.admit(&req).unwrap_err(),
+        RefusalReason::Forbidden,
+        SessionError::Unauthorized,
+    );
+
+    // Crafted unverified JWT header with embedded newline in kid maps to Forbidden cleanly.
+    // Header decodes to {"alg":"EdDSA","kid":"x\nfake"}.
+    req.token = Some(Token::new(
+        Token::OUT_OF_BAND,
+        b"eyJhbGciOiJFZERTQSIsImtpZCI6InhcbmZha2UifQ.e30.c2ln",
     ));
     expect(
         policy.admit(&req).unwrap_err(),

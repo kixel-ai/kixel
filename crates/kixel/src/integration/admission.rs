@@ -570,12 +570,6 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
         "removed subscribe scope sub-a must be refused"
     );
 
-    wait_for_tunnel_accept(
-        client.tunnels.as_ref().unwrap(),
-        server.tunnels.as_ref().unwrap(),
-        "svc-c",
-    )
-    .await;
     let _old_svc = server
         .tunnels
         .as_ref()
@@ -584,6 +578,12 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
             kixel_net::Path::new("svc-a").unwrap(),
         ))
         .unwrap();
+    wait_for_tunnel_accept(
+        client.tunnels.as_ref().unwrap(),
+        server.tunnels.as_ref().unwrap(),
+        "svc-c",
+    )
+    .await;
     assert!(
         client
             .tunnels
@@ -598,12 +598,6 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
         "removed dial scope svc-a must be refused"
     );
 
-    wait_for_tunnel_accept(
-        server.tunnels.as_ref().unwrap(),
-        client.tunnels.as_ref().unwrap(),
-        "acc-c",
-    )
-    .await;
     let _old_acc = client
         .tunnels
         .as_ref()
@@ -612,6 +606,12 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
             kixel_net::Path::new("acc-a").unwrap(),
         ))
         .unwrap();
+    wait_for_tunnel_accept(
+        server.tunnels.as_ref().unwrap(),
+        client.tunnels.as_ref().unwrap(),
+        "acc-c",
+    )
+    .await;
     assert!(
         server
             .tunnels
@@ -626,13 +626,6 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
         "removed accept scope acc-a must be refused"
     );
 
-    wait_for_push_deliver(
-        client.push.as_ref().unwrap(),
-        server.push.as_ref().unwrap(),
-        "push-c",
-        "push-c/1",
-    )
-    .await;
     let _old_push_listener = server
         .push
         .as_ref()
@@ -641,6 +634,13 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
             moq_net::Path::new("push-a").unwrap(),
         ))
         .unwrap();
+    wait_for_push_deliver(
+        client.push.as_ref().unwrap(),
+        server.push.as_ref().unwrap(),
+        "push-c",
+        "push-c/1",
+    )
+    .await;
     let push_src = moq_net::broadcast::Info::new()
         .produce()
         .create_track("video", moq_net::track::Info::default())
@@ -668,13 +668,6 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
         );
     }
 
-    wait_for_push_deliver(
-        server.push.as_ref().unwrap(),
-        client.push.as_ref().unwrap(),
-        "lst-c",
-        "lst-c/1",
-    )
-    .await;
     let _old_lst_listener = client
         .push
         .as_ref()
@@ -683,6 +676,13 @@ async fn live_accepted_peer_updates_all_scopes_in_place_and_enforces_revocations
             moq_net::Path::new("lst-a").unwrap(),
         ))
         .unwrap();
+    wait_for_push_deliver(
+        server.push.as_ref().unwrap(),
+        client.push.as_ref().unwrap(),
+        "lst-c",
+        "lst-c/1",
+    )
+    .await;
     let old_lst_res = server
         .push
         .as_ref()
@@ -1008,6 +1008,82 @@ async fn client_jwt_hidden_publish_exclusion_and_in_band_refresh_on_real_node() 
                 .await
                 .is_err(),
             "root-scoped token must still refuse hidden paths beneath its root"
+        );
+        conn.close().await.unwrap();
+    }
+
+    // 4b. Dialing hidden paths directly with wildcard, non-hidden, or root-scoped
+    // tokens must not bypass publish.exclude_hidden.
+    {
+        let wildcard = Claims::default()
+            .with_root("org")
+            .with_publish(prefixes(&[""]));
+        let cam_only = Claims::default()
+            .with_root("org")
+            .with_publish(prefixes(&["cam"]));
+        let rooted = Claims::default()
+            .with_root("org/.kixel/node/edge")
+            .with_publish(prefixes(&[""]));
+        for (claims, dial_path) in [
+            (&wildcard, "org/.kixel/node/edge"),
+            (&wildcard, "org/.kixel"),
+            (&wildcard, "org/.stats/node"),
+            (&cam_only, "org/cam/.secret"),
+            (&rooted, "org/.kixel/node/edge/.secret"),
+        ] {
+            let jwt = fixture.signing.sign(claims).unwrap();
+            let client = super::tenant_client(&fixture.mesh.root, &jwt);
+            let url: url::Url = format!("https://localhost:{}/{dial_path}", node.public.port())
+                .parse()
+                .unwrap();
+            expect_session_error(client, url, moq_net::SessionError::Unauthorized).await;
+        }
+
+        // Wildcard publish+subscribe dialing /org/.stats/node is refused for a publisher-only
+        // role, and when connected bidirectionally stays admitted for subscribe only and
+        // cannot publish onto org/.stats/node.
+        let wild_both = Claims::default()
+            .with_root("org")
+            .with_publish(prefixes(&[""]))
+            .with_subscribe(prefixes(&[""]));
+        let wild_both_jwt = fixture.signing.sign(&wild_both).unwrap();
+        let pub_only_origin = moq_tokio::origin::spawn();
+        let pub_only_client = super::tenant_client(&fixture.mesh.root, &wild_both_jwt)
+            .with_publisher(pub_only_origin.consume());
+        let stats_url: url::Url =
+            format!("https://localhost:{}/org/.stats/node", node.public.port())
+                .parse()
+                .unwrap();
+        expect_session_error(
+            pub_only_client,
+            stats_url.clone(),
+            moq_net::SessionError::Unauthorized,
+        )
+        .await;
+
+        let bidir_pub = moq_tokio::origin::spawn();
+        let bidir_sub = moq_tokio::origin::spawn();
+        let bidir_client = super::tenant_client(&fixture.mesh.root, &wild_both_jwt)
+            .with_publisher(bidir_pub.consume())
+            .with_subscriber(bidir_sub);
+        let conn = kio::clock::timeout(Duration::from_secs(10), bidir_client.connect(stats_url))
+            .await
+            .expect("bidir connect timeout")
+            .expect("bidir subscribe-only session must connect");
+        let _spoof = bidir_pub.route("", Default::default()).unwrap();
+        let round_trip = conn.auth().add(wild_both_jwt).expect("add same JWT");
+        kio::clock::timeout(Duration::from_secs(10), round_trip.answered())
+            .await
+            .expect("round-trip timeout")
+            .expect("same-token refresh on subscribe-only session must succeed");
+        assert!(
+            node.origin
+                .consume()
+                .with_hidden(true)
+                .request("org/.stats/node", None)
+                .await
+                .is_err(),
+            "wildcard publish+subscribe dialing /org/.stats/node must not publish org/.stats/node"
         );
         conn.close().await.unwrap();
     }
