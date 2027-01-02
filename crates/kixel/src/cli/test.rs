@@ -119,3 +119,15 @@ proptest! {
         prop_assert_eq!(Cli::parse(args).unwrap_err(), "unrecognized argument: --token");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn invalid_utf8_urls_are_not_quoted() {
+    use std::os::unix::ffi::OsStringExt;
+    for flag in ["--upstream", "--peer", "--control"] {
+        let mut arg = format!("{flag}=https://secret@relay/").into_bytes();
+        arg.push(0xff);
+        let error = Cli::parse([OsString::from_vec(arg)]).unwrap_err();
+        assert!(error.contains(flag) && !error.contains("secret"), "{error}");
+    }
+}

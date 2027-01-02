@@ -126,3 +126,81 @@ fn wildcard_and_mapped_dial_binds_need_explicit_permission() {
         assert!(error.contains("is not loopback"), "{error}");
     }
 }
+
+#[test]
+fn malformed_urls_and_missing_tokens_do_not_expose_credentials() {
+    let url = format!("https://user:{SECRET}@bad host/?jwt={SECRET}");
+    assert!(refuse(&["--", &url]).contains("unexpected positional argument"));
+    for flag in ["--peer", "--upstream"] {
+        let error = refuse(&[
+            "--listen-cert=cert",
+            "--listen-key=key",
+            "--mesh-ca=ca",
+            "--peer-cert=mesh",
+            "--peer-key=key",
+            flag,
+            &url,
+        ]);
+        assert!(error.contains("invalid peer URL"), "{error}");
+    }
+    let error = refuse(&[
+        "--listen-cert=cert",
+        "--listen-key=key",
+        &format!("--upstream=https://relay.example/?token={SECRET}"),
+    ]);
+    assert!(error.contains("needs token_file"), "{error}");
+}
+
+#[test]
+fn config_and_key_errors_do_not_quote_file_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("input");
+    for (flag, body, why) in [
+        (
+            "--config",
+            format!("# settings\npeer = ['https://relay/?jwt={SECRET}'"),
+            "at line 2",
+        ),
+        (
+            "--config",
+            format!("[kixel]\nenabled = '{SECRET}'"),
+            "invalid relay configuration at kixel.enabled",
+        ),
+        (
+            "--auth-key",
+            format!(r#"{{"kty":"oct","alg":"{SECRET}"}}"#),
+            "failed to load --auth-key",
+        ),
+    ] {
+        std::fs::write(&file, body).unwrap();
+        let error = refuse(&[flag, file.to_str().unwrap()]);
+        assert!(error.contains(why), "{error}");
+    }
+}
+
+#[test]
+fn invalid_upstream_tokens_do_not_disclose_claims() {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("token");
+    for (claims, why) in [
+        (format!(r#"{{"{SECRET}":true}}"#), "not a MoQ claims object"),
+        (format!(r#"{{"root":"{SECRET}/*"}}"#), "invalid token root"),
+        (
+            format!(r#"{{"root":"{SECRET}"}}"#),
+            "does not overlap URL root",
+        ),
+    ] {
+        let token = format!("header.{}.{SECRET}", URL_SAFE_NO_PAD.encode(claims));
+        std::fs::write(&file, token).unwrap();
+        let error = refuse(&[
+            "--listen-cert=cert",
+            "--listen-key=key",
+            "--upstream=https://relay.example/tenant",
+            "--token-file",
+            file.to_str().unwrap(),
+        ]);
+        assert!(error.contains(why), "{error}");
+    }
+}

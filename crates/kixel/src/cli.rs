@@ -168,6 +168,18 @@ impl Cli {
                     .map_or(token.as_ref(), |(name, _)| name);
                 return Err(format!("unrecognized argument: {name}"));
             }
+            // Neither a stray positional nor a conversion failure is safe to
+            // quote. Both can contain a URL with credentials, even before it
+            // reaches the URL parser.
+            Err(usage_rs::Error::UnexpectedArg { .. }) => {
+                return Err("unexpected positional argument".into());
+            }
+            Err(usage_rs::Error::InvalidValue(error)) => {
+                return Err(format!(
+                    "invalid value for --{}: {}",
+                    error.name, error.reason
+                ));
+            }
             Err(error) => {
                 let rendered = usage_rs::render_failure_plain(UsageCli::spec(), &refs, &error);
                 let trimmed = rendered.trim_end();

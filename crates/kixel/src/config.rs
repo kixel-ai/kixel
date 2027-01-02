@@ -241,6 +241,11 @@ impl Cli {
             .as_ref()
             .map(moq_auth::VerifyingKey::from_file)
             .transpose()
+            .map_err(|error| match error {
+                moq_auth::Error::Io(err) => anyhow::Error::new(err),
+                // Deserialization errors can quote the key file contents.
+                _ => anyhow::anyhow!("invalid verification key"),
+            })
             .context("failed to load --auth-key")?;
         let needs_kixel = limit_routing
             || !file.expose.is_empty()
@@ -333,7 +338,7 @@ impl Cli {
             let token = token_path.map(|path| read_token(path)).transpose()?;
             ensure!(
                 token.is_some(),
-                "upstream {url} needs token_file or KIXEL_TOKEN_FILE"
+                "upstream needs token_file or KIXEL_TOKEN_FILE"
             );
             let root_from_token = token.as_deref().map(token_root).transpose()?;
             let url_root = parsed.path().trim_matches('/').to_owned();
@@ -342,10 +347,10 @@ impl Cli {
             {
                 let token_root = token_root
                     .parse::<moq_auth::Prefix>()
-                    .with_context(|| format!("invalid token root {token_root:?}"))?;
+                    .map_err(|_| anyhow::anyhow!("invalid token root"))?;
                 ensure!(
                     token_root.overlaps(&url_root),
-                    "upstream token root {token_root} does not overlap URL root {url_root:?}"
+                    "upstream token root does not overlap URL root"
                 );
             }
             let local_root = endpoint.root.clone().unwrap_or(url_root);
@@ -407,7 +412,7 @@ impl Cli {
                 .or_else(|| url.clone())
                 .or_else(|| cert_hashes.iter().next().cloned())
                 .context("peer needs id or URL")?;
-            ensure!(peer_ids.insert(id.clone()), "duplicate peer id {id:?}");
+            ensure!(peer_ids.insert(id.clone()), "duplicate peer id");
             let publish = prefixes_or_all(&endpoint.publish)?;
             let subscribe = prefixes_or_all(&endpoint.subscribe)?;
             let push = prefixes_or_empty(&endpoint.push)?;
@@ -519,8 +524,19 @@ impl EndpointInput {
 pub(crate) fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)> {
     let body = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
-    let mut settings: FileSettings =
-        toml::from_str(&body).with_context(|| format!("failed to parse {}", path.display()))?;
+    // Report locations, not TOML source lines or values from serde errors.
+    // A malformed document can contain credentials even on an unrelated field.
+    let mut settings: FileSettings = toml::from_str(&body).map_err(|err: toml::de::Error| {
+        let location = err.span().map_or_else(String::new, |span| {
+            let line = body.as_bytes()[..span.start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1;
+            format!(" at line {line}")
+        });
+        anyhow::anyhow!("failed to parse {}{location}", path.display())
+    })?;
     let mut table = std::mem::take(&mut settings.relay);
     // The scalar `kixel = true` belongs to this wrapper. moq-relay also needs
     // the table form, for its client and peer limits.
@@ -581,7 +597,8 @@ pub(crate) fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)
         );
     }
     Ok((
-        table.try_into().context("invalid relay configuration")?,
+        serde_path_to_error::deserialize(table)
+            .map_err(|error| anyhow::anyhow!("invalid relay configuration at {}", error.path()))?,
         settings,
     ))
 }
@@ -614,9 +631,9 @@ pub(crate) fn token_root(token: &str) -> Result<String> {
         .context("upstream token has no JWT payload")?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
-        .context("upstream token payload is not base64url")?;
+        .map_err(|_| anyhow::anyhow!("upstream token payload is not base64url"))?;
     let claims: moq_auth::Claims = serde_json::from_slice(&bytes)
-        .context("upstream token payload is not a MoQ claims object")?;
+        .map_err(|_| anyhow::anyhow!("upstream token payload is not a MoQ claims object"))?;
     Ok(claims.root)
 }
 pub(crate) fn normalize_hash(hash: &str) -> Result<String> {
@@ -659,7 +676,7 @@ pub(crate) fn ensure_secure_url(value: &str) -> Result<()> {
 }
 
 fn secure_url(value: &str) -> Result<url::Url> {
-    let url = url::Url::parse(value).with_context(|| format!("invalid peer URL {value:?}"))?;
+    let url = url::Url::parse(value).context("invalid peer URL")?;
     ensure!(
         matches!(url.scheme(), "https" | "moqt" | "moql" | "wss" | "tls"),
         "peer URL must use TLS (https, moqt, moql, wss, or tls)"
