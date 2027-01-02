@@ -253,3 +253,167 @@ fn stalled_small_reads_pack_into_existing_slabs_without_amplification() {
     copier.ensure_slab(TCP_READ_CHUNK);
     assert_eq!(copier.slab.capacity(), TCP_READ_CHUNK);
 }
+
+#[tokio::test]
+async fn both_ready_directions_progress_with_one_io_per_poll() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::task::coop;
+
+    kio::clock::host_time();
+    let (switch, _timers) = stream::Switch::new(None, kio::clock::now());
+    let path = moq_net::Path::new("duplex").unwrap();
+    let acceptor = switch.accept(stream::Claim::new(path.clone())).unwrap();
+    let dial = stream::Dial::new(path);
+    let mut dialed = kio::wait(|w| switch.poll_dial(&dial, w)).await.unwrap();
+    let (mut reply, _request) = acceptor.accept().await.accept();
+    let recv = dialed.answer.accepted().await.unwrap();
+    assert_eq!(
+        reply.poll_write(&kio::Waiter::noop(), b"r"),
+        Poll::Ready(Ok(1))
+    );
+    reply.finish().unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let mut tcp = ProxyTcp::new(listener.accept().await.unwrap().0).unwrap();
+    client.write_all(b"q").await.unwrap();
+    client.shutdown().await.unwrap();
+    assert_eq!(tcp.stream.peek(&mut [0]).await.unwrap(), 1);
+    tcp.stream.writable().await.unwrap();
+
+    // Spawn so Tokio gives us a cooperative budget. Both the request and
+    // its FIN can spend the last unit before the reply gets a write.
+    tokio::spawn(async move {
+        {
+            let mut bridge = std::pin::pin!(bridge_tcp_tunnel_with(
+                &mut tcp,
+                TcpToTunnel::new(),
+                None,
+                dialed.send,
+                recv,
+            ));
+            for _ in 0..2 {
+                tokio::task::yield_now().await;
+                std::future::poll_fn(|cx| {
+                    loop {
+                        let Poll::Ready(permit) = coop::poll_proceed(cx) else {
+                            panic!("expected a fresh budget")
+                        };
+                        if !coop::has_budget_remaining() {
+                            break; // Dropping this permit restores exactly one unit.
+                        }
+                        permit.made_progress();
+                    }
+                    assert!(bridge.as_mut().poll(cx).is_pending());
+                    Poll::Ready(())
+                })
+                .await;
+            }
+        }
+        assert!(tcp.tunnel_eof, "busy TCP input starved the ready reply");
+    })
+    .await
+    .unwrap();
+}
+
+#[test]
+fn proxy_budget_counts_live_fds_listeners_and_pending_accepts() {
+    let mut config = ProxyConfig::default();
+    let path = moq_net::Path::new("test").unwrap();
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let budget = |config: &ProxyConfig, nofile, open| {
+        config.fd_budget(Some(nofile), open).map(|b| b.limit())
+    };
+    assert_eq!(budget(&config, 64, 10).unwrap(), 0);
+    config.dial.push(DialMapping {
+        protocol: ProxyProtocol::Udp,
+        bind,
+        path: path.clone(),
+    });
+    assert_eq!(budget(&config, 75, 10).unwrap(), 0);
+    config.dial.push(DialMapping {
+        protocol: ProxyProtocol::Tcp,
+        bind,
+        path: path.clone(),
+    });
+    // Ten open, two listeners, one racing accept, 64 spare and one worker.
+    assert_eq!(budget(&config, 78, 10).unwrap(), 1);
+    let error = budget(&config, 77, 10).unwrap_err().to_string();
+    assert!(
+        error.contains("RLIMIT_NOFILE=77") && error.contains("need at least 78"),
+        "{error}"
+    );
+    assert_eq!(budget(&config, 4096, 384).unwrap(), 4096 - 384 - 3 - 256);
+    config.dial.clear();
+    config.expose.push(ExposeMapping {
+        protocol: ProxyProtocol::Tcp,
+        path,
+        target: bind.to_string(),
+    });
+    assert!(budget(&config, 64, 0).is_err());
+    assert_eq!(budget(&config, 65, 0).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn both_tunnel_halves_wake_the_same_bridge_after_a_speculative_read() {
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    kio::clock::host_time();
+    let (switch, _timers) = stream::Switch::new(None, kio::clock::now());
+    let path = moq_net::Path::new("wake").unwrap();
+    let acceptor = switch.accept(stream::Claim::new(path.clone())).unwrap();
+    let dial = stream::Dial::new(path);
+    let mut dialed = kio::wait(|w| switch.poll_dial(&dial, w)).await.unwrap();
+    let (mut reply, mut request) = acceptor.accept().await.accept();
+    let mut recv = dialed.answer.accepted().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let mut tcp = listener.accept().await.unwrap().0;
+    tcp.writable().await.unwrap();
+
+    // A full request pipe parks the writer. One reply byte forces a
+    // speculative read, a TCP write and then a blocking tunnel read.
+    let noop = kio::Waiter::noop();
+    let size = stream::Limits::default().buffer;
+    assert_eq!(
+        dialed.send.poll_write(&noop, &vec![0; size]),
+        Poll::Ready(Ok(size))
+    );
+    assert_eq!(reply.poll_write(&noop, b"a"), Poll::Ready(Ok(1)));
+    let wakes = Arc::new(Wakes::default());
+    let waker = wakes.clone().into();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut waiter = None;
+    let mut input = TcpToTunnel::new();
+    input.pending = Bytes::from_static(b"q");
+    let mut output = TunnelToTcp::new();
+    assert!(
+        input
+            .poll_pump(&mut cx, &tcp, &mut dialed.send, &mut waiter, &mut None)
+            .is_pending()
+    );
+    assert!(
+        output
+            .poll_pump(&mut cx, &mut tcp, &mut recv, &mut waiter, &noop)
+            .is_pending()
+    );
+    assert_eq!(output.end, 0);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    assert_eq!(reply.poll_write(&noop, b"b"), Poll::Ready(Ok(1)));
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert!(matches!(
+        request.get_mut().poll_read_chunk(&noop, 1),
+        Poll::Ready(Ok(Some(_)))
+    ));
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+}

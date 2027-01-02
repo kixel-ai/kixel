@@ -54,7 +54,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// Tight `RLIMIT_NOFILE` applied to the child `kixel` process only.
 /// On Linux we run 24 dedicated QUIC workers (~72 FDs for worker sockets +
 /// epoll/eventfd on top of baseline runtime/control FDs, exceeding the flat
-/// 64-FD reserve) so `FdBudget::from_live_process` must account for live open
+/// 64-FD reserve) so `spawn_proxies` must account for live open
 /// descriptors to prevent EMFILE under saturation.
 #[cfg(target_os = "linux")]
 const CHILD_NOFILE: usize = 256;
@@ -110,6 +110,45 @@ fn state_dir_for(xdg_state: &std::path::Path, url: &str) -> PathBuf {
     let sha = moq_crypto::provider::Sha256::new(&moq_tokio::crypto::provider()).expect("sha256");
     let name = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha.hash(url.as_bytes()));
     xdg_state.join("kixel").join(name)
+}
+
+#[test]
+fn zero_proxy_headroom_fails_before_binding_listeners() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("node.toml");
+    fs::write(
+        &config,
+        r#"
+        [runtime]
+        workers = "shared"
+        [listen.tls]
+        generate = ["localhost"]
+    "#,
+    )
+    .unwrap();
+    // A busy port makes an accidental attempt to bind fail deterministically.
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            r#"ulimit -Sn 68 && ulimit -Hn 68 && exec "$@""#,
+            "_",
+            env!("CARGO_BIN_EXE_kixel"),
+            "--config",
+            config.to_str().unwrap(),
+            "--listen",
+            "127.0.0.1:0",
+            "--dial",
+            &format!("{}=svc/dial", busy.local_addr().unwrap()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("RLIMIT_NOFILE=68") && error.contains("need at least"),
+        "{error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -469,7 +508,7 @@ async fn tcp_proxy_survives_tight_nofile_saturation_for_expose_dial_control_and_
         held_expose.len()
     );
 
-    // 6. Saturate `--expose` far beyond headroom (and beyond CHILD_NOFILE = 80 if unguarded):
+    // 6. Saturate `--expose` far beyond headroom:
     //    every excess tunnel MUST be refused with `NO_CAPACITY`.
     for i in 0..24 {
         let dial = stream::Dial::new(KixelPath::new("svc/expose").unwrap()).with_protocol("tcp");

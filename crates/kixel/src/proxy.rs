@@ -143,20 +143,23 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
-fn process_open_fds() -> usize {
+fn process_open_fds() -> Result<usize> {
     #[cfg(target_os = "linux")]
     let path = "/proc/self/fd";
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
     let path = "/dev/fd";
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))]
     {
-        std::fs::read_dir(path)
-            .map(|entries| entries.count().saturating_sub(1))
-            .unwrap_or(0)
+        // Ignore the descriptor held by read_dir itself. A failed count
+        // cannot safely be treated as an empty process.
+        let entries = std::fs::read_dir(path)
+            .and_then(|mut entries| entries.try_fold(0usize, |n, entry| entry.map(|_| n + 1)))
+            .with_context(|| format!("count open process descriptors via {path}"))?;
+        Ok(entries.saturating_sub(1))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
     {
-        0
+        Ok(0)
     }
 }
 
@@ -169,32 +172,6 @@ impl FdBudget {
             release_epoch: AtomicU64::new(0),
             released: Notify::new(),
         })
-    }
-
-    pub(crate) fn from_process(listeners: usize, dial_tcp_listeners: usize) -> Arc<Self> {
-        let limit = match process_nofile_limit() {
-            Some(nofile) => kixel_proxy::fd_headroom(nofile, listeners, dial_tcp_listeners),
-            None => usize::MAX,
-        };
-        Self::new(limit)
-    }
-
-    /// Derive proxy headroom for a real `kixel` node, subtracting the relay's
-    /// live open descriptors (e.g. per-core QUIC worker sockets/epolls) plus a
-    /// 64-FD safety margin on top of the proven `fd_headroom` reservation.
-    pub(crate) fn from_live_process(listeners: usize, dial_tcp_listeners: usize) -> Arc<Self> {
-        const MIN_FREE_FDS: usize = 64;
-        let limit = match process_nofile_limit() {
-            Some(nofile) => {
-                let proven = kixel_proxy::fd_headroom(nofile, listeners, dial_tcp_listeners);
-                let live_reserved = process_open_fds()
-                    .saturating_add(MIN_FREE_FDS)
-                    .saturating_add(dial_tcp_listeners);
-                proven.min(nofile.saturating_sub(live_reserved))
-            }
-            None => usize::MAX,
-        };
-        Self::new(limit)
     }
 
     #[cfg(test)]
@@ -494,6 +471,8 @@ impl TunnelToTcp {
                         .get_mut()
                         .poll_read_chunk(refresh_waiter(waiter, cx), usize::MAX)
                 } else {
+                    // Speculative batching only. A blocked write parks on
+                    // TCP. Draining the batch loops back with the live waiter.
                     tunnel.get_mut().poll_read_chunk(noop, usize::MAX)
                 };
                 match poll {
@@ -609,15 +588,15 @@ impl Drop for ProxyTcp {
 }
 
 pub(crate) async fn bridge_tcp_tunnel(
-    tcp: ProxyTcp,
+    mut tcp: ProxyTcp,
     send: kixel_net::stream::SendStream,
     recv: kixel_net::stream::RecvStream,
 ) {
-    bridge_tcp_tunnel_with(tcp, TcpToTunnel::new(), None, send, recv).await;
+    bridge_tcp_tunnel_with(&mut tcp, TcpToTunnel::new(), None, send, recv).await;
 }
 
 async fn bridge_tcp_tunnel_with(
-    mut tcp: ProxyTcp,
+    tcp: &mut ProxyTcp,
     mut copier: TcpToTunnel,
     mut waiter: Option<kio::Waiter>,
     mut send: kixel_net::stream::SendStream,
@@ -626,19 +605,25 @@ async fn bridge_tcp_tunnel_with(
     let mut out = TunnelToTcp::new();
     let noop = kio::Waiter::noop();
     let mut no_budget = None;
+    let mut tcp_first = true;
     let result = std::future::poll_fn(|cx| {
-        if !tcp.tcp_eof {
-            match copier.poll_pump(cx, &tcp.stream, &mut send, &mut waiter, &mut no_budget) {
-                Poll::Ready(Ok(())) => tcp.tcp_eof = true,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into_anyhow())),
-                Poll::Pending => {}
-            }
-        }
-        if !tcp.tunnel_eof {
-            match out.poll_pump(cx, &mut tcp.stream, &mut recv, &mut waiter, &noop) {
-                Poll::Ready(Ok(())) => tcp.tunnel_eof = true,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => {}
+        // Either pump can spend the entire Tokio I/O budget. Alternate
+        // which half goes first on each poll, as try_join! does.
+        let order = [tcp_first, !tcp_first];
+        tcp_first = !tcp_first;
+        for read_tcp in order {
+            if read_tcp && !tcp.tcp_eof {
+                match copier.poll_pump(cx, &tcp.stream, &mut send, &mut waiter, &mut no_budget) {
+                    Poll::Ready(Ok(())) => tcp.tcp_eof = true,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into_anyhow())),
+                    Poll::Pending => {}
+                }
+            } else if !read_tcp && !tcp.tunnel_eof {
+                match out.poll_pump(cx, &mut tcp.stream, &mut recv, &mut waiter, &noop) {
+                    Poll::Ready(Ok(())) => tcp.tunnel_eof = true,
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => {}
+                }
             }
         }
         if tcp.tcp_eof && tcp.tunnel_eof {
@@ -761,7 +746,7 @@ fn resource_exhausted(error: &io::Error) -> bool {
 }
 
 async fn dial_tcp(
-    tcp: ProxyTcp,
+    mut tcp: ProxyTcp,
     tunnels: moq_relay::kixel::Tunnels,
     path: moq_net::Path,
     early_budget: usize,
@@ -829,7 +814,7 @@ async fn dial_tcp(
         tracing::debug!(%error, "TCP proxy stopped");
         return;
     }
-    bridge_tcp_tunnel_with(tcp, copier, waiter, send, recv).await;
+    bridge_tcp_tunnel_with(&mut tcp, copier, waiter, send, recv).await;
 }
 
 async fn run_dial(
@@ -930,8 +915,12 @@ pub(crate) async fn spawn_proxies(
     proxy: &ProxyConfig,
     relay: &moq_relay::Relay,
 ) -> Result<Proxies> {
-    let (listeners, dial_tcp_listeners) = proxy.listener_counts();
-    let budget = FdBudget::from_live_process(listeners, dial_tcp_listeners);
+    if proxy.expose.is_empty() && proxy.dial.is_empty() {
+        return Ok(Proxies::default());
+    }
+    // Each control generation calls this after loading its own relay. Its
+    // cluster QUIC dials reuse the already bound listener sockets.
+    let budget = proxy.fd_budget(process_nofile_limit(), process_open_fds()?)?;
     proxy
         .spawn_with_budget(
             relay.cluster(),
@@ -943,26 +932,43 @@ pub(crate) async fn spawn_proxies(
 }
 
 impl ProxyConfig {
-    fn listener_counts(&self) -> (usize, usize) {
-        let listeners = self.dial.len();
-        let dial_tcp_listeners = self
+    fn fd_budget(&self, nofile: Option<usize>, open: usize) -> Result<Arc<FdBudget>> {
+        let Some(nofile) = nofile else {
+            return Ok(FdBudget::new(usize::MAX));
+        };
+        // Listeners are bound after this count. Each TCP listener may also
+        // hold one accepted connection while racing for the last worker slot.
+        let fixed = open.saturating_add(self.dial.len());
+        let accepting = self
             .dial
             .iter()
-            .filter(|mapping| mapping.protocol == ProxyProtocol::Tcp)
+            .filter(|m| m.protocol == ProxyProtocol::Tcp)
             .count();
-        (listeners, dial_tcp_listeners)
+        let limit = kixel_proxy::fd_headroom(nofile, fixed, accepting);
+        // UDP dial flows share their listener and need no worker socket.
+        if limit == 0 && (accepting > 0 || !self.expose.is_empty()) {
+            let needed = kixel_proxy::reserved_fds(nofile, fixed, accepting).saturating_add(1);
+            anyhow::bail!(
+                "RLIMIT_NOFILE={nofile} leaves no proxy worker descriptors, need at least {needed} \
+                 for {open} open descriptors, {} listeners, {accepting} pending accepts, \
+                 the relay/control reserve and one worker",
+                self.dial.len()
+            );
+        }
+        Ok(FdBudget::new(limit))
     }
 
     /// Start both sides on an embedded relay and report the actual dial addresses.
     /// `config` is the tunnel configuration the cluster was built with.
+    /// The host must account for its other descriptors within the process
+    /// reserve. Only the standalone node counts live relay descriptors.
     pub async fn spawn(
         &self,
         cluster: &moq_relay::cluster::Cluster,
         config: &moq_relay::kixel::Config,
         shutdown: &shutdown::Observer,
     ) -> Result<Proxies> {
-        let (listeners, dial_tcp_listeners) = self.listener_counts();
-        let budget = FdBudget::from_process(listeners, dial_tcp_listeners);
+        let budget = self.fd_budget(process_nofile_limit(), 0)?;
         self.spawn_with_budget(cluster, config, shutdown, budget)
             .await
     }
