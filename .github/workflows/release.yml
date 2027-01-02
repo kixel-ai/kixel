@@ -51,9 +51,7 @@ jobs:
       - name: Check binary version against release tag
         run: |
           binary="target/${{ matrix.target }}/release/kixel"
-          version="${RELEASE_TAG#v}"
-          version="${version%%-*}"
-          test "$("$binary" --version)" = "kixel ${version}"
+          test "$("$binary" --version)" = "kixel ${RELEASE_TAG#v}"
       - name: Package binary
         run: |
           mkdir -p package
@@ -85,6 +83,22 @@ jobs:
           pattern: kixel-*
           merge-multiple: true
           path: dist
+      - name: Verify all target archives are present
+        run: |
+          shopt -s dotglob nullglob
+          archives=(dist/*.tar.gz)
+          targets=(linux-aarch64 linux-x86_64 macos-aarch64)
+          test "${#archives[@]}" -eq "${#targets[@]}" || {
+            echo "unexpected release archive count: ${#archives[@]}" >&2
+            exit 1
+          }
+          for target in "${targets[@]}"; do
+            path="dist/kixel-${RELEASE_TAG}-${target}.tar.gz"
+            [[ -f "$path" && -s "$path" && ! -L "$path" ]] || {
+              echo "missing, empty or invalid release archive: $path" >&2
+              exit 1
+            }
+          done
       - name: Generate and sign release checksums
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
@@ -104,44 +118,74 @@ jobs:
           mkdir -p image/amd64 image/arm64
           tar -xzf "dist/kixel-${RELEASE_TAG}-linux-x86_64.tar.gz" -C image/amd64
           tar -xzf "dist/kixel-${RELEASE_TAG}-linux-aarch64.tar.gz" -C image/arm64
-          version="${RELEASE_TAG#v}"
-          version="${version%%-*}"
-          test "$(image/amd64/kixel --version)" = "kixel ${version}"
-          cat > Dockerfile <<'EOF'
+          test "$(image/amd64/kixel --version)" = "kixel ${RELEASE_TAG#v}"
+          cat > image/Dockerfile <<'EOF'
           FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
           ARG TARGETARCH
-          COPY image/${TARGETARCH}/kixel /kixel
+          COPY ${TARGETARCH}/kixel /kixel
+          COPY ${TARGETARCH}/LICENSE-MIT ${TARGETARCH}/LICENSE-APACHE /usr/share/licenses/kixel/
           ENTRYPOINT ["/kixel"]
           EOF
       - uses: docker/setup-buildx-action@e468171a9de216ec08956ac3ada2f0791b6bd435 # v3.11.1
+      - name: Smoke-test OCI image
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --file image/Dockerfile \
+            --tag "kixel-smoke:${RELEASE_TAG}" \
+            --load image
+          test "$(docker run --rm --platform linux/amd64 "kixel-smoke:${RELEASE_TAG}" --version)" = "kixel ${RELEASE_TAG#v}"
+      - name: Prepare draft GitHub release
+        id: draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Reuse only this run's draft. Never delete a release or overwrite
+          # assets on a published release or a maintainer's draft.
+          title="kixel ${RELEASE_TAG} (Actions run ${GITHUB_RUN_ID})"
+          matching_releases() {
+            gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases" |
+              jq -c --arg tag "$RELEASE_TAG" '[.[][] | select(.tag_name == $tag)]'
+          }
+          matches=$(matching_releases)
+          if [[ "$matches" == '[]' ]]; then
+            options=(--draft --verify-tag --title "$title" --generate-notes)
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              options+=(--prerelease)
+            fi
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${options[@]}"
+            matches=$(matching_releases)
+          fi
+          release_id=$(jq -er --arg title "$title" '
+            if length == 1 and .[0].draft and .[0].name == $title
+                and .[0].author.login == "github-actions[bot]"
+            then .[0].id
+            else error("expected one unpublished draft owned by this workflow run")
+            end' <<<"$matches")
+          gh release upload "$RELEASE_TAG" dist/*.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig \
+            --repo "$GITHUB_REPOSITORY" --clobber
+          printf 'release_id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
       - uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build and publish OCI image
+      - name: Publish OCI image
         run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --tag "kixel-smoke:${RELEASE_TAG}" \
-            --load .
-          version="${RELEASE_TAG#v}"
-          version="${version%%-*}"
-          test "$(docker run --rm --platform linux/amd64 "kixel-smoke:${RELEASE_TAG}" --version)" = "kixel ${version}"
           tags=(--tag "ghcr.io/kixel-ai/kixel:${RELEASE_TAG}")
           if [[ "${RELEASE_TAG}" != *-* ]]; then
             tags+=(--tag ghcr.io/kixel-ai/kixel:latest)
           fi
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
+            --file image/Dockerfile \
             "${tags[@]}" \
-            --push .
-      - name: Create GitHub release
+            --push image
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.draft.outputs.release_id }}
         run: |
-          options=()
-          if [[ "${RELEASE_TAG}" == *-* ]]; then
-            options+=(--prerelease)
-          fi
-          gh release create "${RELEASE_TAG}" dist/*.tar.gz dist/SHA256SUMS dist/SHA256SUMS.sig --repo "$GITHUB_REPOSITORY" --generate-notes "${options[@]}"
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false -f name="$RELEASE_TAG" >/dev/null
