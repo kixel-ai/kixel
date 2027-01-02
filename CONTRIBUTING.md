@@ -13,9 +13,9 @@ CI; `v*` tag pushes trigger `release.yml`). When changing `Cargo.lock`,
 `flake.nix`, `flake.lock`, or `nix/`, also run `nix build .#kixel --no-link`
 (and `nix flake check` on Linux) locally before pushing.
 
-Enable the pre-push hook once per clone so every push runs `just ci` (it enters
-`nix develop` automatically unless `snek`, `just` and a `cargo` with rustfmt and Clippy
-are on `PATH`):
+Enable the pre-push hook once per clone so every push runs `just ci`. It uses
+`nix develop` when available. Without Nix, put the same revision of `snek`,
+`just` and a `cargo` with rustfmt and Clippy on `PATH`.
 
 ```sh
 git config core.hooksPath .githooks

@@ -1,103 +1,13 @@
-//! Certificate fingerprints and the address ranges allowed for LAN peering.
+//! The same core as the library, rooted at a program for mir2rs.
 
 #![never_panics]
 #![total]
 
-/// RFC 1918 and shared address space (RFC 6598), independent of the low 16 bits.
-pub fn is_private_ipv4(a: u8, b: u8) -> bool
-    ensures {
-        result ≡ true ↔ (a ≡ 10 ⊎ (a ≡ 172 × 16 ≤ b × b < 32)
-            ⊎ (a ≡ 192 × b ≡ 168) ⊎ (a ≡ 100 × 64 ≤ b × b < 128))
-    }
-{
-    a == 10
-        || (a == 172 && b >= 16 && b < 32)
-        || (a == 192 && b == 168)
-        || (a == 100 && b >= 64 && b < 128)
-}
+pub mod fingerprint;
+pub mod lan;
 
-/// Only fc00::/7. IPv4-mapped addresses stay IPv6.
-pub fn is_private_ipv6(first: u8) -> bool
-    ensures { result ≡ true ↔ (first ≡ 252 ⊎ first ≡ 253) }
-{
-    first == 0xfc || first == 0xfd
-}
-
-#[derive(Clone, Copy)]
-pub enum HashError {
-    Separators,
-    Digest,
-}
-
-fn unprefixed(input: &[u8]) -> &[u8] {
-    if input.len() >= 7
-        && (input[0] == b's' || input[0] == b'S')
-        && (input[1] == b'h' || input[1] == b'H')
-        && (input[2] == b'a' || input[2] == b'A')
-        && input[3] == b'2'
-        && input[4] == b'5'
-        && input[5] == b'6'
-        && input[6] == b':'
-    {
-        &input[7..]
-    } else {
-        input
-    }
-}
-
-// Check grouping before digits so malformed separators keep their own diagnostic.
-fn separators(bytes: &[u8]) -> bool {
-    let mut grouped = false;
-    let mut width = 0;
-    for &byte in bytes {
-        if byte == b':' {
-            if width != 2 {
-                return false;
-            }
-            grouped = true;
-            width = 0;
-        } else if width < 3 {
-            width += 1;
-        }
-    }
-    !grouped || width == 2 || width == 0
-}
-
-fn lower(byte: u8) -> Result<u8, HashError>
-    ensures { elim result [ Ok n ↦ specs.Digit n | Err _ ↦ ⊤ ] }
-{
-    if byte >= b'A' && byte <= b'F' {
-        Ok(byte + 32)
-    } else if (byte >= b'a' && byte <= b'f') || (byte >= b'0' && byte <= b'9') {
-        Ok(byte)
-    } else {
-        Err(HashError::Digest)
-    }
-}
-
-/// Takes the bytes after the host has trimmed Unicode whitespace.
-pub fn normalize_hash(input: &[u8]) -> Result<Vec<u8>, HashError>
-    ensures { elim result [ Ok bytes ↦ (length bytes ≡ 64) × specs.Hex bytes | Err _ ↦ ⊤ ] }
-{
-    let bytes = unprefixed(input);
-    if !separators(bytes) {
-        return Err(HashError::Separators);
-    }
-    let mut out = Vec::with_capacity(64);
-    'digits: for &byte in bytes {
-        if byte != b':' {
-            if out.len() == 64 {
-                return Err(HashError::Digest);
-            }
-            out.push(lower(byte)?);
-        }
-    }
-    if out.len() == 64 {
-        Ok(out)
-    } else {
-        Err(HashError::Digest)
-    }
-}
+use fingerprint::normalize_hash;
+use lan::{is_private_ipv4, is_private_ipv6};
 
 // Rattle retains the MIR reachable from the program entry point.
 fn main() -> u8 {

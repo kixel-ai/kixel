@@ -11,11 +11,14 @@ rattle: prove
     snek fetch
     ./scripts/materialize.sh --check
 
-prove:
+toolchain:
+    snek toolchain
+
+prove: toolchain
     snek prove --check
 
 # Refresh all translated crates, including dependants of changed libraries.
-mir:
+mir: toolchain
     snek prove --write
     ./scripts/materialize.sh
     bws exec -e SNEK_R2_ENDPOINT -e SNEK_R2_BUCKET -e SNEK_R2_ACCESS_KEY_ID -e SNEK_R2_SECRET_ACCESS_KEY -- snek upload

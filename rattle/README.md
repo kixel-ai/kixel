@@ -11,13 +11,15 @@ or ARM64 macOS. The first run downloads the pinned toolchain.
 From the repository root, run these inside `nix develop`.
 
 ```sh
+snek toolchain
 snek fmt kixel_hash
 just mir
 just rattle
 just ci
 ```
 
-`just mir` runs `snek prove --write` for the workspace, then
+Both `just mir` and `just prove` run `snek toolchain` to fetch or verify
+the compiler and standard library. `just mir` runs `snek prove --write`, then
 `snek rs materialize NAME` for each Rust export crate from `snek list`.
 It runs `snek upload` with the four `SNEK_R2_*` variables supplied by
 `bws exec` for that command alone. Only trusted maintainers with bucket
@@ -40,8 +42,11 @@ run `just rattle`.
 ## Adding a Rust export crate
 
 Follow [kixel_hash](kixel_hash). Give `rattle/NAME` its own `snek.toml`
-with `[rs]` exports. Reach the exports from `src/main.rt` so the program
-retains their MIR. Add a Cargo package with the generated include, register
+with `[rs]` exports. Expose shared modules from `src/lib.rt` for other Rattle
+crates and reach the same functions from `src/main.rt` so the program
+retains their MIR. For example, a crate with `deps = ["kixel_hash"]`
+can use `kixel_hash::normalize_hash` on trimmed bytes.
+Add a Cargo package with the generated include, register
 it in the workspace and add a path dependency to the caller. Keep generated
 unsafe code in that package. Use the safe exports in the node and test
 against an independent oracle before removing the original implementation.
@@ -58,5 +63,6 @@ address family, so IPv4-mapped IPv6 addresses stay ineligible.
 Tests cover the accepted fingerprint syntax, Unicode trimming in Rust, error
 mapping, address dispatch, and how real nodes use these results. The proof
 does not cover `mir2rs`, the generated wrappers, Cargo compilation, rustc or
-the Rust callers. See the [contracts](kixel_hash/src/main.rt) and
+the Rust callers. See the [fingerprint](kixel_hash/src/fingerprint.rt)
+and [LAN](kixel_hash/src/lan.rt) contracts and the
 [digit invariant](kixel_hash/specs/Lib.antt).

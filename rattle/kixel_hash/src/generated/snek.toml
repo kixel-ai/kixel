@@ -1,3 +1,7 @@
 [rs]
-exports = ["kixel_hash::normalize_hash", "kixel_hash::is_private_ipv4", "kixel_hash::is_private_ipv6"]
+exports = [
+    "kixel_hash::fingerprint::normalize_hash",
+    "kixel_hash::lan::is_private_ipv4",
+    "kixel_hash::lan::is_private_ipv6",
+]
 no-interp-reason = "The Rust node tests the typed exports directly against independent hash and IP oracles."

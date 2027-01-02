@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# A cargo without rustfmt or clippy cannot run `just ci`.
+# The proof and translator digests depend on the pinned snek.
+if command -v nix >/dev/null 2>&1; then
+    exec nix develop --command just ci
+fi
+
 if cargo fmt --version >/dev/null 2>&1 && cargo clippy --version >/dev/null 2>&1 &&
     command -v just >/dev/null 2>&1 && command -v snek >/dev/null 2>&1; then
     exec just ci
-fi
-
-if command -v nix >/dev/null 2>&1; then
-    exec nix develop --command just ci
 fi
 
 echo "error: needs snek, just and cargo with rustfmt and clippy, or nix" >&2
