@@ -356,6 +356,9 @@ async fn expose_udp(
 // across readiness waits, even if the other direction wins the select.
 #[derive(Default)]
 struct Outgoing {
+    // Each worker reads exactly one flow. Keep its waiter registered across
+    // socket turns, including when the other direction wins the select.
+    waiter: Option<kio::Waiter>,
     packets: ArrayVec<Bytes, WIDTH>,
     offset: usize,
 }
@@ -382,7 +385,21 @@ impl Outgoing {
         if self.offset == self.packets.len() {
             self.packets.clear();
             self.offset = 0;
-            let first = tokio::task::coop::cooperative(kio::wait(|w| flow.poll_recv(w)))
+            let recv = std::future::poll_fn(|cx| {
+                let waker = cx.waker();
+                if self
+                    .waiter
+                    .as_ref()
+                    .is_some_and(|w| !w.waker().will_wake(waker))
+                {
+                    self.waiter = None;
+                }
+                flow.poll_recv(
+                    self.waiter
+                        .get_or_insert_with(|| kio::Waiter::new(waker.clone())),
+                )
+            });
+            let first = tokio::task::coop::cooperative(recv)
                 .await
                 .context("receive kixel UDP datagram")?;
             let Some(first) = first else { return Ok(None) };

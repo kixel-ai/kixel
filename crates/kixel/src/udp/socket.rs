@@ -64,7 +64,9 @@ impl Socket {
                     Interest::READABLE
                 };
                 self.io.try_io(interest, || {
-                    SLAB.with_borrow_mut(|slab| linux::receive(&self.state, &self.io, slab, &mut deliver))
+                    SLAB.with_borrow_mut(|slab| {
+                        linux::receive(&self.state, &self.io, slab, &mut deliver)
+                    })
                 })
             };
             #[cfg(not(target_os = "linux"))]
@@ -100,7 +102,12 @@ impl Socket {
             return self
                 .io
                 .async_io(tokio::io::Interest::WRITABLE, || {
-                    linux::send(&self.io, self.state.max_gso_segments() >= packets.len(), packets, addr)
+                    linux::send(
+                        &self.io,
+                        self.state.max_gso_segments() >= packets.len(),
+                        packets,
+                        addr,
+                    )
                 })
                 .await;
         }
@@ -132,8 +139,11 @@ mod linux {
         // kuic-sock uses probe/DF for QUIC. A transparent UDP socket must
         // keep the kernel's original fragmentation and path MTU policy.
         let v4 = ip::ip_mtu_discover(socket)?;
-        let v6 = socket.local_addr()?.is_ipv6()
-            .then(|| ip::ipv6_mtu_discover(socket)).transpose()?;
+        let v6 = socket
+            .local_addr()?
+            .is_ipv6()
+            .then(|| ip::ipv6_mtu_discover(socket))
+            .transpose()?;
         let state = UdpSocketState::new(socket.into())?;
         ip::set_ip_mtu_discover(socket, v4)?;
         if let Some(v6) = v6 {
@@ -149,8 +159,9 @@ mod linux {
         slab: &mut [u8],
         deliver: &mut impl FnMut(SocketAddr, &[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut slots = slab.chunks_exact_mut(SLOT);
-        let mut buffers: [_; WIDTH] = std::array::from_fn(|_| IoSliceMut::new(slots.next().unwrap()));
+        let mut slots = slab.as_chunks_mut::<SLOT>().0.iter_mut();
+        let mut buffers: [_; WIDTH] =
+            std::array::from_fn(|_| IoSliceMut::new(slots.next().unwrap()));
         let mut meta = [RecvMeta::default(); WIDTH];
         let count = state.recv(socket.into(), &mut buffers, &mut meta)?;
         for (buf, info) in buffers.iter().zip(&meta[..count]) {
