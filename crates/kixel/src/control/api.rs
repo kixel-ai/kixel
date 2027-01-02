@@ -191,6 +191,7 @@ impl Phase {
 #[derive(Default)]
 struct Event {
     state: usize,
+    snapshot: bool,
     data: String,
 }
 
@@ -198,7 +199,9 @@ impl Event {
     fn line(&mut self, line: &str) -> Result<Option<Snapshot>> {
         if line.is_empty() {
             let event = std::mem::take(self);
-            return if kixel_control::event_snapshot(event.state) {
+            return if kixel_control::event_snapshot(event.snapshot)
+                && kixel_control::event_valid(event.state)
+            {
                 Ok(Some(
                     serde_json::from_str(&event.data).context("invalid control snapshot")?,
                 ))
@@ -211,6 +214,11 @@ impl Event {
         let kind = kixel_control::line_kind(line.as_bytes());
         match field {
             "event" => {
+                self.snapshot = match kind {
+                    1 => true,
+                    4 => false,
+                    _ => self.snapshot,
+                };
                 self.state = kixel_control::event_step(self.state, kind, 0);
                 ensure!(kixel_control::event_valid(self.state), "oversize snapshot");
             }

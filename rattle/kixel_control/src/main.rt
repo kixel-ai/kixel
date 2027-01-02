@@ -42,8 +42,8 @@ fn main() -> u8 {
         && sse::line_fits(4)
         && url::valid_control_parts(true, true, true, true, true, true, true)
         && url::valid_peer_parts(true, true, true, true)
-        && sse::event_snapshot(sse::event_step(0, 1, 0))
-        && sse::event_step(1, 2, 3) == 9
+        && sse::event_snapshot(true)
+        && sse::event_step(1, 2, 3) == 5
         && !sse::event_valid(sse::event_step(1, 2, 2 * 1024 * 1024))
         && url::valid_token(b"token")
         && report::timestamp_millis(10, 5) == 15

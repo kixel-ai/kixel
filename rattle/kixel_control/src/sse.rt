@@ -2,9 +2,9 @@
 
 pub const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 
-/// The event state stores the accumulated data length above the snapshot bit.
-/// The sentinel is returned when an append would exceed MAX_DOCUMENT.
-pub const EVENT_OVERFLOW: usize = (MAX_DOCUMENT + 1) * 2;
+/// The event state stores the accumulated data length. The sentinel is
+/// returned when an append would exceed MAX_DOCUMENT.
+pub const EVENT_OVERFLOW: usize = MAX_DOCUMENT + 1;
 
 /// 0 is an ignored field, 1 is the snapshot event, 2 is data, and 3 is a
 /// dispatch boundary. The caller owns UTF-8 and JSON decoding.
@@ -76,21 +76,13 @@ pub fn line_fits(bytes: usize) -> bool
     bytes <= MAX_DOCUMENT
 }
 
-/// Advance the pure event framer after a non-empty line.
-pub fn event_step(state: usize, kind: u8, value_len: usize) -> usize {
-    if state == EVENT_OVERFLOW {
-        return EVENT_OVERFLOW;
-    }
-    let data = state >> 1;
+/// Advance the pure event framer after a non-empty line. Snapshot selection is
+/// a separate boolean so this numeric state has a direct bounded contract.
+pub fn event_step(data: usize, kind: u8, value_len: usize) -> usize
+    ensures { result ≤ types.sse-MAX_DOCUMENT + 1 }
+{
     if data > MAX_DOCUMENT {
         return EVENT_OVERFLOW;
-    }
-    let snapshot = state & 1;
-    if kind == 1 {
-        return (data << 1) | 1;
-    }
-    if kind == 4 {
-        return data << 1;
     }
     if kind == 2 {
         if value_len >= MAX_DOCUMENT {
@@ -100,17 +92,19 @@ pub fn event_step(state: usize, kind: u8, value_len: usize) -> usize {
         if !data_fits(data, added) {
             return EVENT_OVERFLOW;
         }
-        return ((data + added) << 1) | snapshot;
+        return data + added;
     }
-    state
+    data
 }
 
 /// Whether a blank line dispatches a snapshot event.
-pub fn event_snapshot(state: usize) -> bool {
-    state != EVENT_OVERFLOW && (state & 1) == 1
+pub fn event_snapshot(snapshot: bool) -> bool {
+    snapshot
 }
 
 /// Whether the framer state is still within the document bound.
-pub fn event_valid(state: usize) -> bool {
-    state != EVENT_OVERFLOW
+pub fn event_valid(bytes: usize) -> bool
+    ensures { result ≡ true → bytes ≤ types.sse-MAX_DOCUMENT }
+{
+    bytes <= MAX_DOCUMENT
 }
