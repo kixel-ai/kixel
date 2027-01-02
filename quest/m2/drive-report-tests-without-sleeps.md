@@ -20,9 +20,9 @@ tests wait on `report::INTERVAL`:
 | `static_nodes_collect_and_publish_no_stats` | 2.1 s |
 | `reports_encode_nothing_until_read` | 1.0 s |
 
-The slowest tests today are the 10 s certificate waits that
-[PR #73](https://github.com/kixel-ai/kixel/pull/73) removes, including every
-sleep in `renewal()`. After it, the first test here is the slowest.
+[PR #73](https://github.com/kixel-ai/kixel/pull/73) removed the 10 s certificate
+waits that were slower, including every sleep in `renewal()`, so the first test
+here is now the slowest.
 
 - Build this on upstream's `moq_stats::Producer`, which replaces the `Reporter`
   these tests drive today. Release its ticks from the test, and keep QUIC and TLS
@@ -45,7 +45,6 @@ and record its wall time before and after.
 ## Required
 
 - [Adopt totals-only moq_stats::Producer and single mounted report broadcast](/quest/m2/adopt-moq-stats-producer.md) - deletes the `Reporter` whose cadence these tests wait on
-- [Remove real-clock 10 s certificate races from control renewal tests](/quest/m2/simulated-clock-renewal-tests.md) - removes the longer certificate waits and edits the same files
 
 ## Related
 
