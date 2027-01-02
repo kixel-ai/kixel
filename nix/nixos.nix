@@ -147,6 +147,7 @@ in
         StateDirectory = "kixel";
         StateDirectoryMode = "0700";
         WorkingDirectory = "/var/lib/kixel";
+        LimitNOFILE = 524288;
         NoNewPrivileges = true;
         ProtectSystem = "strict";
         ProtectHome = true;
