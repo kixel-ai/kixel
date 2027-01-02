@@ -3,6 +3,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use proptest::prelude::*;
 
+use super::{Mesh, Panel};
+
 #[tokio::test]
 async fn oversized_sse_lines_and_data_are_refused_by_a_live_node() {
     tokio::task::LocalSet::new()

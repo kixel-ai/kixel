@@ -1,7 +1,7 @@
 //! Authenticated, bounded CSR and snapshot transport.
 use std::{net::IpAddr, time::Duration};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use tokio::time::Instant;
 
