@@ -376,12 +376,9 @@ async fn anycast_push_buffer_bounds_pending_groups() {
         .await
         .expect("receive low buffered group")
         .expect("low buffered group");
-    within(
-        "low group finished",
-        kio::wait(|waiter| low_recv.poll_finished(waiter)),
-    )
-    .await
-    .expect("low group finished");
+    within("low group finished", low_recv.finished())
+        .await
+        .expect("low group finished");
 
     // A second 12 KiB group on the higher-priority track pushes the link over
     // its 20 KiB push_buffer and must evict the older lower-priority edge.
@@ -397,6 +394,22 @@ async fn anycast_push_buffer_bounds_pending_groups() {
         .await
         .expect("receive high buffered group")
         .expect("high buffered group");
+    // A frame is readable before the writer settles the link's eviction
+    // debt. Keep both frames unread through GROUP_END so neither can pay
+    // that debt as an already-consumed frame.
+    within("high group finished", high_recv.finished())
+        .await
+        .expect("high group finished");
+    let evicted = within("low read_frame", low_recv.read_frame()).await;
+    assert!(
+        matches!(
+            evicted,
+            Err(moq_net::Error::Stream(moq_net::StreamError::Evicted))
+        ),
+        "expected low-priority eviction, got {:?}",
+        evicted.map(|frame| frame.map(|f| f.payload.len()))
+    );
+
     let frame = within("high read_frame", high_recv.read_frame())
         .await
         .expect("read high buffered frame")
@@ -407,15 +420,6 @@ async fn anycast_push_buffer_bounds_pending_groups() {
             .await
             .expect("high buffered frame end")
             .is_none()
-    );
-
-    let evicted = within("low read_frame", low_recv.read_frame()).await;
-    assert!(
-        matches!(
-            evicted,
-            Err(moq_net::Error::Stream(moq_net::StreamError::Evicted))
-        ),
-        "expected low-priority buffered group to be evicted under push_buffer pressure, got {evicted:?}"
     );
 
     let _low_finished = low_source.finish().expect("finish low source");
