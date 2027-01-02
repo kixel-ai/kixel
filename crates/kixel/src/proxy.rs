@@ -1,7 +1,7 @@
 //! TCP proxying over kixel-net tunnels.
 
 use anyhow::{Context, Result};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use kixel_net::stream::RefuseCode;
 use kixel_proxy::{AcceptAction, ConnectRefuse, SocketError};
 use moq_net::transport::poll::{Chunks as _, SendStream as _};
@@ -16,7 +16,7 @@ use std::{
     task::Poll,
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWrite};
+use tokio::io::AsyncWrite;
 use tokio::{net::TcpStream, sync::Notify, task::JoinSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -295,6 +295,20 @@ impl CopyError {
 }
 
 const TCP_READ_CHUNK: usize = 64 * 1024;
+const MAX_IOVECS: usize = 8;
+
+fn refresh_waiter<'a>(
+    slot: &'a mut Option<kio::Waiter>,
+    cx: &std::task::Context<'_>,
+) -> &'a kio::Waiter {
+    let reuse = slot
+        .as_ref()
+        .is_some_and(|waiter| cx.waker().will_wake(waiter.waker()));
+    if !reuse {
+        *slot = Some(kio::Waiter::new(cx.waker().clone()));
+    }
+    slot.as_ref().unwrap()
+}
 
 struct TcpToTunnel {
     slab: BytesMut,
@@ -313,150 +327,151 @@ impl TcpToTunnel {
         }
     }
 
-    async fn flush(
-        &mut self,
-        tunnel: &mut kixel_net::stream::SendStream,
-    ) -> std::result::Result<(), CopyError> {
-        while self.pending.has_remaining() {
-            let written = tunnel
-                .write_buf(&mut self.pending)
-                .await
-                .map_err(|error| CopyError::Tunnel(anyhow::anyhow!(error)))?;
-            if written == 0 {
-                return Err(CopyError::Tunnel(anyhow::anyhow!(
-                    "TCP tunnel write made no progress"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Ensure `self.slab` has room for at least `min_cap` bytes without
-    /// allocating while a prior in-flight chunk is still being drained.
-    async fn ensure_slab(
-        &mut self,
-        tcp: &tokio::net::tcp::ReadHalf<'_>,
-        min_cap: usize,
-    ) -> std::result::Result<(), CopyError> {
+    fn ensure_slab(&mut self, min_cap: usize) {
         if self.slab.capacity() >= min_cap || self.slab.try_reclaim(min_cap) {
-            return Ok(());
+            return;
         }
         if self.spare.capacity() >= min_cap || self.spare.try_reclaim(min_cap) {
             std::mem::swap(&mut self.slab, &mut self.spare);
-            return Ok(());
-        }
-        // Wait for TCP readability before allocating a second slab so idle
-        // round boundaries let the consumer drop the first chunk and reclaim
-        // it in place.
-        tcp.as_ref()
-            .readable()
-            .await
-            .context("wait TCP proxy input")
-            .map_err(CopyError::Tcp)?;
-        if self.slab.try_reclaim(min_cap) {
-            return Ok(());
-        }
-        if self.spare.capacity() >= min_cap || self.spare.try_reclaim(min_cap) {
-            std::mem::swap(&mut self.slab, &mut self.spare);
-            return Ok(());
+            return;
         }
         std::mem::swap(&mut self.slab, &mut self.spare);
         self.slab.reserve(TCP_READ_CHUNK.max(min_cap));
-        Ok(())
     }
 
-    /// Copy local TCP input into `tunnel`, stopping once `budget` bytes have been
-    /// read (when `Some`) so `kixel-net`'s `pipe::Replay` stays intact before
-    /// `Answer::accepted` resolves. Any bytes read before cancellation remain in
-    /// `self` and are flushed on the next call.
-    async fn pump(
+    /// Poll local TCP input into `tunnel`, stopping once `budget` bytes have
+    /// been read (when `Some`) so `kixel-net`'s `pipe::Replay` stays intact
+    /// before `Answer::accepted` resolves. Any bytes read before cancellation
+    /// remain in `self.pending` and are flushed on the next call.
+    fn poll_pump(
         &mut self,
-        tcp: &mut tokio::net::tcp::ReadHalf<'_>,
+        cx: &mut std::task::Context<'_>,
+        tcp: &TcpStream,
         tunnel: &mut kixel_net::stream::SendStream,
-        mut budget: Option<usize>,
-    ) -> std::result::Result<(), CopyError> {
+        waiter: &mut Option<kio::Waiter>,
+        budget: &mut Option<usize>,
+    ) -> Poll<std::result::Result<(), CopyError>> {
         if self.finished {
-            return Ok(());
+            return Poll::Ready(Ok(()));
         }
         loop {
-            self.flush(tunnel).await?;
-            let max = match budget {
-                Some(0) => return Ok(()),
+            while self.pending.has_remaining() {
+                match tunnel.poll_write_buf(refresh_waiter(waiter, cx), &mut self.pending) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(CopyError::Tunnel(anyhow::anyhow!(
+                            "TCP tunnel write made no progress"
+                        ))));
+                    }
+                    Poll::Ready(Ok(_)) => {}
+                    Poll::Ready(Err(error)) => {
+                        return Poll::Ready(Err(CopyError::Tunnel(anyhow::anyhow!(error))));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            let max = match *budget {
+                Some(0) => return Poll::Ready(Ok(())),
                 Some(remaining) => remaining.min(TCP_READ_CHUNK),
                 None => TCP_READ_CHUNK,
             };
-            self.ensure_slab(tcp, max).await?;
-            let size = tcp
-                .take(max as u64)
-                .read_buf(&mut self.slab)
-                .await
-                .context("read TCP proxy input")
-                .map_err(CopyError::Tcp)?;
-            if size == 0 {
-                tunnel
-                    .finish()
-                    .map_err(|error| CopyError::Tunnel(anyhow::anyhow!(error)))?;
-                self.finished = true;
-                return Ok(());
+            // Wait for TCP readability before reclaiming/allocating so idle
+            // round boundaries let the consumer drop the in-flight chunk first.
+            match tcp.poll_read_ready(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(CopyError::Tcp(
+                        anyhow::Error::from(error).context("read TCP proxy input"),
+                    )));
+                }
+                Poll::Pending => return Poll::Pending,
             }
-            self.pending = self.slab.split().freeze();
-            if let Some(remaining) = &mut budget {
-                *remaining -= size;
+            self.ensure_slab(max);
+            let mut limited = (&mut self.slab).limit(max);
+            match tcp.try_read_buf(&mut limited) {
+                Ok(0) => {
+                    tunnel
+                        .finish()
+                        .map_err(|error| CopyError::Tunnel(anyhow::anyhow!(error)))?;
+                    self.finished = true;
+                    return Poll::Ready(Ok(()));
+                }
+                Ok(size) => {
+                    self.pending = self.slab.split().freeze();
+                    if let Some(remaining) = budget {
+                        *remaining -= size;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => {
+                    return Poll::Ready(Err(CopyError::Tcp(
+                        anyhow::Error::from(error).context("read TCP proxy input"),
+                    )));
+                }
             }
         }
     }
-}
 
-fn refresh_waiter<'a>(
-    slot: &'a mut Option<kio::Waiter>,
-    cx: &std::task::Context<'_>,
-) -> &'a kio::Waiter {
-    let reuse = slot
-        .as_ref()
-        .is_some_and(|waiter| cx.waker().will_wake(waiter.waker()));
-    if !reuse {
-        *slot = Some(kio::Waiter::new(cx.waker().clone()));
+    async fn pump(
+        &mut self,
+        tcp: &TcpStream,
+        tunnel: &mut kixel_net::stream::SendStream,
+        waiter: &mut Option<kio::Waiter>,
+        mut budget: Option<usize>,
+    ) -> std::result::Result<(), CopyError> {
+        std::future::poll_fn(|cx| self.poll_pump(cx, tcp, tunnel, waiter, &mut budget)).await
     }
-    slot.as_ref().unwrap()
 }
 
-pub(crate) async fn proxy_tunnel_to_tcp(
-    mut tunnel: kixel_net::stream::RecvStream,
-    mut tcp: tokio::net::tcp::WriteHalf<'_>,
-) -> Result<()> {
-    const MAX_IOVECS: usize = 8;
-    let mut chunks: [Bytes; MAX_IOVECS] = std::array::from_fn(|_| Bytes::new());
-    let mut start = 0usize;
-    let mut end = 0usize;
-    let mut eof = false;
-    let mut waiter: Option<kio::Waiter> = None;
-    let noop = kio::Waiter::noop();
+struct TunnelToTcp {
+    chunks: [Bytes; MAX_IOVECS],
+    start: usize,
+    end: usize,
+    eof: bool,
+}
 
-    std::future::poll_fn(|cx| {
+impl TunnelToTcp {
+    fn new() -> Self {
+        Self {
+            chunks: std::array::from_fn(|_| Bytes::new()),
+            start: 0,
+            end: 0,
+            eof: false,
+        }
+    }
+
+    fn poll_pump(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        tcp: &mut TcpStream,
+        tunnel: &mut kixel_net::stream::RecvStream,
+        waiter: &mut Option<kio::Waiter>,
+        noop: &kio::Waiter,
+    ) -> Poll<Result<()>> {
         loop {
-            while end < MAX_IOVECS && !eof {
-                let poll = if start == end {
-                    let w = refresh_waiter(&mut waiter, cx);
-                    tunnel.get_mut().poll_read_chunk(w, usize::MAX)
+            while self.end < MAX_IOVECS && !self.eof {
+                let poll = if self.start == self.end {
+                    tunnel
+                        .get_mut()
+                        .poll_read_chunk(refresh_waiter(waiter, cx), usize::MAX)
                 } else {
-                    tunnel.get_mut().poll_read_chunk(&noop, usize::MAX)
+                    tunnel.get_mut().poll_read_chunk(noop, usize::MAX)
                 };
                 match poll {
                     Poll::Ready(Ok(Some(chunk))) => {
                         if !chunk.is_empty() {
-                            chunks[end] = chunk;
-                            end += 1;
+                            self.chunks[self.end] = chunk;
+                            self.end += 1;
                         }
                     }
                     Poll::Ready(Ok(None)) => {
-                        eof = true;
+                        self.eof = true;
                         break;
                     }
                     Poll::Ready(Err(error)) => {
                         return Poll::Ready(Err(anyhow::anyhow!(error)));
                     }
                     Poll::Pending => {
-                        if start == end {
+                        if self.start == self.end {
                             return Poll::Pending;
                         }
                         break;
@@ -464,10 +479,10 @@ pub(crate) async fn proxy_tunnel_to_tcp(
                 }
             }
 
-            if start < end {
-                let count = end - start;
+            if self.start < self.end {
+                let count = self.end - self.start;
                 let written = if count == 1 {
-                    match Pin::new(&mut tcp).poll_write(cx, &chunks[start]) {
+                    match Pin::new(&mut *tcp).poll_write(cx, &self.chunks[self.start]) {
                         Poll::Ready(Ok(n)) => n,
                         Poll::Ready(Err(error)) => {
                             return Poll::Ready(Err(error).context("write TCP proxy output"));
@@ -476,10 +491,10 @@ pub(crate) async fn proxy_tunnel_to_tcp(
                     }
                 } else {
                     let mut slices = [IoSlice::new(&[]); MAX_IOVECS];
-                    for (slot, chunk) in slices.iter_mut().zip(&chunks[start..end]) {
+                    for (slot, chunk) in slices.iter_mut().zip(&self.chunks[self.start..self.end]) {
                         *slot = IoSlice::new(chunk);
                     }
-                    match Pin::new(&mut tcp).poll_write_vectored(cx, &slices[..count]) {
+                    match Pin::new(&mut *tcp).poll_write_vectored(cx, &slices[..count]) {
                         Poll::Ready(Ok(n)) => n,
                         Poll::Ready(Err(error)) => {
                             return Poll::Ready(Err(error).context("write TCP proxy output"));
@@ -493,26 +508,26 @@ pub(crate) async fn proxy_tunnel_to_tcp(
                     )));
                 }
                 let mut remaining = written;
-                while remaining > 0 && start < end {
-                    let len = chunks[start].len();
+                while remaining > 0 && self.start < self.end {
+                    let len = self.chunks[self.start].len();
                     if remaining >= len {
                         remaining -= len;
-                        chunks[start] = Bytes::new();
-                        start += 1;
+                        self.chunks[self.start] = Bytes::new();
+                        self.start += 1;
                     } else {
-                        chunks[start].advance(remaining);
+                        self.chunks[self.start].advance(remaining);
                         remaining = 0;
                     }
                 }
-                if start == end {
-                    start = 0;
-                    end = 0;
+                if self.start == self.end {
+                    self.start = 0;
+                    self.end = 0;
                 }
                 continue;
             }
 
-            debug_assert!(eof);
-            return match Pin::new(&mut tcp).poll_shutdown(cx) {
+            debug_assert!(self.eof);
+            return match Pin::new(&mut *tcp).poll_shutdown(cx) {
                 Poll::Ready(Ok(())) => Poll::Ready(Ok(())),
                 Poll::Ready(Err(error)) => {
                     Poll::Ready(Err(error).context("half-close TCP proxy output"))
@@ -520,8 +535,7 @@ pub(crate) async fn proxy_tunnel_to_tcp(
                 Poll::Pending => Poll::Pending,
             };
         }
-    })
-    .await
+    }
 }
 
 // Cancellation can drop a worker before its first poll or during either
@@ -559,31 +573,41 @@ pub(crate) async fn bridge_tcp_tunnel(
     send: kixel_net::stream::SendStream,
     recv: kixel_net::stream::RecvStream,
 ) {
-    bridge_tcp_tunnel_with(tcp, TcpToTunnel::new(), send, recv).await;
+    bridge_tcp_tunnel_with(tcp, TcpToTunnel::new(), None, send, recv).await;
 }
 
 async fn bridge_tcp_tunnel_with(
     mut tcp: ProxyTcp,
     mut copier: TcpToTunnel,
+    mut waiter: Option<kio::Waiter>,
     mut send: kixel_net::stream::SendStream,
-    recv: kixel_net::stream::RecvStream,
+    mut recv: kixel_net::stream::RecvStream,
 ) {
-    let (mut read, write) = tcp.stream.split();
-    let result = tokio::try_join!(
-        async {
-            copier
-                .pump(&mut read, &mut send, None)
-                .await
-                .map_err(CopyError::into_anyhow)?;
-            tcp.tcp_eof = true;
-            Ok::<_, anyhow::Error>(())
-        },
-        async {
-            proxy_tunnel_to_tcp(recv, write).await?;
-            tcp.tunnel_eof = true;
-            Ok(())
-        },
-    );
+    let mut out = TunnelToTcp::new();
+    let noop = kio::Waiter::noop();
+    let mut no_budget = None;
+    let result = std::future::poll_fn(|cx| {
+        if !tcp.tcp_eof {
+            match copier.poll_pump(cx, &tcp.stream, &mut send, &mut waiter, &mut no_budget) {
+                Poll::Ready(Ok(())) => tcp.tcp_eof = true,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into_anyhow())),
+                Poll::Pending => {}
+            }
+        }
+        if !tcp.tunnel_eof {
+            match out.poll_pump(cx, &mut tcp.stream, &mut recv, &mut waiter, &noop) {
+                Poll::Ready(Ok(())) => tcp.tunnel_eof = true,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => {}
+            }
+        }
+        if tcp.tcp_eof && tcp.tunnel_eof {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
     if let Err(error) = result {
         tracing::debug!(%error, "TCP proxy stopped");
     }
@@ -697,7 +721,7 @@ fn resource_exhausted(error: &io::Error) -> bool {
 }
 
 async fn dial_tcp(
-    mut tcp: ProxyTcp,
+    tcp: ProxyTcp,
     tunnels: moq_relay::kixel::Tunnels,
     path: moq_net::Path,
     early_budget: usize,
@@ -720,11 +744,12 @@ async fn dial_tcp(
         ..
     } = dialed;
     let mut copier = TcpToTunnel::new();
+    let mut waiter = None;
     let mut early_error = None;
     let accepted = {
-        let (mut read, _) = tcp.stream.split();
         let mut accept = std::pin::pin!(tokio::time::timeout(dial_timeout(), answer.accepted()));
-        let mut early = std::pin::pin!(copier.pump(&mut read, &mut send, Some(early_budget)));
+        let mut early =
+            std::pin::pin!(copier.pump(&tcp.stream, &mut send, &mut waiter, Some(early_budget)));
         let mut early_done = false;
         loop {
             if early_done {
@@ -764,7 +789,7 @@ async fn dial_tcp(
         tracing::debug!(%error, "TCP proxy stopped");
         return;
     }
-    bridge_tcp_tunnel_with(tcp, copier, send, recv).await;
+    bridge_tcp_tunnel_with(tcp, copier, waiter, send, recv).await;
 }
 
 async fn run_dial(
