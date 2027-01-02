@@ -754,7 +754,7 @@ async fn startup_error(panel: &Panel, reason: &str) {
 async fn unusable_addresses_never_reach_enrollment() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let mut panel = Panel::new(Mesh::new(), "node", false).await;
+            let mut panel = Panel::new(Mesh::new(), "node").await;
             for host in [
                 "127.0.0.1",
                 "0.0.0.0",
@@ -823,7 +823,7 @@ fn other_address(first: IpAddr) -> IpAddr {
 async fn offline_wildcard_requires_the_detected_san_and_committed_pair() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let mut panel = Panel::new(Mesh::direct(), "server", false).await;
+            let mut panel = Panel::new(Mesh::direct(), "server").await;
             let first = panel.addr.ip();
             let other = other_address(first);
             panel.bind.set_ip(ip("0.0.0.0"));
@@ -877,7 +877,7 @@ async fn revoked_issuer_during_lan_loss_keeps_watching_across_both_rebuilds() {
         .run_until(async {
             let old = Mesh::direct();
             let new = Mesh::direct();
-            let mut panel = Panel::new(old.clone(), "roaming", false).await;
+            let mut panel = Panel::new(old.clone(), "roaming").await;
             let first = panel.addr.ip();
             let second = other_address(first);
             let network = Network::new(&[first], None);
@@ -935,7 +935,7 @@ async fn revoked_issuer_during_lan_loss_keeps_watching_across_both_rebuilds() {
 async fn offline_wildcard_skips_unavailable_dial_and_renews_on_the_enrolled_interface() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let mut panel = Panel::new(Mesh::direct(), "offline", false).await;
+            let mut panel = Panel::new(Mesh::direct(), "offline").await;
             let first = panel.addr.ip();
             let network = Network::new(&[first], None);
             panel.bind.set_ip(ip("0.0.0.0"));
@@ -985,7 +985,7 @@ async fn real_node_sticky_renewal_and_event_driven_replacement_recovery() {
         .run_until(async {
             // 1. Default-route bridge br0 enrolls, loses its default route while
             //    tailscale0 is present, and still renews on br0 when the mesh CA rotates.
-            let mut panel = Panel::new(Mesh::direct(), "bridge-sticky", false).await;
+            let mut panel = Panel::new(Mesh::direct(), "bridge-sticky").await;
             let first = panel.addr.ip();
             let network = Network::from_candidates(
                 vec![
@@ -1031,7 +1031,7 @@ async fn real_node_sticky_renewal_and_event_driven_replacement_recovery() {
             //    Then eth1 disappears while docker0 remains -> renewal blocks inside
             //    replacement() (never enrolling docker0) until an event delivers `second`,
             //    then route change and ENOBUFS-style full re-detect immediately roam.
-            let mut panel = Panel::new(Mesh::direct(), "eth1-sticky", false).await;
+            let mut panel = Panel::new(Mesh::direct(), "eth1-sticky").await;
             let first = panel.addr.ip();
             let second = other_address(first);
             let third = [ip("10.42.0.1"), ip("10.42.0.2"), ip("10.42.0.3")]
@@ -1143,8 +1143,8 @@ async fn wildcard_roams_without_restarting_peers_or_local_proxies() {
 
 async fn roam() {
     let mesh = Mesh::direct();
-    let mut server = Panel::new(mesh.clone(), "server", false).await;
-    let mut client = Panel::new(mesh, "client", false).await;
+    let mut server = Panel::new(mesh.clone(), "server").await;
+    let mut client = Panel::new(mesh, "client").await;
     let first = server.addr.ip();
     let second = lan::interfaces()
         .unwrap()
@@ -1404,7 +1404,7 @@ async fn netns_child_exercise() {
 async fn transient_detect_errors_retry_with_backoff_without_network_events() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let mut panel = Panel::new(Mesh::direct(), "transient-detect", false).await;
+            let mut panel = Panel::new(Mesh::direct(), "transient-detect").await;
             let first = panel.addr.ip();
             let second = other_address(first);
             let network = Network::from_candidates(vec![lan_cand(first, "eth1")], None);

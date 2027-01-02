@@ -229,7 +229,7 @@ async fn replacement(
 ) -> Result<Installed> {
     loop {
         if let Some(delay) = retry {
-            tokio::time::sleep(delay).await;
+            api.wait(api::Wait::EnrollmentRetry(delay)).await;
         }
         let mut detect_retry = None;
         let selected = loop {
@@ -309,7 +309,7 @@ async fn renew(
 ) -> Result<std::convert::Infallible> {
     loop {
         if Wall::now() < installed.renew_at {
-            let mut timer = std::pin::pin!(lan::watch::sleep_until_wall(installed.renew_at));
+            let mut timer = std::pin::pin!(api.wait(api::Wait::Renewal(installed.renew_at)));
             let mut detect_backoff: Option<Duration> = None;
             let mut detect_retry: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
             loop {
@@ -496,6 +496,7 @@ async fn serve(
                     && let Some(tx) = &api.observed
                 {
                     let _ = tx.send(test::Observed {
+                        policy: node.policy.clone(),
                         cluster: cluster.clone(),
                         reporter: reporter.clone(),
                         roots: roots.subscribe(),

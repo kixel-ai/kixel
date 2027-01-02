@@ -404,7 +404,7 @@ async fn reports_encode_nothing_until_read() {
 async fn static_nodes_collect_and_publish_no_stats() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let panel = Panel::new(Mesh::new(), "edge", false).await;
+            let panel = Panel::new(Mesh::new(), "edge").await;
             panel.start(&[]).await.stop().await;
             let config = crate::test::resolve(panel.static_cli("leaf.pem"));
             let relay = moq_relay::Relay::load(config.relay).await.unwrap();
@@ -782,7 +782,7 @@ async fn explicit_kixel_subscribe_grants_are_refused_on_real_nodes() {
             // 3. mTLS peer with a `.kixel` root cannot subscribe to node reports on a real node:
             // subscribe-only connection is refused at admission, and a bidirectional peer
             // connects for publish only while subscribing to `node/edge` is denied.
-            let mut peer_panel = Panel::new(mesh.clone(), "peer", false).await;
+            let mut peer_panel = Panel::new(mesh.clone(), "peer").await;
             let edge_cert = edge.certificate().await;
             let mut inbound = edge.peer(&edge_cert);
             let unused = UdpSocket::bind((edge.addr.ip(), 0)).unwrap();
