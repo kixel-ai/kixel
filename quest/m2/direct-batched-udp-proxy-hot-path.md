@@ -14,8 +14,7 @@ verified `kixel-net` bottleneck.
 Non-goals: relaxing the `65_507`-byte UDP payload bound, DNS multi-IP ICMP
 failover, `UNSUPPORTED_PROTOCOL` refusal, idle session reclamation, or clean
 worker drain; adding arbitrary constant session/queue caps as crutches;
-modifying TCP proxying (owned by
-[zero-copy-tcp-proxy-hot-path.md](/quest/m2/zero-copy-tcp-proxy-hot-path.md)).
+modifying TCP proxying (already optimized in `crates/kixel/src/proxy.rs`).
 
 ## Plan
 
@@ -51,13 +50,13 @@ Implementation guidance:
      - `Live`: direct zero-queue dispatch to `Flow::send(bytes)` from the
        receive loop (zero intermediate lock, zero task wakeup, zero second
        allocation).
-   - Remove the arbitrary `128`-session cap from `Sessions` and `Permits` in
-     `rattle/kixel_proxy`. Preserve FD headroom for relay and control state
-     (sharing the `RLIMIT_NOFILE`-derived headroom guard with
-     [zero-copy-tcp-proxy-hot-path.md](/quest/m2/zero-copy-tcp-proxy-hot-path.md)
-     so a peer opening up to `kixel-net`'s 1024-flow limit on `--expose` cannot
+   - Remove the arbitrary `128`-session cap from `Sessions` and the temporary
+     `UDP_MAX_SESSIONS` semaphore in `crates/kixel/src/udp.rs`. Keep using the
+     shared `RLIMIT_NOFILE`-derived `FdBudget` headroom guard from
+     `crates/kixel/src/proxy.rs` (already passed into `udp::spawn_expose`) so a
+     peer opening up to `kixel-net`'s 1024-flow limit on `--expose` cannot
      starve `control.rs` `snapshot.json` writes into `EMFILE` shutdown,
-     refusing excess `--expose` flows with `RefuseCode::NO_CAPACITY`).
+     refusing excess `--expose` flows with `RefuseCode::NO_CAPACITY`.
    - **Immediate session reaping on worker exit (no 30 s sweep leak):** when a
      dial worker exits (idle timeout, flow close, dial failure, cancellation,
      or panic), its drop guard must immediately remove its `SocketAddr` entry
@@ -122,5 +121,4 @@ Tests: `just prove`, `just rattle`, `just ci`, and ≥ 5 alternating A/B
 
 ## Related
 
-- [Push 1:1 TCP proxy to hardware limits and remove hardcoded 128-connection cap](/quest/m2/zero-copy-tcp-proxy-hot-path.md) - sibling hot-path optimization touching `rattle/kixel_proxy/src/tcp.rt` and `crates/kixel/src/proxy.rs`
 - [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - inherits the direct-flow `kixel_proxy` contract and `swole` parity bar
