@@ -155,25 +155,27 @@ fn malformed_urls_and_missing_tokens_do_not_expose_credentials() {
 fn config_and_key_errors_do_not_quote_file_contents() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("input");
-    for (flag, body, why) in [
+    for (args, body, why) in [
         (
-            "--config",
+            vec!["--config"],
             format!("# settings\npeer = ['https://relay/?jwt={SECRET}'"),
             "at line 2",
         ),
         (
-            "--config",
+            vec!["--config"],
             format!("[kixel]\nenabled = '{SECRET}'"),
             "invalid relay configuration at kixel.enabled",
         ),
         (
-            "--auth-key",
+            vec!["--listen-cert=cert", "--listen-key=key", "--auth-key"],
             format!(r#"{{"kty":"oct","alg":"{SECRET}"}}"#),
             "failed to load --auth-key",
         ),
     ] {
         std::fs::write(&file, body).unwrap();
-        let error = refuse(&[flag, file.to_str().unwrap()]);
+        let mut full = args;
+        full.push(file.to_str().unwrap());
+        let error = refuse(&full);
         assert!(error.contains(why), "{error}");
     }
 }
@@ -202,5 +204,78 @@ fn invalid_upstream_tokens_do_not_disclose_claims() {
             file.to_str().unwrap(),
         ]);
         assert!(error.contains(why), "{error}");
+    }
+}
+
+#[test]
+fn headless_and_public_listener_contradictions_are_refused() {
+    moq_tokio::crypto::install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let auth_key = dir.path().join("auth.jwk");
+    moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None)
+        .unwrap()
+        .verifying()
+        .unwrap()
+        .to_file(&auth_key)
+        .unwrap();
+    let auth_flag = format!("--auth-key={}", auth_key.display());
+    let disabled = dir.path().join("disabled.toml");
+    std::fs::write(
+        &disabled,
+        "cluster_listen = '127.0.0.1:0'\nmesh_ca = ['ca.pem']\npeer_cert = 'a.pem'\npeer_key = 'a.key'\n[listen]\nenabled = false\n",
+    )
+    .unwrap();
+    let disabled = disabled.to_str().unwrap();
+
+    for (args, why) in [
+        (&[][..], "headless mode"),
+        (&["--expose=ssh=127.0.0.1:22"], "headless mode"),
+        (&["--dial=127.0.0.1:2222=ssh"], "headless mode"),
+        (
+            &[
+                "--cluster-listen=127.0.0.1:0",
+                "--mesh-ca=ca.pem",
+                "--peer-cert=a.pem",
+                "--peer-key=a.key",
+                &auth_flag,
+            ],
+            "public listener is disabled",
+        ),
+        (
+            &["--config", disabled, "--listen-cert=pub.pem"],
+            "public listener is disabled",
+        ),
+        (
+            &["--config", disabled, "--listen-key=pub.key"],
+            "public listener is disabled",
+        ),
+        (
+            &["--config", disabled, &auth_flag],
+            "public listener is disabled",
+        ),
+        (
+            &[
+                "--cluster-listen=127.0.0.1:0",
+                "--mesh-ca=ca.pem",
+                "--peer-cert=a.pem",
+                "--peer-key=a.key",
+                "--listen=127.0.0.1:0",
+            ],
+            "public listener needs",
+        ),
+        (
+            &[
+                "--cluster-listen=127.0.0.1:0",
+                "--mesh-ca=ca.pem",
+                "--peer-cert=a.pem",
+                "--peer-key=a.key",
+                "--listen=127.0.0.1:0",
+                "--listen-cert=pub.pem",
+            ],
+            "public listener needs",
+        ),
+    ] {
+        let error = refuse(args);
+        assert!(error.contains(why), "{args:?}: {error}");
     }
 }

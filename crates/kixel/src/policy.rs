@@ -75,7 +75,7 @@ impl Handle {
     fn renew(&mut self, expires: Wall) {
         if self.grant.expires != Some(expires) {
             self.grant.expires = Some(expires);
-            self.producer.update(self.grant.clone());
+            let _ = self.producer.update(self.grant.clone());
         }
     }
 }

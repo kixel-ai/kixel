@@ -775,3 +775,537 @@ url = 'https://relay/b'
     let relay = cli.resolve().unwrap().relay;
     assert_eq!(relay.cluster.connect[1].token(), Some("header.e30.global"));
 }
+
+#[test]
+fn headless_mode_disables_public_listener_for_each_mesh_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("upstream.jwt");
+    let payload = serde_json::to_string(&moq_auth::Claims::default()).unwrap();
+    let token = format!(
+        "e30.{}.sig",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload)
+    );
+    std::fs::write(&token_path, token).unwrap();
+
+    // 1. Cluster listener only.
+    let cluster_only = Cli {
+        cluster_listen: Some("127.0.0.1:0".into()),
+        mesh_ca: vec!["mesh-ca.pem".into()],
+        peer_cert: Some("mesh.pem".into()),
+        peer_key: Some("mesh.key".into()),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    assert_eq!(cluster_only.relay.listen.config.enabled, Some(false));
+
+    // 2. Outbound peer only (no cluster listener).
+    let peer_only = Cli {
+        peers: vec![Endpoint::from_url("moql://peer.example/".into())],
+        mesh_ca: vec!["mesh-ca.pem".into()],
+        peer_cert: Some("mesh.pem".into()),
+        peer_key: Some("mesh.key".into()),
+        expose: vec![ExposeMappingFile {
+            protocol: None,
+            path: "ssh".into(),
+            target: "127.0.0.1:22".into(),
+        }],
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    assert_eq!(peer_only.relay.listen.config.enabled, Some(false));
+    assert_eq!(peer_only.relay.kixel.enabled, Some(true));
+
+    // 3. Upstream only (no cluster listener).
+    let upstream_only = Cli {
+        upstreams: vec![Endpoint::from_url("https://upstream.example/".into())],
+        token_file: Some(token_path),
+        dial: vec![DialMappingFile {
+            protocol: None,
+            path: "db".into(),
+            bind: "127.0.0.1:5432".into(),
+        }],
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    assert_eq!(upstream_only.relay.listen.config.enabled, Some(false));
+    assert_eq!(upstream_only.relay.kixel.enabled, Some(true));
+
+    // 4. Control mode without public listener.
+    let control_only = Cli {
+        control: Some("https://control.example/v1/projects/p/sites/s/nodes/n".into()),
+        cluster_listen: Some("10.0.0.8:4443".into()),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    assert_eq!(control_only.relay.listen.config.enabled, Some(false));
+
+    // 5. Explicit TOML `listen.enabled = false` preserves cluster timeout and reset secret.
+    let toml_path = dir.path().join("headless.toml");
+    std::fs::write(
+        &toml_path,
+        r#"
+cluster_listen = "10.0.0.8:4443"
+mesh_ca = ["mesh-ca.pem"]
+peer_cert = "mesh.pem"
+peer_key = "mesh.key"
+
+[listen]
+enabled = false
+timeout = "15s"
+
+[listen.reset]
+secret = "reset.key"
+"#,
+    )
+    .unwrap();
+    let explicit = Cli {
+        config: Some(toml_path),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    assert_eq!(explicit.relay.listen.config.enabled, Some(false));
+    assert!(explicit.relay.listen.config.timeout.is_some());
+    assert_eq!(
+        explicit.relay.listen.config.reset.secret,
+        Some(PathBuf::from("reset.key"))
+    );
+
+    // Default public listener stays enabled when public TLS or `[listen]` is configured.
+    let public_default = Cli {
+        listen_cert: Some("public.pem".into()),
+        listen_key: Some("public.key".into()),
+        ..Default::default()
+    }
+    .resolve()
+    .unwrap();
+    assert!(public_default.relay.listen.config.is_enabled());
+}
+
+#[test]
+fn headless_refuses_idle_and_proxy_only_configs_without_mesh_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty_toml = dir.path().join("empty.toml");
+    std::fs::write(&empty_toml, "").unwrap();
+    let disabled_toml = dir.path().join("disabled.toml");
+    std::fs::write(&disabled_toml, "[listen]\nenabled = false\n").unwrap();
+    let disabled_proxy_toml = dir.path().join("disabled-proxy.toml");
+    std::fs::write(
+        &disabled_proxy_toml,
+        r#"
+[listen]
+enabled = false
+
+[[expose]]
+path = "ssh"
+target = "127.0.0.1:22"
+
+[[dial]]
+path = "db"
+bind = "127.0.0.1:5432"
+"#,
+    )
+    .unwrap();
+
+    let cases: [(&str, Cli); 12] = [
+        ("empty CLI", Cli::default()),
+        (
+            "empty TOML",
+            Cli {
+                config: Some(empty_toml),
+                ..Default::default()
+            },
+        ),
+        (
+            "explicit disabled TOML alone",
+            Cli {
+                config: Some(disabled_toml),
+                ..Default::default()
+            },
+        ),
+        (
+            "--kixel alone",
+            Cli {
+                kixel: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "mesh TLS without listener or peer",
+            Cli {
+                mesh_ca: vec!["mesh-ca.pem".into()],
+                peer_cert: Some("mesh.pem".into()),
+                peer_key: Some("mesh.key".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "TCP --expose alone",
+            parse(["--expose=ssh=127.0.0.1:22"].map(OsString::from)),
+        ),
+        (
+            "UDP --expose alone",
+            parse(["--expose=dns=udp://127.0.0.1:53"].map(OsString::from)),
+        ),
+        (
+            "TCP --dial alone",
+            parse(["--dial=127.0.0.1:2222=ssh"].map(OsString::from)),
+        ),
+        (
+            "UDP --dial alone",
+            parse(["--dial=udp://127.0.0.1:5353=dns"].map(OsString::from)),
+        ),
+        (
+            "--expose and --dial together without mesh path",
+            parse(["--expose=ssh=127.0.0.1:22", "--dial=127.0.0.1:2222=ssh"].map(OsString::from)),
+        ),
+        (
+            "TOML disabled listener with expose and dial only",
+            Cli {
+                config: Some(disabled_proxy_toml),
+                ..Default::default()
+            },
+        ),
+        (
+            "headless outbound peer with all pins revoked",
+            parse(
+                [
+                    "--mesh-ca=ca.pem",
+                    "--peer-cert=a.pem",
+                    "--peer-key=a.key",
+                    &format!("--peer=moql://hub.example/,cert={}", "ab".repeat(32)),
+                    &format!("--revoked-cert={}", "ab".repeat(32)),
+                    "--dial=127.0.0.1:5432=db",
+                ]
+                .map(OsString::from),
+            ),
+        ),
+    ];
+
+    for (label, cli) in cases {
+        let err = cli
+            .resolve()
+            .err()
+            .unwrap_or_else(|| panic!("accepted {label}"));
+        assert!(
+            err.to_string().contains("headless mode"),
+            "{label}: unexpected error: {err}"
+        );
+    }
+}
+
+#[test]
+fn headless_refuses_cert_key_auth_key_and_public_listener_settings() {
+    moq_tokio::crypto::install_default();
+    let dir = tempfile::tempdir().unwrap();
+    // Use a real verifying key file so removing the disabled-listener guard
+    // would actually succeed rather than fail on a missing file.
+    let auth_key = dir.path().join("auth.jwk");
+    moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None)
+        .unwrap()
+        .verifying()
+        .unwrap()
+        .to_file(&auth_key)
+        .unwrap();
+    let mesh_base = || Cli {
+        cluster_listen: Some("127.0.0.1:0".into()),
+        mesh_ca: vec!["mesh-ca.pem".into()],
+        peer_cert: Some("mesh.pem".into()),
+        peer_key: Some("mesh.key".into()),
+        ..Default::default()
+    };
+
+    // Implicit headless mode refuses `--auth-key` / `auth_key`.
+    let mut with_auth_flag = mesh_base();
+    with_auth_flag.auth_key = Some(auth_key.clone());
+    let err = with_auth_flag.resolve().err().unwrap().to_string();
+    assert!(
+        err.contains("--auth-key") && err.contains("public listener is disabled"),
+        "{err}"
+    );
+
+    let auth_toml = dir.path().join("headless-auth.toml");
+    std::fs::write(
+        &auth_toml,
+        format!(
+            "auth_key = {:?}\ncluster_listen = '127.0.0.1:0'\nmesh_ca = ['ca.pem']\npeer_cert = 'a.pem'\npeer_key = 'a.key'\n",
+            auth_key.display()
+        ),
+    )
+    .unwrap();
+    let err = Cli {
+        config: Some(auth_toml),
+        ..Default::default()
+    }
+    .resolve()
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(
+        err.contains("--auth-key") && err.contains("public listener is disabled"),
+        "{err}"
+    );
+
+    // Explicit `listen.enabled = false` refuses cert, key, auth-key, and public listener settings.
+    let disabled_base = dir.path().join("disabled-base.toml");
+    std::fs::write(
+        &disabled_base,
+        "cluster_listen = '127.0.0.1:0'\nmesh_ca = ['ca.pem']\npeer_cert = 'a.pem'\npeer_key = 'a.key'\n[listen]\nenabled = false\n",
+    )
+    .unwrap();
+
+    let auth_key_for_cli = auth_key.clone();
+    for (label, mutate, needle) in [
+        (
+            "--listen-cert",
+            Box::new(|cli: &mut Cli| cli.listen_cert = Some("public.pem".into()))
+                as Box<dyn Fn(&mut Cli)>,
+            "public listener is disabled",
+        ),
+        (
+            "--listen-key",
+            Box::new(|cli: &mut Cli| cli.listen_key = Some("public.key".into())),
+            "public listener is disabled",
+        ),
+        (
+            "--listen-cert and --listen-key",
+            Box::new(|cli: &mut Cli| {
+                cli.listen_cert = Some("public.pem".into());
+                cli.listen_key = Some("public.key".into());
+            }),
+            "public listener is disabled",
+        ),
+        (
+            "--auth-key",
+            Box::new(move |cli: &mut Cli| cli.auth_key = Some(auth_key_for_cli.clone())),
+            "public listener is disabled",
+        ),
+        (
+            "--listen",
+            Box::new(|cli: &mut Cli| cli.listen = Some("127.0.0.1:0".into())),
+            "public listener is disabled",
+        ),
+    ] {
+        let mut cli = Cli {
+            config: Some(disabled_base.clone()),
+            ..Default::default()
+        };
+        mutate(&mut cli);
+        let err = cli
+            .resolve()
+            .err()
+            .unwrap_or_else(|| panic!("accepted {label} with disabled public listener"))
+            .to_string();
+        assert!(err.contains(needle), "{label}: unexpected error: {err}");
+    }
+
+    let auth_key_toml = format!(
+        "auth_key = {:?}\n[listen]\nenabled = false\n",
+        auth_key.display()
+    );
+    let toml_contradictions = [
+        (
+            "[listen.tls] cert/key",
+            "[listen]\nenabled = false\n[listen.tls]\ncert = ['pub.pem']\nkey = ['pub.key']\n",
+            "public listener is disabled",
+        ),
+        (
+            "[listen.tls] generate",
+            "[listen]\nenabled = false\n[listen.tls]\ngenerate = ['localhost']\n",
+            "public listener is disabled",
+        ),
+        (
+            "auth_key",
+            auth_key_toml.as_str(),
+            "public listener is disabled",
+        ),
+        (
+            "[listen] bind",
+            "[listen]\nenabled = false\nbind = '127.0.0.1:0'\n",
+            "public listener is disabled",
+        ),
+        (
+            "[listen.tcp] bind",
+            "[listen]\nenabled = false\n[listen.tcp]\nbind = '127.0.0.1:4433'\n",
+            "public listener is disabled",
+        ),
+        (
+            "[listen.tcp] tls",
+            "[listen]\nenabled = false\n[listen.tcp]\ntls = false\n",
+            "public listener is disabled",
+        ),
+        #[cfg(unix)]
+        (
+            "[listen.unix] bind",
+            "[listen]\nenabled = false\n[listen.unix]\nbind = '/tmp/kixel.sock'\n",
+            "public listener is disabled",
+        ),
+        (
+            "[listen] preferred_v4",
+            "[listen]\nenabled = false\npreferred_v4 = '192.0.2.1:443'\n",
+            "public listener is disabled",
+        ),
+        (
+            "[listen.lb] id",
+            "[listen]\nenabled = false\n[listen.lb]\nid = 'ab'\n",
+            "public listener is disabled",
+        ),
+    ];
+    for (index, (label, extra, needle)) in toml_contradictions.into_iter().enumerate() {
+        let path = dir.path().join(format!("contradiction-{index}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "cluster_listen = '127.0.0.1:0'\nmesh_ca = ['ca.pem']\npeer_cert = 'a.pem'\npeer_key = 'a.key'\n{extra}"
+            ),
+        )
+        .unwrap();
+        let err = Cli {
+            config: Some(path),
+            ..Default::default()
+        }
+        .resolve()
+        .err()
+        .unwrap_or_else(|| panic!("accepted {label} with disabled public listener"))
+        .to_string();
+        assert!(err.contains(needle), "{label}: unexpected error: {err}");
+    }
+
+    // `[listen]` timeout, version, and `[listen.reset] secret` without `--cluster-listen`
+    // are refused when headless.
+    for (index, (label, extra)) in [
+        (
+            "[listen.reset] secret",
+            "[listen.reset]\nsecret = 'reset.key'\n",
+        ),
+        ("[listen] timeout", "timeout = '15s'\n"),
+        ("[listen] version", "version = ['moq-lite-07']\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir
+            .path()
+            .join(format!("orphan-cluster-listen-{index}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "mesh_ca = ['ca.pem']\npeer_cert = 'a.pem'\npeer_key = 'a.key'\npeer = ['moql://peer.example/']\n[listen]\nenabled = false\n{extra}"
+            ),
+        )
+        .unwrap();
+        let err = Cli {
+            config: Some(path),
+            ..Default::default()
+        }
+        .resolve()
+        .err()
+        .unwrap_or_else(|| panic!("accepted {label} without --cluster-listen"))
+        .to_string();
+        assert!(err.contains("--cluster-listen"), "{label}: {err}");
+    }
+}
+
+#[test]
+fn public_listener_refuses_incomplete_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mesh_base = || Cli {
+        cluster_listen: Some("127.0.0.1:0".into()),
+        mesh_ca: vec!["mesh-ca.pem".into()],
+        peer_cert: Some("mesh.pem".into()),
+        peer_key: Some("mesh.key".into()),
+        ..Default::default()
+    };
+
+    let cli_cases: [(&str, Cli); 5] = [
+        ("--listen without TLS", {
+            let mut cli = mesh_base();
+            cli.listen = Some("127.0.0.1:0".into());
+            cli
+        }),
+        ("--listen with cert only", {
+            let mut cli = mesh_base();
+            cli.listen = Some("127.0.0.1:0".into());
+            cli.listen_cert = Some("public.pem".into());
+            cli
+        }),
+        ("--listen with key only", {
+            let mut cli = mesh_base();
+            cli.listen = Some("127.0.0.1:0".into());
+            cli.listen_key = Some("public.key".into());
+            cli
+        }),
+        ("--listen-cert alone", {
+            let mut cli = mesh_base();
+            cli.listen_cert = Some("public.pem".into());
+            cli
+        }),
+        ("--listen-key alone", {
+            let mut cli = mesh_base();
+            cli.listen_key = Some("public.key".into());
+            cli
+        }),
+    ];
+    for (label, cli) in cli_cases {
+        let err = cli
+            .resolve()
+            .err()
+            .unwrap_or_else(|| panic!("accepted {label}"))
+            .to_string();
+        assert!(
+            err.contains("public listener needs"),
+            "{label}: unexpected error: {err}"
+        );
+    }
+
+    let toml_cases = [
+        (
+            "explicit [listen] enabled = true",
+            "[listen]\nenabled = true\n",
+        ),
+        ("empty [listen] table", "[listen]\n"),
+        (
+            "[listen.tcp] without TLS",
+            "[listen.tcp]\nbind = '127.0.0.1:4433'\n",
+        ),
+        (
+            "[listen.tcp] plaintext",
+            "[listen.tcp]\nbind = '127.0.0.1:4433'\ntls = false\n",
+        ),
+        #[cfg(unix)]
+        (
+            "[listen.unix] without TLS",
+            "[listen.unix]\nbind = '/tmp/kixel.sock'\n",
+        ),
+        (
+            "partial [listen.tls] cert with generate",
+            "[listen.tls]\ncert = ['public.pem']\ngenerate = ['localhost']\n",
+        ),
+    ];
+    for (index, (label, extra)) in toml_cases.into_iter().enumerate() {
+        let path = dir.path().join(format!("incomplete-tls-{index}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "cluster_listen = '127.0.0.1:0'\nmesh_ca = ['ca.pem']\npeer_cert = 'a.pem'\npeer_key = 'a.key'\n{extra}"
+            ),
+        )
+        .unwrap();
+        let err = Cli {
+            config: Some(path),
+            ..Default::default()
+        }
+        .resolve()
+        .err()
+        .unwrap_or_else(|| panic!("accepted {label}"))
+        .to_string();
+        assert!(
+            err.contains("public listener needs"),
+            "{label}: unexpected error: {err}"
+        );
+    }
+}

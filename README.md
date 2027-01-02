@@ -15,6 +15,21 @@ kixel --control "$CONTROL_URL" --control-token-file ./control.token \
   --listen 0.0.0.0:4433 --listen-cert ./public.pem --listen-key ./public.key
 ```
 
+To run a headless mesh peer or `1:1` TCP/UDP proxy sidecar without a public
+client listener or public TLS certificate, omit `--listen`, `--listen-cert`,
+`--listen-key`, and `[listen]`:
+
+```sh
+kixel --control "$CONTROL_URL" --control-token-file ./control.token \
+  --cluster-listen 10.0.0.8:4443 \
+  --expose ssh=127.0.0.1:22 \
+  --dial 127.0.0.1:5432=db
+```
+
+Headless mode requires a mesh reachability path (`--control` with
+`--cluster-listen`, `--cluster-listen`, at least one peer, or at least one
+upstream) and refuses `--listen-cert`, `--listen-key`, and `--auth-key`.
+
 Use a fixed, nonzero UDP port for `--cluster-listen`. An explicit private IP
 pins both the listener and certificate to that address. For DHCP, use
 `--cluster-listen 0.0.0.0:4443` for IPv4 or `--cluster-listen '[::]:4443'`

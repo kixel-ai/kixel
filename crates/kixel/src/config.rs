@@ -101,6 +101,8 @@ pub(crate) struct FileSettings {
     pub(crate) expose: Vec<ExposeMappingFile>,
     pub(crate) dial: Vec<DialMappingFile>,
     pub(crate) allow_non_loopback: bool,
+    #[serde(skip)]
+    pub(crate) has_listen_table: bool,
     /// Everything this wrapper does not own, which moq-relay validates.
     #[serde(flatten)]
     relay: toml::Table,
@@ -147,6 +149,15 @@ impl Cli {
             load_file(path)?
         } else {
             (moq_relay::Config::default(), FileSettings::default())
+        };
+        let public_listener_requested = match relay.listen.config.enabled {
+            Some(enabled) => enabled,
+            None => {
+                file.has_listen_table
+                    || self.listen.is_some()
+                    || self.listen_cert.is_some()
+                    || self.listen_key.is_some()
+            }
         };
         if let Some(value) = file.cluster_listen.take() {
             relay.cluster.listen.bind = Some(parse_bind(&value)?);
@@ -236,6 +247,12 @@ impl Cli {
                 "--control owns stats and cluster.tier"
             );
         }
+        if !public_listener_requested {
+            ensure!(
+                file.auth_key.is_none(),
+                "--auth-key cannot be used when the public listener is disabled"
+            );
+        }
         let auth_key = file
             .auth_key
             .as_ref()
@@ -296,11 +313,47 @@ impl Cli {
         relay.cluster.token = None;
         relay.cluster.standby.get_or_insert(true);
         relay.kixel.enabled = Some(kixel);
-        ensure!(
-            (!relay.listen.config.tls.cert.is_empty() && !relay.listen.config.tls.key.is_empty())
-                || !relay.listen.config.tls.generate.is_empty(),
-            "public listener needs [listen.tls] cert/key, [listen.tls] generate, or --listen-cert and --listen-key"
-        );
+        if public_listener_requested {
+            ensure!(
+                relay.listen.config.tls.cert.is_empty() == relay.listen.config.tls.key.is_empty()
+                    && ((!relay.listen.config.tls.cert.is_empty()
+                        && !relay.listen.config.tls.key.is_empty())
+                        || !relay.listen.config.tls.generate.is_empty()),
+                "public listener needs [listen.tls] cert/key, [listen.tls] generate, or --listen-cert and --listen-key"
+            );
+        } else {
+            relay.listen.config.enabled = Some(false);
+            ensure!(
+                relay.listen.config.tls.cert.is_empty()
+                    && relay.listen.config.tls.key.is_empty()
+                    && relay.listen.config.tls.generate.is_empty(),
+                "--listen-cert, --listen-key, and [listen.tls] cannot be used when the public listener is disabled"
+            );
+            let has_unix = {
+                #[cfg(unix)]
+                {
+                    relay.listen.config.unix != Default::default()
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
+            ensure!(
+                relay.listen.config.bind.is_none()
+                    && relay.listen.config.tcp == Default::default()
+                    && !has_unix
+                    && relay.listen.routing == Default::default(),
+                "public listener settings cannot be used when the public listener is disabled"
+            );
+            ensure!(
+                relay.cluster.listen.bind.is_some()
+                    || (relay.listen.config.reset.secret.is_none()
+                        && relay.listen.config.timeout.is_none()
+                        && relay.listen.config.version.is_empty()),
+                "[listen] timeout, version, and [listen.reset] secret require a public listener or --cluster-listen"
+            );
+        }
         let has_outbound_peer = file.peer.iter().any(|input| match input {
             EndpointInput::Url(_) => true,
             EndpointInput::Object(endpoint) => endpoint.url.is_some(),
@@ -450,6 +503,15 @@ impl Cli {
                 accept,
             });
         }
+        if !public_listener_requested {
+            let has_mesh_path = self.control.is_some()
+                || relay.cluster.listen.bind.is_some()
+                || !relay.cluster.connect.is_empty();
+            ensure!(
+                has_mesh_path,
+                "headless mode (public listener disabled) requires --control, --cluster-listen, at least one active peer, or at least one upstream"
+            );
+        }
         Ok(NodeConfig {
             relay,
             policy: Policy::new(auth_key, admission_peers, revoked_certs, kixel),
@@ -530,6 +592,7 @@ pub(crate) fn load_file(path: &Path) -> Result<(moq_relay::Config, FileSettings)
         anyhow::anyhow!("failed to parse {}{location}", path.display())
     })?;
     let mut table = std::mem::take(&mut settings.relay);
+    settings.has_listen_table = table.contains_key("listen");
     // The scalar `kixel = true` belongs to this wrapper. moq-relay also needs
     // the table form, for its client and peer limits.
     if let Some(KixelSetting::Table(kixel)) = &settings.kixel {

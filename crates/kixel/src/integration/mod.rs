@@ -18,6 +18,7 @@ use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, 
 mod admission;
 mod anycast;
 mod cache;
+mod headless;
 mod lifecycle;
 mod proxy;
 

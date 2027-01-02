@@ -30,6 +30,7 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+mod headless;
 mod reports;
 mod roam;
 
@@ -153,7 +154,9 @@ pub(super) struct Observed {
     pub(super) cluster: moq_relay::cluster::Cluster,
     pub(super) trigger: moq_relay::shutdown::Trigger,
     pub(super) shutdown: moq_relay::shutdown::Observer,
-    pub(super) public: SocketAddr,
+    pub(super) public: Option<SocketAddr>,
+    pub(super) tcp: Option<SocketAddr>,
+    pub(super) cluster_addr: Option<SocketAddr>,
     pub(super) bound: Vec<SocketAddr>,
 }
 
@@ -1559,7 +1562,7 @@ async fn upstream(mesh: &Arc<Mesh>, name: &str, signing: &moq_auth::SigningKey) 
 }
 
 fn upstream_entry(node: &Node, jwt: &str) -> Value {
-    json!({"url":format!("https://localhost:{}/project",node.live.public.port()),"root":"project","token":jwt,"dial":[],"accept":[]})
+    json!({"url":format!("https://localhost:{}/project",node.live.public.unwrap().port()),"root":"project","token":jwt,"dial":[],"accept":[]})
 }
 
 #[tokio::test]
@@ -1654,7 +1657,7 @@ async fn upstreams() {
             .with_credentials(vec![token(&signing, "viewer").parse().unwrap()])
             .connect(url)
     };
-    connect(a.live.public.port())
+    connect(a.live.public.unwrap().port())
         .await
         .unwrap()
         .close()
@@ -1663,7 +1666,7 @@ async fn upstreams() {
     a_panel.snapshot["auth_keys"] = json!([]);
     let mut a = a;
     a_panel.apply(&mut a).await;
-    assert!(connect(a.live.public.port()).await.is_err());
+    assert!(connect(a.live.public.unwrap().port()).await.is_err());
     node.stop().await;
     // With two-phase shutdown, new external clients are refused immediately
     // while the old generation drains, then admitted once the rebuild starts.
@@ -1674,7 +1677,7 @@ async fn upstreams() {
     a_panel.events.send_replace(a_panel.snapshot.clone());
     timeout(WAIT, shutdown.started()).await.unwrap();
     assert!(
-        timeout(WAIT, connect(a.live.public.port()))
+        timeout(WAIT, connect(a.live.public.unwrap().port()))
             .await
             .unwrap()
             .is_err(),
@@ -1682,7 +1685,7 @@ async fn upstreams() {
     );
     drop(guard);
     a.live = observe(&mut a.task, &mut a.rx).await;
-    let viewer = timeout(WAIT, connect(a.live.public.port()))
+    let viewer = timeout(WAIT, connect(a.live.public.unwrap().port()))
         .await
         .unwrap()
         .unwrap();
@@ -2217,7 +2220,7 @@ async fn offline_withdrawal(change: Withdrawal) {
         .close()
         .await
         .unwrap();
-    viewer(node.live.public.port(), &signing)
+    viewer(node.live.public.unwrap().port(), &signing)
         .await
         .unwrap()
         .close()
@@ -2302,7 +2305,7 @@ async fn offline_withdrawal(change: Withdrawal) {
             );
         }
         Withdrawal::Key => {
-            let port = offline.live.public.port();
+            let port = offline.live.public.unwrap().port();
             assert!(
                 viewer(port, &signing).await.is_err(),
                 "removed key still authorizes clients"
@@ -2923,10 +2926,12 @@ async fn control_lifecycle() {
     viewer_cfg.version = vec!["moq-lite-07".parse().unwrap()];
     viewer_cfg.tls.root = vec![edge_panel.path("ca.pem")];
     viewer_cfg.tls.system_roots = Some(false);
-    let viewer_url: url::Url =
-        format!("https://localhost:{}/project", edge_node.live.public.port())
-            .parse()
-            .unwrap();
+    let viewer_url: url::Url = format!(
+        "https://localhost:{}/project",
+        edge_node.live.public.unwrap().port()
+    )
+    .parse()
+    .unwrap();
     let viewer_origin = moq_tokio::origin::spawn();
     let viewer_conn = timeout(
         WAIT,

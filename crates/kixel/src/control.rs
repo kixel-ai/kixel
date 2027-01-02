@@ -317,6 +317,11 @@ async fn serve(
             config.connect.tls.root.clear();
             config.connect.tls.cert = None;
             config.connect.tls.key = None;
+            if !config.listen.config.is_enabled() {
+                config.listen.config.reset.secret = None;
+                config.listen.config.timeout = None;
+                config.listen.config.version.clear();
+            }
         }
         let registry = report::registry();
         let (builder, cluster_trigger) = crate::build_relay(config);
@@ -343,7 +348,11 @@ async fn serve(
         reporter.replace(&plan.reports);
         let mut dials = Dials::default();
         #[cfg(test)]
-        let public = relay.quic_addr().unwrap();
+        let public = relay.quic_addr();
+        #[cfg(test)]
+        let tcp = relay.tcp_addr();
+        #[cfg(test)]
+        let cluster_addr = relay.cluster_addr();
         #[cfg(test)]
         let bound = proxies.bound.clone();
         let plan_now = plan.now;
@@ -375,6 +384,8 @@ async fn serve(
                         trigger: trigger.clone(),
                         shutdown: shutdown.clone(),
                         public,
+                        tcp,
+                        cluster_addr,
                         bound: bound.clone(),
                     });
                 }
