@@ -71,13 +71,13 @@ async fn headless_lifecycle() {
     let mut server = Panel::new(mesh.clone(), "server", false).await;
     let mut client = Panel::new(mesh.clone(), "client", false).await;
 
-    // Give the server a headless TOML with a cluster stateless reset secret so
-    // we also prove `mesh_ca` removal/restoration rebuilds cleanly when
-    // `listen.enabled = false` and `cluster.listen` is temporarily dropped.
+    // Give the server a headless TOML with cluster timeout, version, and
+    // stateless reset secret so we prove revoking every mesh CA rebuilds
+    // cleanly when `listen.enabled = false` and `cluster.listen` is dropped.
     let reset_secret = server.dir.path().join("reset.key");
     fs::write(&reset_secret, "11".repeat(32)).unwrap();
     server.headless(&format!(
-        "[listen]\nenabled = false\n[listen.reset]\nsecret = {:?}\n",
+        "[listen]\nenabled = false\ntimeout = \"15s\"\nversion = [\"moq-lite-07\"]\n[listen.reset]\nsecret = {:?}\n",
         reset_secret.display()
     ));
     // Client uses a completely empty TOML (implicit headless mode).

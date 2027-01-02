@@ -26,9 +26,9 @@ kixel --control "$CONTROL_URL" --control-token-file ./control.token \
   --dial 127.0.0.1:5432=db
 ```
 
-Headless mode requires a mesh reachability path (`--control`,
-`--cluster-listen`, at least one peer, or at least one upstream) and refuses
-`--listen-cert`, `--listen-key`, and `--auth-key`.
+Headless mode requires a mesh reachability path (`--control` with
+`--cluster-listen`, `--cluster-listen`, at least one peer, or at least one
+upstream) and refuses `--listen-cert`, `--listen-key`, and `--auth-key`.
 
 Use a fixed, nonzero UDP port for `--cluster-listen`. An explicit private IP
 pins both the listener and certificate to that address. For DHCP, use

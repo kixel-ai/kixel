@@ -319,6 +319,8 @@ async fn serve(
             config.connect.tls.key = None;
             if !config.listen.config.is_enabled() {
                 config.listen.config.reset.secret = None;
+                config.listen.config.timeout = None;
+                config.listen.config.version.clear();
             }
         }
         let registry = report::registry();

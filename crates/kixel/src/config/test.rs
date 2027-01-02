@@ -911,7 +911,7 @@ bind = "127.0.0.1:5432"
     )
     .unwrap();
 
-    let cases: [(&str, Cli); 11] = [
+    let cases: [(&str, Cli); 12] = [
         ("empty CLI", Cli::default()),
         (
             "empty TOML",
@@ -969,6 +969,20 @@ bind = "127.0.0.1:5432"
                 config: Some(disabled_proxy_toml),
                 ..Default::default()
             },
+        ),
+        (
+            "headless outbound peer with all pins revoked",
+            parse(
+                [
+                    "--mesh-ca=ca.pem",
+                    "--peer-cert=a.pem",
+                    "--peer-key=a.key",
+                    &format!("--peer=moql://hub.example/,cert={}", "ab".repeat(32)),
+                    &format!("--revoked-cert={}", "ab".repeat(32)),
+                    "--dial=127.0.0.1:5432=db",
+                ]
+                .map(OsString::from),
+            ),
         ),
     ];
 
@@ -1161,22 +1175,39 @@ fn headless_refuses_cert_key_auth_key_and_public_listener_settings() {
         assert!(err.contains(needle), "{label}: unexpected error: {err}");
     }
 
-    // `[listen.reset] secret` without `--cluster-listen` is refused when headless.
-    let reset_path = dir.path().join("reset-no-cluster.toml");
-    std::fs::write(
-        &reset_path,
-        "mesh_ca = ['ca.pem']\npeer_cert = 'a.pem'\npeer_key = 'a.key'\npeer = ['moql://peer.example/']\n[listen]\nenabled = false\n[listen.reset]\nsecret = 'reset.key'\n",
-    )
-    .unwrap();
-    let err = Cli {
-        config: Some(reset_path),
-        ..Default::default()
+    // `[listen]` timeout, version, and `[listen.reset] secret` without `--cluster-listen`
+    // are refused when headless.
+    for (index, (label, extra)) in [
+        (
+            "[listen.reset] secret",
+            "[listen.reset]\nsecret = 'reset.key'\n",
+        ),
+        ("[listen] timeout", "timeout = '15s'\n"),
+        ("[listen] version", "version = ['moq-lite-07']\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir
+            .path()
+            .join(format!("orphan-cluster-listen-{index}.toml"));
+        std::fs::write(
+            &path,
+            format!(
+                "mesh_ca = ['ca.pem']\npeer_cert = 'a.pem'\npeer_key = 'a.key'\npeer = ['moql://peer.example/']\n[listen]\nenabled = false\n{extra}"
+            ),
+        )
+        .unwrap();
+        let err = Cli {
+            config: Some(path),
+            ..Default::default()
+        }
+        .resolve()
+        .err()
+        .unwrap_or_else(|| panic!("accepted {label} without --cluster-listen"))
+        .to_string();
+        assert!(err.contains("--cluster-listen"), "{label}: {err}");
     }
-    .resolve()
-    .err()
-    .unwrap()
-    .to_string();
-    assert!(err.contains("[listen.reset] secret"), "{err}");
 }
 
 #[test]

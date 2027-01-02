@@ -347,16 +347,11 @@ impl Cli {
                 "public listener settings cannot be used when the public listener is disabled"
             );
             ensure!(
-                relay.listen.config.reset.secret.is_none() || relay.cluster.listen.bind.is_some(),
-                "[listen.reset] secret requires a public listener or --cluster-listen"
-            );
-            let has_mesh_path = self.control.is_some()
-                || relay.cluster.listen.bind.is_some()
-                || !file.peer.is_empty()
-                || !file.upstream.is_empty();
-            ensure!(
-                has_mesh_path,
-                "headless mode (public listener disabled) requires --control, --cluster-listen, at least one peer, or at least one upstream"
+                relay.cluster.listen.bind.is_some()
+                    || (relay.listen.config.reset.secret.is_none()
+                        && relay.listen.config.timeout.is_none()
+                        && relay.listen.config.version.is_empty()),
+                "[listen] timeout, version, and [listen.reset] secret require a public listener or --cluster-listen"
             );
         }
         let has_outbound_peer = file.peer.iter().any(|input| match input {
@@ -507,6 +502,15 @@ impl Cli {
                 dial,
                 accept,
             });
+        }
+        if !public_listener_requested {
+            let has_mesh_path = self.control.is_some()
+                || relay.cluster.listen.bind.is_some()
+                || !relay.cluster.connect.is_empty();
+            ensure!(
+                has_mesh_path,
+                "headless mode (public listener disabled) requires --control, --cluster-listen, at least one active peer, or at least one upstream"
+            );
         }
         Ok(NodeConfig {
             relay,
