@@ -3,13 +3,11 @@
 
 use std::{
     ffi::OsStr,
-    path::Path,
     process::{Command, Output},
 };
 
-use proptest::prelude::*;
-
 const SECRET: &str = "s3cr3t-value";
+const CONTROL: &str = "--control=https://kixel.example/v1/projects/p/sites/s/nodes/n";
 const LISTEN: [&str; 2] = ["--listen-cert=public.pem", "--listen-key=public.key"];
 /// Past parsing, a node without listener credentials always stops here.
 const PARSED: &str = "public listener needs";
@@ -87,7 +85,6 @@ fn help_documents_variables_even_beside_a_typo() {
 
 #[test]
 fn diagnostics_never_echo_a_token() {
-    const CONTROL: &str = "--control=https://kixel.example/v1/projects/p/sites/s/nodes/n";
     let invalid = format!("{SECRET}\n");
     for token in [SECRET, &invalid] {
         let attached = [
@@ -109,6 +106,61 @@ fn diagnostics_never_echo_a_token() {
             assert!(!error.contains(SECRET), "{args:?}: {error}");
         }
     }
+}
+
+#[test]
+fn raw_tokens_after_separator_are_redacted() {
+    for flag in ["--token", "--control-token"] {
+        let attached = format!("{flag}={SECRET}");
+        for (args, diagnostic) in [
+            (
+                &["--", flag, SECRET][..],
+                "unexpected positional argument".to_owned(),
+            ),
+            (&["--", &attached], format!("unrecognized argument: {flag}")),
+        ] {
+            let error = refusal::<&str>(&[], args);
+            assert!(!error.contains(SECRET), "{error}");
+            assert!(error.contains(&diagnostic), "{error}");
+        }
+    }
+}
+
+#[test]
+fn invalid_control_token_files_never_echo_contents() {
+    let dir = tempfile::tempdir().unwrap();
+    let malformed = dir.path().join("malformed.token");
+    std::fs::write(&malformed, format!("{SECRET}\nmore")).unwrap();
+    let malformed_flag = format!("--control-token-file={}", malformed.display());
+    let error = refusal::<&str>(&[], &[CONTROL, &malformed_flag]);
+    assert!(error.contains("invalid control token"), "{error}");
+    assert!(!error.contains(SECRET), "{error}");
+
+    let non_utf8 = dir.path().join("non-utf8.token");
+    let mut bytes = SECRET.as_bytes().to_vec();
+    bytes.push(0xff);
+    std::fs::write(&non_utf8, &bytes).unwrap();
+    let non_utf8_flag = format!("--control-token-file={}", non_utf8.display());
+    let error = refusal::<&str>(&[], &[CONTROL, &non_utf8_flag]);
+    assert!(error.contains("failed to read token file"), "{error}");
+    assert!(!error.contains(SECRET), "{error}");
+}
+
+#[test]
+fn control_refuses_upstream_token_file_without_echoing_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream_token = dir.path().join(SECRET);
+    std::fs::write(&upstream_token, SECRET).unwrap();
+    let error = refusal(
+        &[
+            ("XDG_STATE_HOME", dir.path().as_os_str()),
+            ("KIXEL_CONTROL_TOKEN", OsStr::new(SECRET)),
+            ("KIXEL_TOKEN_FILE", upstream_token.as_os_str()),
+        ],
+        &[CONTROL],
+    );
+    assert!(error.contains("--control owns"), "{error}");
+    assert!(!error.contains(SECRET), "{error}");
 }
 
 #[cfg(unix)]
@@ -156,8 +208,7 @@ fn token_file_precedence_is_flag_then_environment_then_config() {
         ("", &[&config], "config"),
     ] {
         let error = read(env, args);
-        let path = Path::new("/missing").join(path);
-        let expected = format!("failed to read token file {}", path.display());
+        let expected = format!("failed to read token file /missing/{path}");
         assert!(error.contains(&expected), "{error}");
     }
     assert!(read("", &[]).contains("needs token_file or KIXEL_TOKEN_FILE"));
@@ -175,15 +226,21 @@ fn token_file_precedence_is_flag_then_environment_then_config() {
     }
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(32))]
-    #[test]
-    fn any_undeclared_name_is_refused_without_its_value(
-        suffix in "[A-Z][A-Z0-9_]{0,15}", value in "[a-z]{12}",
-    ) {
-        let name = format!("KIXEL_{suffix}");
-        prop_assume!(!["KIXEL_TOKEN_FILE", "KIXEL_CONTROL_TOKEN", "KIXEL_INSTALL_DIR"].contains(&name.as_str()));
-        let error = refusal(&[(name.as_str(), &value)], &LISTEN);
-        prop_assert!(error.contains(&name) && !error.contains(&value), "{error}");
+#[test]
+fn undeclared_kixel_variables_are_refused_without_values() {
+    for name in [
+        "KIXEL_A",
+        "KIXEL_TOKEN",
+        "KIXEL_FOO_BAR",
+        "KIXEL_CONTROL_TOKEN_FILE",
+        "KIXEL_123",
+    ] {
+        let error = refusal(&[(name, SECRET)], &LISTEN);
+        assert!(
+            error.contains("unknown environment variable"),
+            "{name}: {error}"
+        );
+        assert!(error.contains(name), "{name}: {error}");
+        assert!(!error.contains(SECRET), "{name}: {error}");
     }
 }

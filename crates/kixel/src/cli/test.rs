@@ -118,6 +118,21 @@ proptest! {
         let args = prefix.into_iter().chain([format!("--token={secret}")]).map(Into::into);
         prop_assert_eq!(Cli::parse(args).unwrap_err(), "unrecognized argument: --token");
     }
+
+    #[test]
+    fn undeclared_kixel_names_trigger_environment_refusal(suffix in "[A-Z0-9_]{1,32}") {
+        let name = format!("KIXEL_{suffix}");
+        let known = ["KIXEL_TOKEN_FILE", "KIXEL_CONTROL_TOKEN", "KIXEL_INSTALL_DIR"];
+        prop_assume!(!known.contains(&name.as_str()));
+        // Exercise the parser's classifier without changing the process environment.
+        let unknown = usage_rs::env::unknown(
+            UsageCli::spec().root,
+            "KIXEL_",
+            &known[1..],
+            known.into_iter().chain([name.as_str()]).map(OsStr::new),
+        );
+        prop_assert_eq!(unknown, [name]);
+    }
 }
 
 #[cfg(unix)]
