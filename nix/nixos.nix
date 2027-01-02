@@ -52,7 +52,7 @@ let
   hasUrlUserinfo = value:
     builtins.match "${urlPrefix}[^/?#\\\\]*@.*" value != null;
   hasUrlJwt = value:
-    builtins.match "${urlPrefix}[^?#]*\\?([^#]*&)?([jJ]|%[46][aA])([wW]|%[57]7)([tT]|%[57]4)([=&#, ].*)?" value != null;
+    builtins.match "[^?#]*\\?([^#]*&)?([jJ]|%[46][aA])([wW]|%[57]7)([tT]|%[57]4)([=&#, ].*)?" value != null;
   hasUrlCredentials = value:
     lib.isString value && (
       let cleaned = cleanUrl value;

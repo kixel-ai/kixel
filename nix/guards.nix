@@ -82,6 +82,7 @@ let
     jwt-empty = "https://relay.example/root?a=1&jwt";
     jwt-tab = "https://relay.example/root?j\twt=dummy-token";
     jwt-special-no-slashes = "https:relay.example/root?jwt=dummy-token";
+    jwt-schemeless = "relay.example/root?jwt=dummy-token";
     jwt-encoded-upper = "https://relay.example/root?%6Awt=dummy-token";
     jwt-encoded-all = "https://relay.example/root?a=1&%6a%77%74=dummy-token";
     jwt-encoded-mid = "https://relay.example/root?j%77t=dummy-token";
