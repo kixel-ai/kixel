@@ -1,11 +1,6 @@
 //! Fan-out, route choice, and admission of relayed broadcasts.
 
-use std::{
-    collections::BTreeSet,
-    path::Path,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
@@ -14,7 +9,10 @@ use moq_net::{frame::Frame, origin::RouteKind, track::Info};
 use moq_relay::{cluster, sim};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 
-use super::{Fixture, IdentityFiles, finish_group, start_node, stop_node, tenant_client};
+use super::{
+    Fixture, IdentityFiles, TEST_TIMEOUT, finish_group, start_node, stop_node, tenant_client,
+    within,
+};
 use crate::test::{prefixes, resolve, tls_request};
 use crate::{LOCAL_COST, PeerAdmission, Policy};
 
@@ -78,7 +76,7 @@ async fn cluster_request(
     if let Some(jwt) = jwt {
         url.query_pairs_mut().append_pair("jwt", jwt);
     }
-    let connection = kio::clock::timeout(Duration::from_secs(10), client.connect(url))
+    let connection = kio::clock::timeout(TEST_TIMEOUT, client.connect(url))
         .await
         .context("cluster connect timeout")?
         .context("cluster connect")?;
@@ -99,21 +97,24 @@ async fn connect_viewer(
     let url: url::Url = format!("https://localhost:{}/tenant-a", public.port())
         .parse()
         .expect("viewer URL");
-    let session = kio::clock::timeout(Duration::from_secs(10), client.connect(url))
+    let session = kio::clock::timeout(TEST_TIMEOUT, client.connect(url))
         .await
         .context("viewer connect timeout")?
         .context("viewer connect")?;
-    let broadcast = origin
-        .consume()
-        .request("cam", None)
+    let broadcast = kio::clock::timeout(TEST_TIMEOUT, origin.consume().request("cam", None))
         .await
+        .context("viewer request timeout")?
         .context("viewer request")?;
-    let subscriber = broadcast
-        .track("video")
-        .context("viewer video track")?
-        .subscribe(None)
-        .await
-        .context("viewer subscribe")?;
+    let subscriber = kio::clock::timeout(
+        TEST_TIMEOUT,
+        broadcast
+            .track("video")
+            .context("viewer video track")?
+            .subscribe(None),
+    )
+    .await
+    .context("viewer subscribe timeout")?
+    .context("viewer subscribe")?;
     Ok((session, origin, subscriber))
 }
 
@@ -143,7 +144,7 @@ async fn publish_live(
         .parse()
         .expect("publisher URL");
     let session = kio::clock::timeout(
-        Duration::from_secs(10),
+        TEST_TIMEOUT,
         client.with_publisher(origin.consume()).connect(url),
     )
     .await
@@ -202,20 +203,26 @@ fn publish_track(
 }
 
 async fn hold_track(origin: &moq_net::origin::Producer, path: &str) -> moq_net::track::Subscriber {
-    let broadcast = origin
-        .consume()
-        .follow(path, None)
-        .expect("follow")
-        .available()
-        .await
-        .expect("route lookup")
-        .expect("broadcast available");
-    broadcast
-        .track("video")
-        .expect("video track")
-        .subscribe(None)
-        .await
-        .expect("subscribe")
+    let broadcast = within(
+        "broadcast available",
+        origin
+            .consume()
+            .follow(path, None)
+            .expect("follow")
+            .available(),
+    )
+    .await
+    .expect("route lookup")
+    .expect("broadcast available");
+    within(
+        "track subscribe",
+        broadcast
+            .track("video")
+            .expect("video track")
+            .subscribe(None),
+    )
+    .await
+    .expect("subscribe")
 }
 
 #[test]
@@ -244,27 +251,30 @@ fn single_upstream_copy_is_shared_and_closes_when_idle() {
             .expect("group");
         finish_group(group);
         for subscriber in &mut subscribers {
-            let mut group = subscriber
-                .recv_group()
+            let mut group = within("receive group", subscriber.recv_group())
                 .await
                 .expect("receive group")
                 .expect("published group");
-            let frame = group
-                .read_frame()
+            let frame = within("read frame", group.read_frame())
                 .await
                 .expect("read frame")
                 .expect("published frame");
             assert_eq!(&frame.payload[..], b"frame");
         }
         let mut upstream_demand = upstream_track.clone();
-        let demand = kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter))
-            .await
-            .expect("upstream demand");
+        let demand = within(
+            "upstream demand",
+            kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter)),
+        )
+        .await
+        .expect("upstream demand");
         assert!(
             demand.is_some(),
             "one upstream demand serves all three local viewers"
         );
-        let upstream_session = accepted.next().await.expect("upstream connection");
+        let upstream_session = within("upstream connection", accepted.next())
+            .await
+            .expect("upstream connection");
         assert_eq!(
             net.accepted("upstream"),
             1,
@@ -272,9 +282,12 @@ fn single_upstream_copy_is_shared_and_closes_when_idle() {
         );
 
         drop(subscribers);
-        let idle = kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter))
-            .await
-            .expect("idle demand");
+        let idle = within(
+            "idle demand",
+            kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter)),
+        )
+        .await
+        .expect("idle demand");
         assert!(idle.is_none(), "idle edge closes its upstream subscription");
         drop(upstream_session);
     });
@@ -287,20 +300,10 @@ fn upstream_links_never_transit_between_upstreams() {
         let a = sim::relay_origin();
         let b = sim::relay_origin();
         let _a_sessions = net.upstream("a", &a);
-        let _b_sessions = net.upstream("b", &b);
-        let events = Arc::new(Mutex::new(Vec::new()));
+        // `sim::Net::upstream` attaches a throwaway subscriber origin; wire `b`
+        // as its own subscriber so routes offered by `edge` surface on `b`.
+        let mut b_accepted = net.listen("b");
         let mut announced = b.consume().routes();
-        let seen = events.clone();
-        drop(kio::clock::sim::spawn(async move {
-            while let Some(event) = announced.next().await {
-                if matches!(
-                    event.kind,
-                    RouteKind::Start | RouteKind::Update | RouteKind::Restart
-                ) {
-                    seen.lock().unwrap().push(event.announce.prefix.to_string());
-                }
-            }
-        }));
 
         let edge = edge_cluster(
             &net,
@@ -311,6 +314,21 @@ fn upstream_links_never_transit_between_upstreams() {
             ],
         )
         .await;
+        let (link, version) = within("upstream B connection", b_accepted.next())
+            .await
+            .expect("upstream B link");
+        let server = moq_net::Server::new()
+            .with_versions(version.into())
+            .with_publisher(b.consume())
+            .with_subscriber(b.clone());
+        let (_b_session, driver) = within(
+            "upstream B handshake",
+            server.accept(moq_net::clock::Instant::now(), link),
+        )
+        .await
+        .expect("upstream B session");
+        drop(kio::clock::sim::spawn(moq_net::clock::run(driver)));
+
         let (_published, track) = publish_track(&a, "tenant-a/cam");
         let mut viewer = hold_track(&edge.origin, "tenant-a/cam").await;
         let group = track
@@ -320,21 +338,39 @@ fn upstream_links_never_transit_between_upstreams() {
             ))
             .expect("group");
         finish_group(group);
-        let mut group = viewer
-            .recv_group()
+        let mut group = within("receive group", viewer.recv_group())
             .await
             .expect("receive group")
             .expect("published group");
-        let frame = group
-            .read_frame()
+        let frame = within("read frame", group.read_frame())
             .await
             .expect("read frame")
             .expect("published frame");
         assert_eq!(&frame.payload[..], b"frame");
-        assert!(
-            events.lock().unwrap().is_empty(),
-            "upstream A's route was not offered to upstream B"
-        );
+
+        let _marker = edge
+            .origin
+            .route("tenant-a/local", Default::default())
+            .expect("local marker route");
+        within("upstream B marker route", async {
+            while let Some(event) = announced.next().await {
+                if matches!(
+                    event.kind,
+                    RouteKind::Start | RouteKind::Update | RouteKind::Restart
+                ) {
+                    let path = event.announce.prefix.as_str();
+                    assert_ne!(
+                        path, "tenant-a/cam",
+                        "upstream A's route was offered to upstream B"
+                    );
+                    if path == "tenant-a/local" {
+                        return;
+                    }
+                }
+            }
+            panic!("upstream B origin closed before marker route");
+        })
+        .await;
     });
 }
 
@@ -388,19 +424,21 @@ fn local_mtls_peer_grant_carries_a_broadcast_over_the_local_link() {
             ))
             .expect("group");
         finish_group(group);
-        let mut group = viewer
-            .recv_group()
+        let mut group = within("receive local peer group", viewer.recv_group())
             .await
             .expect("receive group")
             .expect("published group");
-        let frame = group
-            .read_frame()
+        let frame = within("read local peer frame", group.read_frame())
             .await
             .expect("read frame")
             .expect("published frame");
         assert_eq!(&frame.payload[..], b"local-peer");
         assert_eq!(net.accepted("peer"), 1);
-        drop(accepted.next().await.expect("peer connection"));
+        drop(
+            within("peer connection", accepted.next())
+                .await
+                .expect("peer connection"),
+        );
     });
 }
 
@@ -569,7 +607,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     let (_upstream_session, _upstream_route, upstream_track) =
         publish_live(upstream_client, upstream.public, b"upstream-route").await;
 
-    let upstream_cost = kio::clock::timeout(Duration::from_secs(10), async {
+    let upstream_cost = kio::clock::timeout(TEST_TIMEOUT, async {
         while let Some(event) = routes.next().await {
             if event.announce.prefix.as_str() == "tenant-a/cam"
                 && matches!(
@@ -600,28 +638,29 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         );
     }
     let mut upstream_demand = upstream_track.clone();
-    let demand = kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter))
-        .await
-        .expect("upstream demand");
+    let demand = within(
+        "upstream demand",
+        kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter)),
+    )
+    .await
+    .expect("upstream demand");
     assert!(
         demand.is_some(),
         "three JWT subscribers share one upstream subscription"
     );
     for (_, _, subscriber) in &mut viewers {
-        let mut group = subscriber
-            .recv_group()
+        let mut group = within("viewer group", subscriber.recv_group())
             .await
             .expect("viewer group")
             .expect("viewer track open");
-        let frame = group
-            .read_frame()
+        let frame = within("viewer frame", group.read_frame())
             .await
             .expect("viewer frame")
             .expect("frame");
         assert_eq!(&frame.payload[..], b"upstream-route");
     }
     drop(viewers);
-    let idle = kio::clock::timeout(Duration::from_secs(10), async {
+    let idle = kio::clock::timeout(TEST_TIMEOUT, async {
         loop {
             if kio::wait(|waiter| upstream_demand.poll_subscription_changed(waiter))
                 .await
@@ -639,7 +678,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
     let local_client = tenant_client(&mesh.root, &jwt);
     let (_local_session, _local_route, _local_track) =
         publish_live(local_client, local.public, b"local-route").await;
-    let local_cost = kio::clock::timeout(Duration::from_secs(10), async {
+    let local_cost = kio::clock::timeout(TEST_TIMEOUT, async {
         while let Some(event) = routes.next().await {
             if event.announce.prefix.as_str() == "tenant-a/cam"
                 && matches!(
@@ -666,13 +705,11 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
         connect_viewer(&mesh.root, &jwt, edge.public)
             .await
             .expect("connect local viewer");
-    let mut group = viewer
-        .recv_group()
+    let mut group = within("local viewer group", viewer.recv_group())
         .await
         .expect("local viewer group")
         .expect("local viewer track open");
-    let frame = group
-        .read_frame()
+    let frame = within("local viewer frame", group.read_frame())
         .await
         .expect("local viewer frame")
         .expect("local frame");
@@ -685,7 +722,7 @@ async fn live_nodes_use_mtls_jwt_and_prefer_the_cheaper_local_route() {
 
 async fn expect_revoked(session: moq_tokio::Connection) {
     let _ = kio::clock::timeout(
-        Duration::from_secs(10),
+        TEST_TIMEOUT,
         kio::wait(|waiter| session.poll_closed(waiter)),
     )
     .await
