@@ -110,13 +110,16 @@ fn diagnostics_never_echo_a_token() {
 fn raw_tokens_after_separator_are_redacted() {
     for flag in ["--token", "--control-token"] {
         let attached = format!("{flag}={SECRET}");
-        for args in [&["--", flag, SECRET][..], &["--", &attached]] {
+        for (args, diagnostic) in [
+            (
+                &["--", flag, SECRET][..],
+                format!("unexpected argument '{flag}'"),
+            ),
+            (&["--", &attached], format!("unrecognized argument: {flag}")),
+        ] {
             let error = refusal::<&str>(&[], args);
-            assert!(
-                error.contains(&format!("unrecognized argument: {flag}")),
-                "{error}"
-            );
             assert!(!error.contains(SECRET), "{error}");
+            assert!(error.contains(&diagnostic), "{error}");
         }
     }
 }

@@ -313,7 +313,7 @@ async fn anycast_push_buffer_bounds_pending_groups() {
             moq_net::Path::new("tenant-a/buffered").expect("listener path"),
         ))
         .expect("listener claim");
-    let (_producer_link, producer_port, _producer_switch) =
+    let (producer_link, producer_port, _producer_switch) =
         anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, false))
             .await
             .expect("producer link");
@@ -438,6 +438,7 @@ async fn anycast_push_buffer_bounds_pending_groups() {
     within("high publish completion", high_publish.closed())
         .await
         .expect("high publish completion");
+    producer_link.close(CloseCode::NO_ERROR, "done");
     stop_node(node.running).await;
 }
 
@@ -445,7 +446,7 @@ async fn anycast_push_buffer_bounds_pending_groups() {
 async fn anycast_push_and_listen_grants_are_directional() {
     let node = start_anycast_node().await;
 
-    let (_listener_link, _listener_port, listener_switch) =
+    let (listener_link, _listener_port, listener_switch) =
         anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
             .await
             .expect("listener link");
@@ -455,7 +456,7 @@ async fn anycast_push_and_listen_grants_are_directional() {
         ))
         .expect("listener claim");
     wait_for_listener(&node, "refused").await;
-    let (_publisher_link, publisher_port, _publisher_switch) =
+    let (publisher_link, publisher_port, _publisher_switch) =
         anycast_link(&node, &anycast_jwt(&node.fixture.signing, false, true))
             .await
             .expect("publisher link");
@@ -508,10 +509,9 @@ async fn anycast_push_and_listen_grants_are_directional() {
         .with_push([Prefix::all()])
         .with_listen(["z-marker".parse::<Prefix>().unwrap()]);
     let jwt = node.fixture.signing.sign(&scoped).expect("scoped JWT");
-    let (_denied_link, _denied_port, denied_listener_switch) =
-        anycast_link(&node, &jwt.to_string())
-            .await
-            .expect("scoped-listen link");
+    let (denied_link, _denied_port, denied_listener_switch) = anycast_link(&node, &jwt.to_string())
+        .await
+        .expect("scoped-listen link");
     let denied_listener = denied_listener_switch
         .listen(push::Claim::new(
             moq_net::Path::new("refused-listen").expect("denied listener path"),
@@ -524,7 +524,7 @@ async fn anycast_push_and_listen_grants_are_directional() {
         .expect("marker listener claim");
     wait_for_listener(&node, "z-marker").await;
 
-    let (_all_publisher_link, all_publisher_port, _all_publisher_switch) =
+    let (all_publisher_link, all_publisher_port, _all_publisher_switch) =
         anycast_link(&node, &anycast_jwt(&node.fixture.signing, true, true))
             .await
             .expect("all-rights publisher link");
@@ -549,5 +549,15 @@ async fn anycast_push_and_listen_grants_are_directional() {
         ),
         "a marker-only grant listened outside its scope: {result:?}"
     );
+    // Close the clients before the relay starts its graceful drain.
+    for link in [
+        listener_link,
+        publisher_link,
+        push_only_link,
+        denied_link,
+        all_publisher_link,
+    ] {
+        link.close(CloseCode::NO_ERROR, "done");
+    }
     stop_node(node.running).await;
 }
