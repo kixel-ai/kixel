@@ -89,27 +89,34 @@ Implementation guidance:
      `draining.started()` and aborting readers with `Error::Dropped`.
 2. **Isolate `.kixel/` node reports (`rattle/kixel_policy`, `policy.rs`,
    `control/report.rs`, `control/snapshot.rs`):**
-   - In `rattle/kixel_policy`, reserve the `.kixel` namespace from client JWT
-     and mTLS peer **subscribe** grants with an AnTT theorem so explicit
-     `.kixel` / `.kixel/...` subscribe prefixes or roots are refused/stripped,
-     without blocking authorized uplink JWT `publish` grants targeting
-     `.kixel/node/<id>` (used by edge-to-hub deployments and
-     `control/test/reports.rs:296-305`).
+   - In `rattle/kixel_policy`, reserve the `.kixel` path segment at **any**
+     position in client JWT and mTLS peer **subscribe** roots or prefixes with
+     an AnTT theorem (so explicit `.kixel/...` and `<root>/.kixel/...`
+     subscribe prefixes or roots are refused/stripped), without blocking
+     authorized uplink JWT `publish` grants targeting `.kixel/node/<id>` (used
+     by edge-to-hub deployments and `control/test/reports.rs:296-305`).
    - Verified on pinned `moq-dev/moq` (`eab0fa3`): `RouteOptions::hidden()` only
      defers visibility until `Route::announce()`, and `.`-prefixed paths only
      suppress `announced()` discovery (`origin::Consumer::discovery(false)`),
-     not explicit `request("<root>/.kixel/node/<id>")`. Because
-     `moq_auth::Grant::subscribe` lacks `exclude`/`exclude_hidden` today, bump
-     `moq-dev/moq` (`just moq-bump`) once
-     [moq-dev/moq#15265](https://github.com/moq-dev/moq/issues/15265) lands and
-     exclude `.kixel` on client JWT and mTLS peer subscribe grants so wildcard
-     `subscribe: [""]` clients and `Prefixes::all()` peers are refused on
-     explicit `request()`.
-   - Add real-node integration refusal tests where both a wildcard public JWT
-     client and an mTLS peer explicitly request `<root>/.kixel/node/<id>` and
-     are refused, while the upstream still receives live totals (updating the
-     peer visibility assertions in `control/test/reports.rs:209,262` and
-     verifying each refusal fails if the guard is removed).
+     not explicit `request("<root>/.kixel/node/<id>")`. Furthermore, top-level
+     `origin::Consumer::exclude(".kixel")` only blocks `<grant_root>/.kixel`,
+     leaving `<uplink_root>/.kixel/node/<id>` (such as `project/.kixel/node/edge`)
+     readable to a `root: ""` wildcard client (`subscribe: [""]`) or an mTLS
+     peer with `Prefixes::all()`. Bump `moq-dev/moq` (`just moq-bump`) once
+     [moq-dev/moq#15265](https://github.com/moq-dev/moq/issues/15265) lands
+     `Grant::subscribe.exclude_hidden` (matching `Publish::exclude_hidden`,
+     blocking any `.`-prefixed segment at any depth below non-hidden subscribe
+     prefixes), and populate it on client JWT and mTLS peer subscribe grants so
+     wildcard clients and peers are refused with `Unauthorized` on explicit
+     `request()` for both empty and non-empty uplink roots.
+   - Add real-node integration refusal tests covering **both** empty uplink
+     root (`.kixel/node/<id>`) and non-empty uplink root
+     (`project/.kixel/node/<id>`) where a root-level (`root: ""`) wildcard
+     public JWT client (`subscribe: [""]`) and an mTLS peer (`Prefixes::all()`)
+     explicitly request the report and are refused, while the upstream still
+     receives live totals (updating the peer visibility assertions in
+     `control/test/reports.rs:209,262` and verifying each refusal fails if the
+     guard is removed).
 3. **Fix `Snapshot::plan` and `Dials::apply` (`control/snapshot.rs`):**
    - Capture `now: Wall` once in `Snapshot::plan` and carry it in `Plan` for
      `Dials::apply` so NTP backward steps between `plan` and `apply` cannot
@@ -170,7 +177,7 @@ EOF/reconnect/Content-Type/incremental-chunk bounds, `just ci`,
 
 ## Waiting
 
-- moq-dev/moq: [moq-dev/moq#15265](https://github.com/moq-dev/moq/issues/15265) exposes subscriber prefix exclusions on `moq_auth::Grant::subscribe` (wired to `origin::Consumer::exclude` in `moq-relay`) so wildcard `subscribe: [""]` clients and `Prefixes::all()` mTLS peers cannot explicitly `request()` `<root>/.kixel/node/<id>`. Check: `moq_auth::Grant::subscribe` on `moq-dev/moq` `main` supports prefix/hidden exclusion and `moq-relay` enforces it on explicit `request()`.
+- moq-dev/moq: [moq-dev/moq#15265](https://github.com/moq-dev/moq/issues/15265) adds `Grant::subscribe.exclude_hidden` (blocking any `.`-prefixed segment at any depth below non-hidden subscribe prefixes, mirroring `Publish::exclude_hidden`) and wires it into `moq-relay` so a root-level (`root: ""`) wildcard client (`subscribe: [""]`) or `Prefixes::all()` mTLS peer cannot explicitly `request()` `<uplink_root>/.kixel/node/<id>` even when `<uplink_root>` is non-empty. Check: `moq_auth::Grant::subscribe` on `moq-dev/moq` `main` supports hidden-segment exclusion below non-hidden prefixes and `moq-relay` refuses explicit `request("project/.kixel/node/edge")` from a `root: ""` wildcard subscriber with `Unauthorized`.
 
 ## Closes
 

@@ -37,14 +37,18 @@ Implementation guidance:
    `control/snapshot.rs`):**
    - Replace `report::registry()`'s `Storage::Full` +
      `with_max_entries_per_prefix(0)` with the upstream tier-preserving
-     aggregate registry excluding the reserved internal report prefix (for
-     example `.kixel-internal`).
-   - Run one totals-only `moq_stats::Producer` per relay generation at the
-     internal report path, coordinated with `Relay::accepted_left()` and
+     aggregate registry excluding the reserved internal report prefix
+     `.kixel/self`.
+   - Run one totals-only `moq_stats::Producer` per relay generation at
+     `.kixel/self/node/<id>` (placed directly beneath `.kixel/` so it is
+     automatically covered by `m1`'s `.kixel` AnTT reservation and
+     `Grant::subscribe.exclude_hidden` without adding a separate access guard),
+     coordinated with `Relay::accepted_left()` and
      `moq_stats::Producer::finish()` on graceful drain.
    - In `crates/kixel/src/control/snapshot.rs`, mount that single internal
      broadcast read-only onto every control uplink `Peer` at exact path
-     `.kixel/node/<id>` via `Peer::with_mount_exact`.
+     `.kixel/node/<id>` via `Peer::with_mount_exact(format!(".kixel/node/{id}"), format!(".kixel/self/node/{id}"))`
+     (disjoint from `.kixel/node/<id>` even when an uplink root is `""`).
    - Delete the hand-rolled `Reporter` / `Report` / `totals()` / `timestamp()`
      code in `crates/kixel/src/control/report.rs`.
 3. **End-to-end real-node tests (`crates/kixel/src/control/test/reports.rs`):**
@@ -58,7 +62,7 @@ Implementation guidance:
    - Verify `Peer::with_mount_exact` refuses suffix requests such as
      `<root>/.kixel/node/<id>/extra` with `Unauthorized`, and verify wildcard
      clients and mTLS peers remain refused on both `<root>/.kixel/node/<id>`
-     and the internal mount target (verifying refusal tests fail if guards are
+     and `.kixel/self/node/<id>` (verifying refusal tests fail if guards are
      removed).
 
 Tests: `just ci`, `nix build .#kixel --no-link`, and native Linux

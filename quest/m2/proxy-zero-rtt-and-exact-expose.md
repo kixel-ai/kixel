@@ -9,9 +9,11 @@ proxies:
 1. **TCP 0-RTT early data (`crates/kixel/src/proxy.rs`):** stop blocking
    `proxy_tcp_to_tunnel` behind `dialed.answer.accepted()` in `open_tunnel`;
    stream client TCP bytes into `dialed.send` immediately upon
-   `tunnels.dial(...)` while concurrently awaiting `dialed.answer.accepted()`
-   (bounded by `dial_timeout()`), so initial client bytes fly alongside `DIAL`
-   and benefit from `kixel-net`'s `pipe::Replay` on `NO_CAPACITY` failover.
+   `tunnels.dial(...)` up to `kixel-net`'s replay buffer budget while
+   concurrently awaiting `dialed.answer.accepted()` (bounded by
+   `dial_timeout()`), then resume unbounded streaming once accepted, so initial
+   client bytes fly alongside `DIAL` while preserving `kixel-net`'s
+   `pipe::Replay` failover on `NO_CAPACITY`.
 2. **Exact-path matching on static `--expose` (`crates/kixel/src/proxy.rs`,
    `crates/kixel/src/udp.rs`):** refuse any incoming TCP tunnel or UDP flow
    whose `incoming.path() != incoming.prefix()` with `RefuseCode::UNROUTABLE`
@@ -62,12 +64,23 @@ Implementation guidance:
    - In `open_tunnel` / `run_dial`, dial with
      `kixel_net::stream::Dial::new(path).with_protocol("tcp")`.
    - Split the accepted `ProxyTcp` immediately after `tunnels.dial(...)`
-     succeeds and run `proxy_tcp_to_tunnel(read, dialed.send)` concurrently
-     with `tokio::time::timeout(dial_timeout(), dialed.answer.accepted())`
-     followed by `proxy_tunnel_to_tcp(recv, write)`. If `answer.accepted()`
-     times out or returns an error (such as `Refused`), cancel the send half
-     cleanly and keep `tunnel_eof = false` so `ProxyTcp::drop` still delivers
-     `SO_LINGER(0)` RST to the local client.
+     succeeds and run pre-accept sending concurrently with
+     `tokio::time::timeout(dial_timeout(), dialed.answer.accepted())`:
+     - **Preserve `pipe::Replay` on `NO_CAPACITY` failover:** cap total bytes
+       read from the local TCP socket and written into `dialed.send` **before**
+       `accepted()` resolves to `kixel-net`'s replay buffer budget
+       (`kixel_net::stream::Limits::default().buffer`, i.e. 64 KiB, or the
+       relay's configured `kixel` stream buffer when smaller), then pause
+       reading until `accepted()` resolves (because `kixel-net/src/stream/pipe.rs:258-261`
+       releases `pipe::Replay` once early bytes exceed `Limits::buffer`, which
+       would turn a retryable `NO_CAPACITY` into a fatal reset). Once
+       `accepted()` returns `Ok(recv)`, resume full unbounded
+       `proxy_tcp_to_tunnel(read, send)` alongside
+       `proxy_tunnel_to_tcp(recv, write)`.
+     - If `answer.accepted()` times out or returns an error (such as
+       `Refused`), cancel the send half cleanly and keep `tunnel_eof = false`
+       so `ProxyTcp::drop` still delivers `SO_LINGER(0)` RST to the local
+       client.
    - In `run_expose` (before acquiring a permit or connecting to the local TCP
      target):
      - if `incoming.path() != incoming.prefix()`, refuse with
@@ -79,11 +92,15 @@ Implementation guidance:
      the local UDP target): if `incoming.path() != incoming.prefix()`, refuse
      with `RefuseCode::UNROUTABLE`.
 4. **End-to-end real-node tests (`crates/kixel/src/integration/proxy.rs`):**
-   - **TCP 0-RTT early data:** verify a client sending payload immediately on
-     local TCP accept delivers those bytes as soon as the remote accepts
-     (without blocking send behind `accepted()`), and verify a refused dial
-     after early bytes are written still triggers a clean `SO_LINGER(0)` RST on
-     the local TCP socket.
+   - **TCP 0-RTT early data & pooled `NO_CAPACITY` failover:** verify a client
+     sending payload immediately on local TCP accept delivers those bytes as
+     soon as the remote accepts (without blocking send behind `accepted()`),
+     verify a refused dial after early bytes are written still triggers a clean
+     `SO_LINGER(0)` RST on the local TCP socket, and add a 2-node pooled
+     `--expose` test where replica 1 returns `NO_CAPACITY` while the client
+     immediately uploads a large payload (> 64 KiB, e.g. 256 KiB), verifying
+     pre-accept reads pause at the replay budget and failover to replica 2
+     replays the initial bytes and transfers the full upload without reset.
    - **Exact-path refusal (TCP and UDP):** dial `svc/db/extra` against
      `--expose svc/db ...` over both `Tunnels` and `Flows`, assert
      `RefuseCode::UNROUTABLE`, and confirm the local backend never receives a
