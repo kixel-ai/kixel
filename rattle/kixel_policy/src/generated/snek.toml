@@ -6,6 +6,7 @@ exports = [
     "kixel_policy::engine::new_engine",
     "kixel_policy::engine::certificate",
     "kixel_policy::engine::admit_peer",
+    "kixel_policy::engine::peer_subscribe",
     "kixel_policy::engine::replace_rules",
     "kixel_policy::engine::release",
     "kixel_policy::engine::admit_client",

@@ -100,6 +100,26 @@ struct ReporterState {
     reports: BTreeMap<Path, Report>,
     next_id: u64,
     finished: bool,
+    #[cfg(test)]
+    mount_probe: Option<tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>>,
+}
+
+impl ReporterState {
+    fn mount(&mut self, origin: &origin::Producer, path: &Path) -> Result<()> {
+        #[cfg(test)]
+        if let Some(probe) = &self.mount_probe {
+            let _ = probe.send(tokio::time::Instant::now());
+            if self.next_id == 0 {
+                self.next_id += 1;
+                anyhow::bail!("injected mount failure");
+            }
+        }
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1);
+        let report = Report::new(id, origin, path)?;
+        self.reports.insert(path.clone(), report);
+        Ok(())
+    }
 }
 
 /// The reports of one relay generation.
@@ -143,26 +163,24 @@ impl Reporter {
                     removed.push(report);
                 }
             }
-            for path in paths {
-                if !state.reports.contains_key(path) {
-                    let id = state.next_id;
-                    state.next_id = state.next_id.wrapping_add(1);
-                    match Report::new(id, &self.origin, path) {
-                        Ok(report) => {
-                            state.reports.insert(path.clone(), report);
-                        }
-                        Err(error) => {
-                            tracing::warn!(%path, %error, "failed to mount node report, will retry");
-                        }
-                    }
-                }
-            }
             removed
         };
         for report in removed {
             report.finish();
         }
+        self.reconcile();
         self.notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_first_mount(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = self.state.lock().unwrap();
+        assert_eq!(state.next_id, 0);
+        state.mount_probe = Some(tx);
+        rx
     }
 
     /// Retry mounting any desired paths that failed earlier.
@@ -179,16 +197,9 @@ impl Reporter {
             .collect();
         let mut all_ok = true;
         for path in missing {
-            let id = state.next_id;
-            state.next_id = state.next_id.wrapping_add(1);
-            match Report::new(id, &self.origin, &path) {
-                Ok(report) => {
-                    state.reports.insert(path, report);
-                }
-                Err(error) => {
-                    tracing::warn!(%path, %error, "failed to mount node report, will retry");
-                    all_ok = false;
-                }
+            if let Err(error) = state.mount(&self.origin, &path) {
+                tracing::warn!(%path, %error, "failed to mount node report, will retry");
+                all_ok = false;
             }
         }
         all_ok
@@ -217,7 +228,6 @@ impl Reporter {
         let mut accepted_left = std::pin::pin!(accepted_left);
         let mut demands: BTreeMap<u64, track::Demand> = BTreeMap::new();
         let mut mount_retry: Option<(Duration, tokio::time::Instant)> = None;
-        let mut publish_retry: Option<(Duration, tokio::time::Instant)> = None;
 
         let sync_demands = |demands: &mut BTreeMap<u64, track::Demand>| -> bool {
             let state = self.state.lock().expect("reports poisoned");
@@ -244,18 +254,11 @@ impl Reporter {
                     None => std::future::pending().await,
                 }
             };
-            let publish_sleep = async {
-                match publish_retry {
-                    Some((_, deadline)) => tokio::time::sleep_until(deadline).await,
-                    None => std::future::pending().await,
-                }
-            };
             enum Wake {
                 Tick,
                 Demand,
                 Notify,
                 MountRetry,
-                PublishRetry,
                 Drain(moq_relay::DrainGuard),
             }
             let wake = tokio::select! {
@@ -264,7 +267,6 @@ impl Reporter {
                 () = self.notify.notified() => Wake::Notify,
                 () = wait_wanted(&mut demands), if has_demands => Wake::Demand,
                 () = mount_sleep, if mount_retry.is_some() => Wake::MountRetry,
-                () = publish_sleep, if publish_retry.is_some() => Wake::PublishRetry,
                 _ = ticker.tick() => Wake::Tick,
             };
             match wake {
@@ -279,8 +281,6 @@ impl Reporter {
                     } else {
                         mount_retry = None;
                     }
-                    // A new report may have replaced a failed one.
-                    publish_retry = None;
                 }
                 Wake::MountRetry => {
                     let ok = self.reconcile();
@@ -292,52 +292,18 @@ impl Reporter {
                         mount_retry = Some((delay, tokio::time::Instant::now() + delay));
                     }
                 }
-                Wake::PublishRetry => {
+                Wake::Demand | Wake::Tick => {
                     let now = kio::clock::now();
                     self.registry.report(&mut drained, now);
+                    // Failed reports are removed inside publish() and remounted via
+                    // mount_retry backoff without stalling healthy uplinks.
                     if let Err(error) = self.publish(now) {
-                        tracing::warn!(%error, "node report publish failed, backing off");
+                        tracing::warn!(%error, "node report publish failed; will remount with backoff");
                         let missing = sync_demands(&mut demands);
                         if missing && mount_retry.is_none() {
                             let delay = api::backoff(None);
                             mount_retry = Some((delay, tokio::time::Instant::now() + delay));
                         }
-                        let delay = api::backoff(publish_retry.map(|(last, _)| last));
-                        publish_retry = Some((delay, tokio::time::Instant::now() + delay));
-                    } else {
-                        publish_retry = None;
-                    }
-                }
-                Wake::Demand => {
-                    if publish_retry.is_none() {
-                        let now = kio::clock::now();
-                        self.registry.report(&mut drained, now);
-                        if let Err(error) = self.publish(now) {
-                            tracing::warn!(%error, "node report publish failed, backing off");
-                            let missing = sync_demands(&mut demands);
-                            if missing && mount_retry.is_none() {
-                                let delay = api::backoff(None);
-                                mount_retry = Some((delay, tokio::time::Instant::now() + delay));
-                            }
-                            let delay = api::backoff(None);
-                            publish_retry = Some((delay, tokio::time::Instant::now() + delay));
-                        }
-                    }
-                }
-                Wake::Tick => {
-                    let now = kio::clock::now();
-                    self.registry.report(&mut drained, now);
-                    if publish_retry.is_none()
-                        && let Err(error) = self.publish(now)
-                    {
-                        tracing::warn!(%error, "node report publish failed, backing off");
-                        let missing = sync_demands(&mut demands);
-                        if missing && mount_retry.is_none() {
-                            let delay = api::backoff(None);
-                            mount_retry = Some((delay, tokio::time::Instant::now() + delay));
-                        }
-                        let delay = api::backoff(None);
-                        publish_retry = Some((delay, tokio::time::Instant::now() + delay));
                     }
                 }
             }

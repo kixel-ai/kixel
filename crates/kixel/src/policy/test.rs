@@ -111,6 +111,24 @@ impl std::task::Wake for Disconnect {
 }
 
 #[test]
+fn accepted_rotation_uses_the_snapshot_clock_even_after_rollback() {
+    let leaf = "ab".repeat(32);
+    let replacement = "cd".repeat(32);
+    let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
+    let mut request = tls_request(&leaf, &[]);
+    let expired_at_plan = Wall::now() + Duration::from_hours(1);
+    request.tls.as_mut().unwrap().expires = Some(expired_at_plan);
+    let lease = policy.admit(&request).unwrap();
+    let mut rules = policy.rules();
+    rules.peers[0].cert_hashes = [replacement.clone()].into();
+    let end = expired_at_plan + Duration::from_hours(1);
+    rules.deadlines.insert(replacement, end);
+    policy.replace_at(rules, expired_at_plan);
+    assert!(closed(&lease).is_pending());
+    assert_eq!(lease.grant().expires, Some(end));
+}
+
+#[test]
 fn renewal_prunes_a_session_closed_before_its_update() {
     let leaf = "ab".repeat(32);
     let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
@@ -530,6 +548,26 @@ fn explicit_kixel_subscribe_paths_are_reserved_for_clients_and_peers() {
     let grant = policy.admit(&tls_request(&leaf, &[])).unwrap().grant();
     assert_eq!(grant.publish.path, prefixes(&[".kixel/node/edge"]));
     assert_eq!(grant.subscribe.path, prefixes(&["cam"]));
+
+    let mut inherited = peer_admission(&leaf);
+    inherited.root = None;
+    inherited.subscribe = prefixes(&["node/edge"]);
+    let policy = Policy::new(None, vec![inherited], BTreeSet::new(), true);
+    let mut request = tls_request(&leaf, &[]);
+    assert_eq!(
+        policy.admit(&request).unwrap().grant().subscribe.path,
+        prefixes(&["node/edge"])
+    );
+    request.path = "/project/.kixel".into();
+    assert!(
+        policy
+            .admit(&request)
+            .unwrap()
+            .grant()
+            .subscribe
+            .path
+            .is_empty()
+    );
 
     let mut rooted = peer_admission(&leaf);
     rooted.root = Some("project/.kixel".into());
