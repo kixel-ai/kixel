@@ -1,6 +1,6 @@
 //! TCP proxying over kixel-net tunnels.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use kixel_net::stream::RefuseCode;
 use kixel_proxy::{AcceptAction, Permits, SocketError};
 use moq_net::transport::poll::{RecvStream as _, SendStream as _};
@@ -91,28 +91,107 @@ pub(crate) fn socket_error(error: &io::Error) -> SocketError {
     }
 }
 
-pub(crate) async fn proxy_tcp_to_tunnel(
-    mut tcp: tokio::net::tcp::ReadHalf<'_>,
-    mut tunnel: kixel_net::stream::SendStream,
-) -> Result<()> {
-    let mut buffer = vec![0_u8; 16 * 1024];
-    loop {
-        let size = tcp
-            .read(&mut buffer)
-            .await
-            .context("read TCP proxy input")?;
-        if size == 0 {
-            tunnel.finish().map_err(|error| anyhow::anyhow!(error))?;
+pub(crate) fn early_data_budget(config: &moq_relay::kixel::Config) -> usize {
+    let default = kixel_net::stream::Limits::default().buffer;
+    let resolved = |size: moq_relay::Size| {
+        size.resolve()
+            .ok()
+            .flatten()
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .filter(|&bytes| bytes > 0)
+            .unwrap_or(default)
+    };
+    default
+        .min(resolved(config.client.buffer))
+        .min(resolved(config.peer.buffer))
+}
+
+enum CopyError {
+    Tcp(anyhow::Error),
+    Tunnel(anyhow::Error),
+}
+
+impl CopyError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::Tcp(error) | Self::Tunnel(error) => error,
+        }
+    }
+}
+
+struct TcpToTunnel {
+    buffer: Vec<u8>,
+    offset: usize,
+    len: usize,
+    finished: bool,
+}
+
+impl TcpToTunnel {
+    fn new() -> Self {
+        Self {
+            buffer: vec![0_u8; 16 * 1024],
+            offset: 0,
+            len: 0,
+            finished: false,
+        }
+    }
+
+    async fn flush(
+        &mut self,
+        tunnel: &mut kixel_net::stream::SendStream,
+    ) -> std::result::Result<(), CopyError> {
+        while self.offset < self.len {
+            let written = tunnel
+                .write(&self.buffer[self.offset..self.len])
+                .await
+                .map_err(|error| CopyError::Tunnel(anyhow::anyhow!(error)))?;
+            if written == 0 {
+                return Err(CopyError::Tunnel(anyhow::anyhow!(
+                    "TCP tunnel write made no progress"
+                )));
+            }
+            self.offset += written;
+        }
+        Ok(())
+    }
+
+    /// Copy local TCP input into `tunnel`, stopping once `budget` bytes have been
+    /// read (when `Some`) so `kixel-net`'s `pipe::Replay` stays intact before
+    /// `Answer::accepted` resolves. Any bytes read before cancellation remain in
+    /// `self` and are flushed on the next call.
+    async fn pump(
+        &mut self,
+        tcp: &mut tokio::net::tcp::ReadHalf<'_>,
+        tunnel: &mut kixel_net::stream::SendStream,
+        mut budget: Option<usize>,
+    ) -> std::result::Result<(), CopyError> {
+        if self.finished {
             return Ok(());
         }
-        let mut offset = 0;
-        while offset < size {
-            let written = tunnel
-                .write(&buffer[offset..size])
+        loop {
+            self.flush(tunnel).await?;
+            let max = match budget {
+                Some(0) => return Ok(()),
+                Some(remaining) => remaining.min(self.buffer.len()),
+                None => self.buffer.len(),
+            };
+            let size = tcp
+                .read(&mut self.buffer[..max])
                 .await
-                .map_err(|error| anyhow::anyhow!(error))?;
-            ensure!(written != 0, "TCP tunnel write made no progress");
-            offset += written;
+                .context("read TCP proxy input")
+                .map_err(CopyError::Tcp)?;
+            if size == 0 {
+                tunnel
+                    .finish()
+                    .map_err(|error| CopyError::Tunnel(anyhow::anyhow!(error)))?;
+                self.finished = true;
+                return Ok(());
+            }
+            self.offset = 0;
+            self.len = size;
+            if let Some(remaining) = &mut budget {
+                *remaining -= size;
+            }
         }
     }
 }
@@ -167,14 +246,26 @@ impl Drop for ProxyTcp {
 }
 
 pub(crate) async fn bridge_tcp_tunnel(
-    mut tcp: ProxyTcp,
+    tcp: ProxyTcp,
     send: kixel_net::stream::SendStream,
     recv: kixel_net::stream::RecvStream,
 ) {
-    let (read, write) = tcp.stream.split();
+    bridge_tcp_tunnel_with(tcp, TcpToTunnel::new(), send, recv).await;
+}
+
+async fn bridge_tcp_tunnel_with(
+    mut tcp: ProxyTcp,
+    mut copier: TcpToTunnel,
+    mut send: kixel_net::stream::SendStream,
+    recv: kixel_net::stream::RecvStream,
+) {
+    let (mut read, write) = tcp.stream.split();
     let result = tokio::try_join!(
         async {
-            proxy_tcp_to_tunnel(read, send).await?;
+            copier
+                .pump(&mut read, &mut send, None)
+                .await
+                .map_err(CopyError::into_anyhow)?;
             tcp.tcp_eof = true;
             Ok::<_, anyhow::Error>(())
         },
@@ -238,6 +329,14 @@ pub(crate) async fn run_expose(runtime: ExposeRuntime, workers: &mut Workers) ->
     loop {
         tokio::task::consume_budget().await;
         let incoming = acceptor.accept().await;
+        if incoming.path() != incoming.prefix() {
+            incoming.refuse(RefuseCode::UNROUTABLE);
+            continue;
+        }
+        if !kixel_proxy::supports_tcp(incoming.protocol().as_bytes()) {
+            incoming.refuse(RefuseCode::UNSUPPORTED_PROTOCOL);
+            continue;
+        }
         let Some(permit) = permits.acquire() else {
             incoming.refuse(RefuseCode::NO_CAPACITY);
             continue;
@@ -281,25 +380,81 @@ fn resource_exhausted(error: &io::Error) -> bool {
     return error.kind() == io::ErrorKind::OutOfMemory;
 }
 
-async fn open_tunnel(
+async fn dial_tcp(
+    mut tcp: ProxyTcp,
     tunnels: moq_relay::kixel::Tunnels,
     path: moq_net::Path,
-) -> Result<(kixel_net::stream::SendStream, kixel_net::stream::RecvStream)> {
-    let mut dialed = tokio::time::timeout(
-        dial_timeout(),
-        tunnels.dial(kixel_net::stream::Dial::new(path), None),
-    )
-    .await
-    .context("TCP tunnel dial timed out")??;
-    let recv = tokio::time::timeout(dial_timeout(), dialed.answer.accepted())
-        .await
-        .context("TCP tunnel answer timed out")??;
-    Ok((dialed.send, recv))
+    early_budget: usize,
+) {
+    let dial = kixel_net::stream::Dial::new(path).with_protocol("tcp");
+    let dialed = match tokio::time::timeout(dial_timeout(), tunnels.dial(dial, None)).await {
+        Ok(Ok(dialed)) => dialed,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "failed to open TCP tunnel");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("TCP tunnel dial timed out");
+            return;
+        }
+    };
+    let kixel_net::stream::Dialed {
+        mut send,
+        mut answer,
+        ..
+    } = dialed;
+    let mut copier = TcpToTunnel::new();
+    let mut early_error = None;
+    let accepted = {
+        let (mut read, _) = tcp.stream.split();
+        let mut accept = std::pin::pin!(tokio::time::timeout(dial_timeout(), answer.accepted()));
+        let mut early = std::pin::pin!(copier.pump(&mut read, &mut send, Some(early_budget)));
+        let mut early_done = false;
+        loop {
+            if early_done {
+                break accept.await;
+            }
+            tokio::select! {
+                biased;
+                result = &mut accept => break result,
+                result = &mut early => {
+                    early_done = true;
+                    match result {
+                        Ok(()) => {}
+                        Err(CopyError::Tcp(error)) => {
+                            tracing::debug!(%error, "TCP proxy stopped before tunnel accepted");
+                            return;
+                        }
+                        Err(CopyError::Tunnel(error)) => {
+                            early_error = Some(error);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    let recv = match accepted {
+        Ok(Ok(recv)) => recv,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "failed to open TCP tunnel");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!("TCP tunnel answer timed out");
+            return;
+        }
+    };
+    if let Some(error) = early_error {
+        tracing::debug!(%error, "TCP proxy stopped");
+        return;
+    }
+    bridge_tcp_tunnel_with(tcp, copier, send, recv).await;
 }
 
 async fn run_dial(
     runtime: DialRuntime,
     tunnels: moq_relay::kixel::Tunnels,
+    early_budget: usize,
     workers: &mut Workers,
 ) -> Result<()> {
     let DialRuntime { listener, path } = runtime;
@@ -337,12 +492,7 @@ async fn run_dial(
         let path = path.clone();
         workers.spawn(async move {
             let _permit = permit;
-            match open_tunnel(tunnels, path).await {
-                Ok((send, recv)) => bridge_tcp_tunnel(tcp, send, recv).await,
-                Err(error) => {
-                    tracing::warn!(%error, "failed to open TCP tunnel");
-                }
-            }
+            dial_tcp(tcp, tunnels, path, early_budget).await;
         });
     }
 }
@@ -418,8 +568,9 @@ pub(crate) async fn spawn_proxies(
             #[cfg(test)]
             proxies.bound.push(runtime.listener.local_addr()?);
             let tunnels = kixel.tunnels();
+            let early_budget = early_data_budget(&relay.config().kixel);
             proxies.tasks.spawn(serve(shutdown, async move |workers| {
-                run_dial(runtime, tunnels, workers).await
+                run_dial(runtime, tunnels, early_budget, workers).await
             }));
         }
     }

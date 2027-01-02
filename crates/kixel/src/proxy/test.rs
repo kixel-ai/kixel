@@ -78,4 +78,41 @@ proptest::proptest! {
         };
         proptest::prop_assert_eq!(kixel_proxy::accept_error(socket_error(&error), exhausted), expected);
     }
+
+    #[test]
+    fn tcp_protocol_accepts_empty_and_tcp_only(
+        bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..8),
+    ) {
+        proptest::prop_assert_eq!(
+            kixel_proxy::supports_tcp(&bytes),
+            bytes.is_empty() || bytes == b"tcp"
+        );
+    }
+}
+
+#[test]
+fn supports_tcp_matches_known_protocol_tags() {
+    assert!(kixel_proxy::supports_tcp(b""));
+    assert!(kixel_proxy::supports_tcp(b"tcp"));
+    assert!(!kixel_proxy::supports_tcp(b"TCP"));
+    assert!(!kixel_proxy::supports_tcp(b"udp"));
+    assert!(!kixel_proxy::supports_tcp(b"http"));
+    assert!(!kixel_proxy::supports_tcp(b"tcp\0"));
+}
+
+#[test]
+fn early_data_budget_tracks_smallest_replay_buffer() {
+    let default = kixel_net::stream::Limits::default().buffer;
+    let mut config = moq_relay::kixel::Config::default();
+    assert_eq!(early_data_budget(&config), default);
+
+    config.client.buffer = moq_relay::Size::from(16 * 1024);
+    assert_eq!(early_data_budget(&config), 16 * 1024);
+
+    config.peer.buffer = moq_relay::Size::from(8 * 1024);
+    assert_eq!(early_data_budget(&config), 8 * 1024);
+
+    config.client.buffer = moq_relay::Size::from((default as u64) * 2);
+    config.peer.buffer = moq_relay::Size::from((default as u64) * 2);
+    assert_eq!(early_data_budget(&config), default);
 }

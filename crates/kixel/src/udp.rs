@@ -257,6 +257,10 @@ pub(crate) fn spawn_expose(
         loop {
             tokio::task::consume_budget().await;
             let incoming = acceptor.accept().await;
+            if incoming.path() != incoming.prefix() {
+                incoming.refuse(RefuseCode::UNROUTABLE);
+                continue;
+            }
             if !kixel_proxy::supports_udp(incoming.protocol().as_bytes()) {
                 incoming.refuse(RefuseCode::UNSUPPORTED_PROTOCOL);
                 continue;
