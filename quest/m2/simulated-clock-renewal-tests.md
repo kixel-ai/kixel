@@ -11,9 +11,10 @@ run deterministically via an explicit test renewal/expiry trigger with
 host-time TLS instead of racing a real 10 s certificate (`WAIT`) against Tokio
 wall-clock timers on saturated hosts.
 
-Non-goals: extending the real-time certificate lifetime, raising timeouts, or
-adding retries (all of which only move the race); weakening real-node mTLS or
-revocation assertions.
+Non-goals: merely extending the real-time certificate lifetime, raising
+timeouts, or adding retries as a standalone workaround without an explicit
+renewal/expiry trigger (all of which only move the race); weakening real-node
+mTLS or revocation assertions.
 
 ## Plan
 
@@ -23,7 +24,8 @@ Decided 2027-01-01 with the maintainer (`/quest-plan`):
   certificate expiry verification deterministically instead of racing a real
   10 s clock.** ✅ Eliminates saturated-host test flakes permanently while
   keeping every real-node traffic and revocation guarantee intact (rejected:
-  lengthening the 10 s certificate lifetime or retrying failed tests).
+  merely lengthening the 10 s certificate lifetime or retrying failed tests
+  without a deterministic renewal/expiry trigger).
 
 Implementation guidance (cold bugfix — keep simple):
 

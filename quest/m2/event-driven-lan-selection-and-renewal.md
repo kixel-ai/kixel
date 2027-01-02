@@ -58,15 +58,16 @@ Implementation guidance:
        explicit private IP on `--cluster-listen`.
    - Log the selected IP and interface name on every startup enrollment and
      renewal decision.
-2. **Sticky-interface renewal under later ambiguity (`#45`):**
+2. **Sticky-interface renewal under later ambiguity or route loss (`#45`):**
    - Track the enrolled `(ip, interface_name)` on `Installed`.
-   - Keep startup selection strict. During running renewal, if wildcard
-     detection returns multiple eligible private candidates (e.g. a second
-     private interface appeared after startup) and no default route picks one,
-     renew for the enrolled IP **only** when that exact `(ip, interface_name)`
-     is still present and operationally up; if the enrolled IP disappeared or
-     moved to another interface, keep refusing/waiting loudly rather than
-     guessing.
+   - Keep startup selection strict. During running renewal, when no default
+     route selects an eligible private IP, check whether the enrolled
+     `(ip, interface_name)` is still present and operationally up **before**
+     applying the fallback bridge filter — so both a LAN interface joined by a
+     new private interface (`docker0`) and a default-route-enrolled bridge
+     (`vmbr0`/`br0`) that temporarily loses its default route keep renewing on
+     their enrolled address. If the enrolled IP disappeared or moved to another
+     interface, keep refusing/waiting loudly rather than guessing.
 3. **Event-driven OS address/route notifications (replace 5 s polling):**
    - On Linux, open a non-blocking `AF_NETLINK` / `NETLINK_ROUTE` socket
      subscribed to `RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_LINK |
@@ -97,11 +98,13 @@ Implementation guidance:
      covering: `br0`/`vmbr0` carrying the default route (must still enroll),
      `docker0` + public default route (fails loud), multiple bridges,
      VPN/Tailscale (`utun`/`tailscale0`), no-default-route single LAN, IPv4 &
-     IPv6 wildcard, `docker0` appearing after enrollment on `eth1` (keeps
-     renewing `eth1`), enrolled `eth1` address disappearing while `docker0`
-     exists (does not silently enroll `docker0`), route changes, `ENOBUFS`
-     recovery triggering full re-detect, and event-driven roam notification
-     triggering immediate re-enrollment (including from `replacement()`).
+     IPv6 wildcard, `br0` enrolled via default route then losing its default
+     route (with and without `tailscale0` present), `docker0` appearing after
+     enrollment on `eth1` (keeps renewing `eth1`), enrolled `eth1` address
+     disappearing while `docker0` exists (does not silently enroll `docker0`),
+     route changes, `ENOBUFS` recovery triggering full re-detect, and
+     event-driven roam notification triggering immediate re-enrollment
+     (including from `replacement()`).
    - Verify refusal tests fail if bridge exclusion or ambiguity guards are
      removed.
 

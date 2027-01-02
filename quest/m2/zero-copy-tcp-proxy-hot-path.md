@@ -49,12 +49,15 @@ Implementation guidance:
      never starves `control.rs` into `EMFILE` shutdown. On `--expose`, refuse
      tunnels exceeding available FD headroom (or `EMFILE`/`ENFILE`) with
      `RefuseCode::NO_CAPACITY`.
-   - **No busy-loop on local `accept()` exhaustion (`run_dial`):** a failed
-     local `listener.accept()` has no tunnel to refuse with `NO_CAPACITY`. On
-     `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, wait explicitly on worker
-     socket-release notification (with a bounded fallback backoff when
-     exhaustion is external to this mapping) so `run_dial` never spins a CPU
-     core or floods logs while a client sits in the listen backlog.
+   - **No busy-loop or FD starvation on local `accept()` (`run_dial`):**
+     enforce the same shared FD headroom before/upon accepting in `run_dial`
+     (pausing `accept()` until an active proxy worker releases its socket once
+     the headroom is full, so local `--dial` bursts cannot consume the FDs
+     reserved for control `snapshot.json` writes). If `listener.accept()` still
+     returns `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM` from external pressure, wait
+     on worker socket-release notification with a bounded fallback backoff so
+     `run_dial` never spins a CPU core or floods logs while a client sits in
+     the listen backlog. Limit `RefuseCode::NO_CAPACITY` strictly to `--expose`.
    - Keep protocol/hygiene contracts in `rattle/kixel_proxy/src/tcp.rt`
      (`needs_zero_linger_rst`, socket error classification, setup deadlines
      preventing leaked FDs on hung remotes) proven in AnTT, and rematerialize
@@ -87,9 +90,9 @@ Implementation guidance:
      - a real-node 256+ concurrent stream test proving the artificial 128-cap
        cliff is gone, and
      - a real-node FD-exhaustion survival test (under a tight `RLIMIT_NOFILE`)
-       proving proxy saturation refuses excess `--expose` tunnels with
-       `RefuseCode::NO_CAPACITY` without causing control `snapshot.json` writes
-       or the relay to fail.
+       saturating both `--expose` and `--dial` listeners and proving excess
+       `--expose` tunnels receive `RefuseCode::NO_CAPACITY` and `--dial` pauses
+       without causing control `snapshot.json` writes or the relay to fail.
    - Keep every other real-node integration and refusal test green
      (`TCP_NODELAY`, zero-linger RST on abort, refusal on target
      failure/timeout, graceful drain) and verify refusal/RST tests fail if
