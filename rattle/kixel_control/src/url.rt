@@ -1,9 +1,17 @@
 //! Strict control URL path and credential-header predicates.
 
-/// Keep the pure URL core's byte boundary explicit. The URL parser and the
-/// Rust adapter enforce scheme, authority, and the exact API suffix.
-pub fn valid_control_path(path: &[u8]) -> bool {
-    !path.is_empty()
+/// Validate the already parsed control URL suffix. The host parser supplies
+/// the seven exact path components and their non-empty identifier flags.
+pub fn valid_control_parts(
+    v1: bool,
+    projects: bool,
+    project: bool,
+    sites: bool,
+    site: bool,
+    nodes: bool,
+    node: bool,
+) -> bool {
+    v1 && projects && project && sites && site && nodes && node
 }
 
 /// A bearer token may be sent in a single HTTP header value.

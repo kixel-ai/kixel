@@ -19,20 +19,24 @@ fn main() -> u8 {
         && api::backoff_millis(4000) == 5000
         && lan::is_private_ipv4(10, 0)
         && lan::is_private_ipv6(0xfd)
-        && lan::select_candidate(&[10, 11], 11) == 11
+        && lan::select_candidate(&[1, 2], 2) == 2
+        && lan::select_candidate(&[1], 0) == 1
+        && lan::select_candidate(&[1, 2], 0) == 0
+        && lan::valid_bind(4443, true)
+        && !lan::valid_bind(0, true)
         && report::valid_component(b"node-1")
         && !report::valid_component(b"..")
         && snapshot::certificate_active(10, 5, false)
         && !snapshot::certificate_active(5, 10, false)
-        && snapshot::peer_ip_allowed(10, 0, 0xfd)
+        && snapshot::peer_ip_allowed(true, 10, 0, 0xfd)
         && dials::pin_allowed(true, 10, 5, false, false)
         && !dials::pin_allowed(false, 10, 5, false, false)
-        && lifecycle::renewal_due(10, 10, false, false)
+        && lifecycle::renewal_due(true, false, false)
         && lifecycle::generation_change(true, false) == 2
         && sse::line_kind(b"event: snapshot") == 1
         && sse::data_fits(0, 4)
         && sse::line_fits(4)
-        && url::valid_control_path(b"/v1/projects/p/sites/s/n")
+        && url::valid_control_parts(true, true, true, true, true, true, true)
         && url::valid_token(b"token")
     {
         0

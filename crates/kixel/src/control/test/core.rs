@@ -60,10 +60,12 @@ fn report_paths_reject_segments_that_can_escape_the_namespace() {
 
 #[test]
 fn control_url_and_token_boundaries_are_checked_before_transport() {
-    assert!(kixel_control::valid_control_path(
-        b"/v1/projects/p/sites/s/n"
+    assert!(kixel_control::valid_control_parts(
+        true, true, true, true, true, true, true
     ));
-    assert!(!kixel_control::valid_control_path(b""));
+    assert!(!kixel_control::valid_control_parts(
+        true, true, false, true, true, true, true
+    ));
     assert!(kixel_control::valid_token(b"opaque-token"));
     assert!(!kixel_control::valid_token(b"bad\nheader"));
 }

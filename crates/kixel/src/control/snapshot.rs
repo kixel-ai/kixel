@@ -279,21 +279,11 @@ impl Dials {
                 .unwrap_or_default()
                 .iter()
                 .map(|hash| {
-                    let mut authorities = plan.authorities.clone();
-                    if let Some(pin) = old
-                        .as_ref()
-                        .filter(|entry| entry.id == id)
-                        .and_then(|entry| entry.allowed.get(hash))
-                        && !pin.authorities.is_subset(&authorities)
-                    {
-                        authorities =
-                            Arc::new(pin.authorities.union(&authorities).cloned().collect());
-                    }
                     (
                         hash.clone(),
                         Pin {
                             expires: rules.deadlines[hash],
-                            authorities,
+                            authorities: plan.authorities.clone(),
                         },
                     )
                 })
@@ -316,6 +306,9 @@ impl Dials {
                     .collect();
                 target = target.with_fingerprints(&eligible);
                 allowed.retain(|hash, _| eligible.contains(hash));
+            }
+            if id.is_some() && allowed.is_empty() {
+                continue;
             }
             let mut sessions = BTreeMap::new();
             if id.is_some()

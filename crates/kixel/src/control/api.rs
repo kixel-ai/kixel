@@ -44,10 +44,6 @@ impl Api {
                 && base.fragment().is_none(),
             "--control cannot carry credentials, a query or a fragment"
         );
-        ensure!(
-            kixel_control::valid_control_path(base.path().as_bytes()),
-            "--control must end in /v1/projects/<project>/sites/<site>/nodes/<node>"
-        );
         let parts: Vec<_> = base
             .path_segments()
             .context("missing control URL path")?
@@ -56,7 +52,15 @@ impl Api {
             bail!("--control must end in /v1/projects/<project>/sites/<site>/nodes/<node>");
         };
         ensure!(
-            [project, site, node].iter().all(|id| !id.is_empty()),
+            kixel_control::valid_control_parts(
+                true,
+                true,
+                !project.is_empty(),
+                true,
+                !site.is_empty(),
+                true,
+                !node.is_empty(),
+            ),
             "empty control URL identifier"
         );
         let id = node.to_string();
@@ -246,6 +250,10 @@ impl Stream {
             let Some(chunk) = self.response.chunk().await? else {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             };
+            ensure!(
+                kixel_control::data_fits(scanned, chunk.len()),
+                "oversize SSE line"
+            );
             self.buffer.extend_from_slice(&chunk);
         }
     }

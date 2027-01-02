@@ -5,6 +5,7 @@ exports = [
     "kixel_control::lan::is_private_ipv4",
     "kixel_control::lan::is_private_ipv6",
     "kixel_control::lan::select_candidate",
+    "kixel_control::lan::valid_bind",
     "kixel_control::report::valid_component",
     "kixel_control::snapshot::certificate_active",
     "kixel_control::snapshot::peer_ip_allowed",
@@ -14,7 +15,7 @@ exports = [
     "kixel_control::sse::line_kind",
     "kixel_control::sse::data_fits",
     "kixel_control::sse::line_fits",
-    "kixel_control::url::valid_control_path",
+    "kixel_control::url::valid_control_parts",
     "kixel_control::url::valid_token",
 ]
 no-interp-reason = "The node tests the typed exports against the existing control implementation and independent hostile-input cases."

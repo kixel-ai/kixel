@@ -238,10 +238,10 @@ async fn renew(
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                () = &mut timer, if kixel_control::renewal_due(1, 1, false, false) => break,
+                () = &mut timer, if kixel_control::renewal_due(true, false, false) => break,
                 _ = poll.tick(), if state.bind.ip().is_unspecified() => {
                     match state.advertised() {
-                        Ok(ip) if kixel_control::renewal_due(1, 2, false, ip != installed.ip) => break,
+                        Ok(ip) if kixel_control::renewal_due(false, false, ip != installed.ip) => break,
                         Ok(_) => (),
                         Err(error) => tracing::warn!(%error, "keeping current mesh identity during LAN change"),
                     }
@@ -253,7 +253,7 @@ async fn renew(
                         installed.ip,
                         &roots.borrow_and_update(),
                     ).is_err();
-                    if kixel_control::renewal_due(0, 1, ca_changed, false) {
+                    if kixel_control::renewal_due(false, ca_changed, false) {
                         break;
                     }
                 }

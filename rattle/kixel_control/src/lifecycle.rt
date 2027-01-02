@@ -1,8 +1,10 @@
 //! Enrollment and generation lifecycle decisions.
 
 /// Renewal is due at half-life, on trust-root change, or after an IP roam.
-pub fn renewal_due(now: u64, deadline: u64, ca_changed: bool, ip_changed: bool) -> bool {
-    ca_changed || ip_changed || now >= deadline
+pub fn renewal_due(timer_fired: bool, ca_changed: bool, ip_changed: bool) -> bool
+    ensures { (timer_fired ≡ true ⊎ ca_changed ≡ true ⊎ ip_changed ≡ true) → result ≡ true }
+{
+    timer_fired || ca_changed || ip_changed
 }
 
 /// A generation change enters drain when the tunnel switch changes. A pending
