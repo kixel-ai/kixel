@@ -13,7 +13,15 @@ fn main() -> u8 {
     if !exercise() {
         return 1;
     }
-    if jwt::token_payload("e30.e30").is_err() || jwt::needs_overlap("", "") {
+    if jwt::token_payload("e30.e30").is_err()
+        || jwt::token_root(
+            Ok(jwt::Claims {
+                root: "a".to_owned(),
+            }),
+            "a/b",
+        )
+        .is_err()
+    {
         return 1;
     }
     let _ = cli::token_file(None, None);
@@ -27,14 +35,14 @@ fn main() -> u8 {
     let mut m = proxy::Mappings::new();
     if proxy::proxy_endpoint("host", None).is_err()
         || !proxy::valid_target("host:1", false)
-        || !proxy::nonempty("x")
+        || proxy::proxy_path("x").is_err()
         || !m.expose(false, "x")
         || m.dial(true, proxy::Bind::V6(1, 0, 0), false).is_err()
     {
         return 1;
     }
     if cli::parse_args(Vec::new(), false).is_ok()
-        && url::ensure_secure_url(b"https", Vec::new(), false, false).is_ok()
+        && url::ensure_secure_url(b"https", b"", false, false).is_ok()
     {
         0
     } else {
@@ -67,6 +75,8 @@ fn exercise() -> bool {
         .is_ok()
         && peers.register(Vec::new()).is_ok()
         && peers.identify(None, None, None).is_ok()
+        && upstream_token(false, true).is_ok()
         && upstream_url(Some("https://relay")).is_ok()
+        && prefix("x").is_ok()
         && peer_credentials(false).is_ok()
 }

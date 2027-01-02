@@ -24,7 +24,11 @@ cut over.
 1. **Wire the native Rattle `kixel` node event loop (`rattle/kixel_bin/src/`):**
    - Entry & CLI (`main.rt`): read `std::env::args_os` / `var_bytes`, run
      `kixel_config`, enforce `KIXEL_*` env and secret-redaction guards, and
-     dispatch static or `--control` mode.
+     dispatch static or `--control` mode. Replace the Wave 1 host adapters for
+     OS paths, help and diagnostic rendering, TOML and relay deserialization,
+     `url::Url` canonicalization (pass the raw query), `SocketAddr` parsing and
+     the full `moq_auth::Claims` JSON schema between `token_payload` and
+     `token_root`. Check parity including malformed claims and unknown fields.
    - Relay & admission loop: embed `moq-dev/moq`'s native-Rattle MoQ/QUIC relay
      and extracted `kixel-00` Rattle crates (`Service::Stream`,
      `Service::Datagram`, `Service::MoqPush`, `moq_auth`, `moq_json`,

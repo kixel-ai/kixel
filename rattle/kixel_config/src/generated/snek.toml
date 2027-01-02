@@ -1,4 +1,4 @@
-deps = ["kixel_hash"]
+deps = ["kixel_hash", "kixel_net"]
 
 [rs]
 exports = [
@@ -12,10 +12,12 @@ exports = [
     "kixel_config::resolve::impl-Peers::identify",
     "kixel_config::resolve::peer_url",
     "kixel_config::resolve::upstream_url",
+    "kixel_config::resolve::upstream_token",
     "kixel_config::resolve::peer_credentials",
-    "kixel_config::proxy::nonempty",
+    "kixel_config::proxy::proxy_path",
     "kixel_config::jwt::token_payload",
-    "kixel_config::jwt::needs_overlap",
+    "kixel_config::jwt::token_root",
+    "kixel_config::resolve::prefix",
     "kixel_config::proxy::proxy_endpoint",
     "kixel_config::proxy::valid_target",
     "kixel_config::proxy::impl-Mappings::new",

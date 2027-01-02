@@ -1,7 +1,7 @@
 from Rattle.core.specs.Sequences.Search use starts_with
 from Rattle.core.specs.Traits.Cmp use list_eq
-from Rattle.kixel_config.types use cli-CONTROL, cli-TOKEN
-from RattleGenerated.Prelude use Bool, List, [], eqb, false, ℕ, ◌||◌, ◌∷◌
+from Rattle.kixel_config.types use cli-CONTROL, cli-TOKEN, url-Name as Name
+from RattleGenerated.Prelude use Bool, List, [], cond, eqb, false, true, ℕ, ◌&&◌, ◌||◌, ◌∷◌
 
 abbrev pub Text : Type 0
 Text = List ℕ
@@ -16,9 +16,33 @@ token args = contains args cli-TOKEN
 abbrev pub control : List Text → Bool
 control args = contains args cli-CONTROL
 
-abbrev pub has_jwt : List Text → Bool
-has_jwt [] = false
-has_jwt (name ∷ rest) = list_eq eqb name [ 106, 119, 116 ] || has_jwt rest
+-- The only form encodings of j, w and t are j/%6A/%6a, w/%77 and t/%74.
+abbrev pub letter : Name → ℕ → Name
+letter Name.Start b = cond (eqb b 106) Name.J (cond (eqb b 37) Name.Percent Name.Other)
+letter Name.Percent b = cond (eqb b 54) Name.Percent6 Name.Other
+letter Name.Percent6 b = cond (eqb b 65 || eqb b 97) Name.J Name.Other
+letter Name.J b = cond (eqb b 119) Name.Jw (cond (eqb b 37) Name.JPercent Name.Other)
+letter Name.JPercent b = cond (eqb b 55) Name.JPercent7 Name.Other
+letter Name.JPercent7 b = cond (eqb b 55) Name.Jw Name.Other
+letter Name.Jw b = cond (eqb b 116) Name.Jwt (cond (eqb b 37) Name.JwPercent Name.Other)
+letter Name.JwPercent b = cond (eqb b 55) Name.JwPercent7 Name.Other
+letter Name.JwPercent7 b = cond (eqb b 52) Name.Jwt Name.Other
+letter Name.Jwt _ = Name.Other
+letter Name.Other _ = Name.Other
+
+abbrev complete : Name → Bool
+complete Name.Jwt = true
+complete _ = false
+
+-- A name starts at the beginning or after & (38), ends at &, = (61) or EOF.
+abbrev pub scan : Name → Text → Bool
+scan state [] = complete state
+scan state (b ∷ rest) =
+    ((eqb b 38 || eqb b 61) && complete state)
+    || scan (cond (eqb b 38) Name.Start (letter state b)) rest
+
+abbrev pub has_jwt : Text → Bool
+has_jwt = scan Name.Start
 
 abbrev pub tls : Text → Bool
 tls s =

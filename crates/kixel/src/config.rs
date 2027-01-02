@@ -7,7 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use kixel_config::{Bind, DialError, EndpointError, JwtError, PeerError, Pins, Tls, UrlError};
+use kixel_config::{
+    Bind, Credentials, DialError, EndpointError, JwtError, PathError, PeerError, Pins, RootError,
+    Source, Tls, UpstreamToken, UrlError,
+};
 use serde::Deserialize;
 
 use crate::{
@@ -141,6 +144,14 @@ impl KixelSetting {
     }
 }
 
+fn selected<T: Default>(source: Option<Source>, cli: T, file: T) -> T {
+    match source {
+        Some(Source::Cli) => cli,
+        Some(Source::File) => file,
+        None => T::default(),
+    }
+}
+
 impl Cli {
     pub(crate) fn resolve(self) -> Result<NodeConfig> {
         let (mut relay, mut file) = if let Some(path) = &self.config {
@@ -163,15 +174,6 @@ impl Cli {
         if let Some(key) = self.listen_key {
             relay.listen.config.tls.key = vec![key];
         }
-        let auth_key = self.auth_key.or(file.auth_key);
-        let peer_cert = self.peer_cert.or(file.peer_cert);
-        let peer_key = self.peer_key.or(file.peer_key);
-        let token_file = self.token_file.or(file.token_file);
-        let mesh_ca = if self.mesh_ca.is_empty() {
-            file.mesh_ca
-        } else {
-            self.mesh_ca
-        };
         file.expose.extend(self.expose);
         file.dial.extend(self.dial);
         file.upstream
@@ -192,12 +194,23 @@ impl Cli {
             peers: file.peer.len(),
             upstreams: file.upstream.len(),
             revocations: revoked_certs.len(),
-            auth_key: auth_key.is_some(),
-            token_file: token_file.is_some(),
-            mesh: Tls {
-                cert: peer_cert.is_some(),
-                key: peer_key.is_some(),
-                root: !mesh_ca.is_empty(),
+            cli: Credentials {
+                auth_key: self.auth_key.is_some(),
+                token_file: self.token_file.is_some(),
+                mesh: Tls {
+                    cert: self.peer_cert.is_some(),
+                    key: self.peer_key.is_some(),
+                    root: !self.mesh_ca.is_empty(),
+                },
+            },
+            file: Credentials {
+                auth_key: file.auth_key.is_some(),
+                token_file: file.token_file.is_some(),
+                mesh: Tls {
+                    cert: file.peer_cert.is_some(),
+                    key: file.peer_key.is_some(),
+                    root: !file.mesh_ca.is_empty(),
+                },
             },
             listener: Tls {
                 cert: !listener.cert.is_empty(),
@@ -213,7 +226,11 @@ impl Cli {
             file_allow: file.allow_non_loopback,
         })
         .map_err(anyhow::Error::msg)?;
-        let auth_key = auth_key
+        let token_file = selected(plan.token_file, self.token_file, file.token_file);
+        let peer_cert = selected(plan.peer_cert, self.peer_cert, file.peer_cert);
+        let peer_key = selected(plan.peer_key, self.peer_key, file.peer_key);
+        let mesh_ca = selected(plan.mesh_ca, self.mesh_ca, file.mesh_ca);
+        let auth_key = selected(plan.auth_key, self.auth_key, file.auth_key)
             .as_ref()
             .map(moq_auth::VerifyingKey::from_file)
             .transpose()
@@ -284,23 +301,19 @@ impl Cli {
             let url =
                 kixel_config::upstream_url(endpoint.url.as_deref()).map_err(anyhow::Error::msg)?;
             let parsed = secure_url(url)?;
-            let path = endpoint
-                .token_file
-                .as_ref()
-                .or(token_file.as_ref())
-                .with_context(|| format!("upstream {url} needs token_file or KIXEL_TOKEN_FILE"))?;
-            let token = read_token(path)?;
-            let token_root = token_root(&token)?;
-            let url_root = parsed.path().trim_matches('/');
-            if kixel_config::needs_overlap(&token_root, url_root) {
-                let token_root = token_root
-                    .parse::<moq_auth::Prefix>()
-                    .with_context(|| format!("invalid token root {token_root:?}"))?;
-                ensure!(
-                    token_root.overlaps(url_root),
-                    "upstream token root {token_root} does not overlap URL root {url_root:?}"
-                );
+            let source =
+                kixel_config::upstream_token(endpoint.token_file.is_some(), token_file.is_some())
+                    .map_err(|()| {
+                    anyhow::anyhow!("upstream {url} needs token_file or KIXEL_TOKEN_FILE")
+                })?;
+            let path = match source {
+                UpstreamToken::Endpoint => endpoint.token_file.as_ref(),
+                UpstreamToken::Global => token_file.as_ref(),
             }
+            .context("missing selected upstream credential")?;
+            let token = read_token(path)?;
+            let url_root = parsed.path().trim_matches('/');
+            upstream_root(&token, url_root)?;
             let local_root = endpoint.root.as_deref().unwrap_or(url_root);
             let mut peer = moq_relay::cluster::Peer::new(url)
                 .with_token(token)
@@ -527,6 +540,10 @@ pub(crate) fn read_token(path: &Path) -> Result<String> {
     Ok(token.trim().to_owned())
 }
 pub(crate) fn token_root(token: &str) -> Result<String> {
+    upstream_root(token, "")
+}
+
+fn upstream_root(token: &str, url_root: &str) -> Result<String> {
     use base64::DecodeError;
 
     let bytes = kixel_config::token_payload(token).map_err(|error| {
@@ -545,9 +562,20 @@ pub(crate) fn token_root(token: &str) -> Result<String> {
     })?;
     // Deserialize the complete upstream type. A separate root-only JSON
     // schema would silently accept claims which moq_auth rejects.
-    let claims: moq_auth::Claims = serde_json::from_slice(&bytes)
-        .context("upstream token payload is not a MoQ claims object")?;
-    Ok(claims.root)
+    let claims = serde_json::from_slice::<moq_auth::Claims>(&bytes)
+        .map(|claims| kixel_config::Claims { root: claims.root })
+        .map_err(|error| error.to_string());
+    kixel_config::token_root(claims, url_root).map_err(|error| match error {
+        RootError::Claims(reason) => {
+            anyhow::Error::msg(reason).context("upstream token payload is not a MoQ claims object")
+        }
+        RootError::Invalid(root, error) => {
+            anyhow::Error::new(prefix_error(error)).context(format!("invalid token root {root:?}"))
+        }
+        RootError::Disjoint(root) => {
+            anyhow::anyhow!("upstream token root {root} does not overlap URL root {url_root:?}")
+        }
+    })
 }
 pub(crate) fn normalize_hash(hash: &str) -> Result<String> {
     let bytes = kixel_config::normalize_hash(hash).map_err(anyhow::Error::msg)?;
@@ -571,13 +599,9 @@ pub(crate) fn ensure_secure_url(value: &str) -> Result<()> {
 
 fn secure_url(value: &str) -> Result<url::Url> {
     let url = url::Url::parse(value).with_context(|| format!("invalid peer URL {value:?}"))?;
-    let names = url
-        .query_pairs()
-        .map(|(name, _)| name.into_owned().into_bytes())
-        .collect();
     kixel_config::ensure_secure_url(
         url.scheme().as_bytes(),
-        names,
+        url.query().unwrap_or_default().as_bytes(),
         !url.username().is_empty(),
         url.password().is_some(),
     )
@@ -591,12 +615,25 @@ fn secure_url(value: &str) -> Result<url::Url> {
     Ok(url)
 }
 
+fn prefix_error(error: kixel_config::InvalidPrefix) -> moq_net::InvalidPrefix {
+    use kixel_config::InvalidPrefix as From;
+    use moq_net::InvalidPrefix as To;
+    match error {
+        From::Wildcard(text) => To::Wildcard(text),
+        From::EmptySegment => To::EmptySegment,
+        From::InvalidSegment(segment) => To::InvalidSegment(segment),
+        From::TooManySegments => To::TooManySegments,
+        From::TooLong => To::TooLong,
+    }
+}
+
 fn parse_prefixes(values: &[String]) -> Result<moq_net::Prefixes> {
     values
         .iter()
         .map(|value| {
-            value
-                .parse::<moq_auth::Prefix>()
+            kixel_config::prefix(value)
+                .map_err(prefix_error)
+                .and_then(str::parse::<moq_auth::Prefix>)
                 .map_err(|err| anyhow::anyhow!("invalid prefix {value:?}: {err}"))
         })
         .collect()
@@ -633,8 +670,22 @@ fn proxy_endpoint<'a>(
 }
 
 fn proxy_path(path: &str) -> Result<moq_net::Path> {
-    ensure!(kixel_config::nonempty(path), "proxy path cannot be empty");
-    moq_net::Path::new(path).with_context(|| format!("invalid proxy path {path:?}"))
+    use kixel_config::Error as From;
+    use moq_net::path::Error as To;
+    match kixel_config::proxy_path(path) {
+        Ok(valid) => moq_net::Path::new(valid),
+        Err(PathError::Empty) => anyhow::bail!("proxy path cannot be empty"),
+        Err(PathError::Invalid(error)) => Err(match error {
+            From::TooLong => To::TooLong,
+            From::EmptySegment => To::EmptySegment,
+            From::InvalidEscape => To::InvalidEscape,
+            From::TooDeep => To::TooDeep,
+            From::Wildcard => To::Wildcard,
+            From::Navigation => To::Navigation,
+            From::ControlChar => To::ControlChar,
+        }),
+    }
+    .with_context(|| format!("invalid proxy path {path:?}"))
 }
 
 fn resolve_proxies(

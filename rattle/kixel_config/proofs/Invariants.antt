@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.kixel_config.crate.given use cli-contains-given, url-has_jwt-given
-from Rattle.kixel_config.specs use contains, has_jwt
+from Rattle.kixel_config.specs use contains, has_jwt, scan
 from RattleGenerated.Prelude use ◌≡◌
 
 abbrev pub cli-contains {𝓁} : cli-contains-given {𝓁, _}
@@ -12,4 +12,6 @@ cli-contains = record {
 }
 
 abbrev pub url-has_jwt {𝓁} : url-has_jwt-given {𝓁, _}
-url-has_jwt = record { loop-name = λ now. has_jwt now.args.names.now ≡ has_jwt now.name-iterator }
+url-has_jwt = record {
+  loop-byte = λ now. has_jwt now.args.query.now ≡ scan now.state now.byte-iterator;
+}

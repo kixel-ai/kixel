@@ -47,11 +47,14 @@ fn arguments_and_environment()
 fn credentials_and_plaintext_in_urls()
     panics_only_if { ⊤ }
 {
-    assert!(matches!(ensure_secure_url(b"http", Vec::new(), false, false), Err(UrlError::Plaintext)));
-    assert!(matches!(ensure_secure_url(b"wss", vec![b"x".to_vec(), b"jwt".to_vec()], false, false), Err(UrlError::Jwt)));
-    assert!(matches!(ensure_secure_url(b"tls", Vec::new(), true, false), Err(UrlError::Userinfo)));
-    assert!(matches!(ensure_secure_url(b"moql", Vec::new(), false, true), Err(UrlError::Userinfo)));
-    assert!(ensure_secure_url(b"moqt", vec![b"jwt2".to_vec()], false, false).is_ok());
+    assert!(matches!(ensure_secure_url(b"http", b"", false, false), Err(UrlError::Plaintext)));
+    assert!(matches!(ensure_secure_url(b"wss", b"x=1&jwt", false, false), Err(UrlError::Jwt)));
+    assert!(matches!(ensure_secure_url(b"tls", b"", true, false), Err(UrlError::Userinfo)));
+    assert!(matches!(ensure_secure_url(b"moql", b"", false, true), Err(UrlError::Userinfo)));
+    assert!(matches!(ensure_secure_url(b"https", b"%6Awt=TOKEN", false, false), Err(UrlError::Jwt)));
+    assert!(matches!(ensure_secure_url(b"tls", b"x=1&%6a%77%74&x", false, false), Err(UrlError::Jwt)));
+    assert!(ensure_secure_url(b"wss", b"x=jwt&j+wt&%256Awt&%6awt%3D", false, false).is_ok());
+    assert!(ensure_secure_url(b"moqt", b"jwt2", false, false).is_ok());
 }
 
 #[test]
@@ -64,7 +67,25 @@ fn canonical_unpadded_payloads()
     assert!(matches!(token_payload("a.e3+.c"), Err(JwtError::InvalidByte(_, _))));
     assert!(matches!(token_payload("a.e31.c"), Err(JwtError::LastSymbol(_, _, _))));
     assert!(matches!(token_payload("a.e30.c"), Ok(payload) if payload.as_slice() == &b"{}"[..]));
-    assert!(needs_overlap("a", "b") && !needs_overlap("", "b"));
+}
+
+fn claims(root: &str) -> Result<Claims, String> {
+    Ok(Claims {
+        root: root.to_owned(),
+    })
+}
+
+#[test]
+fn moq_prefixes_and_roots()
+    panics_only_if { ⊤ }
+{
+    assert!(matches!(token_root(Err("unknown field rot".to_owned()), ""), Err(RootError::Claims(_))));
+    assert!(matches!(token_root(claims("tenant"), "tenant/a"), Ok(root) if root == "tenant"));
+    assert!(matches!(token_root(claims("a"), "ab"), Err(RootError::Disjoint(_))));
+    assert!(matches!(token_root(claims("a/*"), "a"), Err(RootError::Invalid(_, _))));
+    assert!(token_root(claims("a"), "a//b").is_ok() && token_root(claims("a/b"), "a").is_ok());
+    assert!(token_root(claims(""), "b").is_ok() && token_root(claims("a/*"), "").is_ok());
+    assert!(prefix("a/*").is_err() && prefix("a//b").is_err() && prefix("").is_ok());
 }
 
 #[test]
@@ -87,7 +108,8 @@ fn endpoint_syntax()
         target.push_str(":0");
         assert!(!valid_target(&target, false));
     }
-    assert!(!nonempty(""));
+    assert!(matches!(proxy_path(""), Err(PathError::Empty)));
+    assert!(matches!(proxy_path("a//b"), Err(PathError::Invalid(_))));
 }
 
 #[test]
@@ -174,19 +196,24 @@ fn control_owns_static_settings()
         ..Settings::default()
     };
     assert!(resolve(s).is_ok());
+    for credential in [
+        Credentials {
+            auth_key: true,
+            ..Credentials::default()
+        },
+        Credentials {
+            token_file: true,
+            ..Credentials::default()
+        },
+    ] {
+        assert!(resolve(Settings { cli:credential, ..s }).is_err());
+        assert!(resolve(Settings { file:credential, ..s }).is_err());
+    }
     for conflict in [
         Settings { peers: 1, ..s },
         Settings { upstreams: 1, ..s },
         Settings {
             revocations: 1,
-            ..s
-        },
-        Settings {
-            auth_key: true,
-            ..s
-        },
-        Settings {
-            token_file: true,
             ..s
         },
         Settings {
@@ -218,9 +245,49 @@ fn control_owns_static_settings()
             ..empty
         },
     ] {
-        assert!(resolve(Settings {mesh:tls, ..s}).is_err());
+        let credentials = Credentials {
+            mesh: tls,
+            ..Credentials::default()
+        };
+        assert!(resolve(Settings {cli:credentials, ..s}).is_err());
+        assert!(resolve(Settings {file:credentials, ..s}).is_err());
         assert!(resolve(Settings {listener:tls, ..s}).is_err());
     }
+}
+
+#[test]
+fn credential_sources()
+    panics_only_if { ⊤ }
+{
+    let cli = Credentials {
+        auth_key: true,
+        mesh: Tls {
+            cert: true,
+            ..Tls::default()
+        },
+        ..Credentials::default()
+    };
+    let file = Credentials {
+        auth_key: true,
+        token_file: true,
+        mesh: Tls {
+            key: true,
+            cert: true,
+            root: true,
+        },
+    };
+    let plan = resolve(Settings {
+        cli,
+        file,
+        ..Settings::default()
+    })
+    .unwrap();
+    assert!(matches!(plan.auth_key, Some(Source::Cli)) && matches!(plan.peer_cert, Some(Source::Cli)));
+    assert!(matches!(plan.token_file, Some(Source::File)) && matches!(plan.peer_key, Some(Source::File)) && matches!(plan.mesh_ca, Some(Source::File)));
+    assert!(matches!(upstream_token(true,true), Ok(UpstreamToken::Endpoint)));
+    assert!(matches!(upstream_token(true,false), Ok(UpstreamToken::Endpoint)));
+    assert!(matches!(upstream_token(false,true), Ok(UpstreamToken::Global)));
+    assert!(upstream_token(false,false).is_err());
 }
 
 #[test]

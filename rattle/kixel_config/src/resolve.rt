@@ -83,6 +83,57 @@ pub fn validate_tables(t: Tables) -> Result<(), String> {
     Ok(())
 }
 
+// Keep OS-native paths outside MIR. The plan says where to take each one.
+#[derive(Clone, Copy, Default)]
+pub struct Credentials {
+    pub auth_key: bool,
+    pub token_file: bool,
+    pub mesh: Tls,
+}
+
+#[derive(Clone, Copy)]
+pub enum Source {
+    Cli,
+    File,
+}
+
+fn select(cli: bool, file: bool) -> Option<Source>
+    ensures {
+        result ≡ cond cli (Some types.resolve-Source.Cli)
+            (cond file (Some types.resolve-Source.File) None)
+    }
+{
+    if cli {
+        Some(Source::Cli)
+    } else if file {
+        Some(Source::File)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum UpstreamToken {
+    Endpoint,
+    Global,
+}
+
+/// Check after URL policy, before attempting to read a file.
+pub fn upstream_token(endpoint: bool, global: bool) -> Result<UpstreamToken, ()>
+    ensures {
+        result ≡ cond endpoint (Ok types.resolve-UpstreamToken.Endpoint)
+            (cond global (Ok types.resolve-UpstreamToken.Global) (Err tt))
+    }
+{
+    if endpoint {
+        Ok(UpstreamToken::Endpoint)
+    } else if global {
+        Ok(UpstreamToken::Global)
+    } else {
+        Err(())
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Settings {
     pub control: bool,
@@ -90,9 +141,8 @@ pub struct Settings {
     pub peers: usize,
     pub upstreams: usize,
     pub revocations: usize,
-    pub auth_key: bool,
-    pub token_file: bool,
-    pub mesh: Tls,
+    pub cli: Credentials,
+    pub file: Credentials,
     pub listener: Tls,
     pub connect_tls: bool,
     pub stats: bool,
@@ -108,6 +158,11 @@ pub struct Plan {
     pub control: bool,
     pub enabled: Option<bool>,
     pub allow_non_loopback: bool,
+    pub auth_key: Option<Source>,
+    pub token_file: Option<Source>,
+    pub peer_cert: Option<Source>,
+    pub peer_key: Option<Source>,
+    pub mesh_ca: Option<Source>,
 }
 
 pub fn resolve(s: Settings) -> Result<Plan, String>
@@ -115,8 +170,12 @@ pub fn resolve(s: Settings) -> Result<Plan, String>
         elim result [
             Ok plan ↦ (plan.control ≡ s.control)
               × (plan.control ≡ true → (s.peers ≡ 0) × (s.upstreams ≡ 0) × (s.revocations ≡ 0)
-                × (s.auth_key ≡ false) × (s.token_file ≡ false)
-                × (s.mesh.cert ≡ false) × (s.mesh.key ≡ false) × (s.mesh.root ≡ false)
+                × (s.cli.auth_key ≡ false) × (s.cli.token_file ≡ false)
+                × (s.cli.mesh.cert ≡ false) × (s.cli.mesh.key ≡ false) × (s.cli.mesh.root ≡ false)
+                × (s.file.auth_key ≡ false) × (s.file.token_file ≡ false)
+                × (s.file.mesh.cert ≡ false) × (s.file.mesh.key ≡ false) × (s.file.mesh.root ≡ false)
+                × (plan.auth_key ≡ None) × (plan.token_file ≡ None)
+                × (plan.peer_cert ≡ None) × (plan.peer_key ≡ None) × (plan.mesh_ca ≡ None)
                 × (s.listener.cert ≡ false) × (s.listener.key ≡ false) × (s.listener.root ≡ false)
                 × (s.connect_tls ≡ false) × (plan.enabled ≡ None)
                 × (s.stats ≡ false) × (s.tier ≡ false))
@@ -132,11 +191,16 @@ pub fn resolve(s: Settings) -> Result<Plan, String>
         if s.peers != 0
             || s.upstreams != 0
             || s.revocations != 0
-            || s.auth_key
-            || s.token_file
-            || s.mesh.cert
-            || s.mesh.key
-            || s.mesh.root
+            || s.cli.auth_key
+            || s.cli.token_file
+            || s.cli.mesh.cert
+            || s.cli.mesh.key
+            || s.cli.mesh.root
+            || s.file.auth_key
+            || s.file.token_file
+            || s.file.mesh.cert
+            || s.file.mesh.key
+            || s.file.mesh.root
             || s.listener.cert
             || s.listener.key
             || s.listener.root
@@ -155,6 +219,11 @@ pub fn resolve(s: Settings) -> Result<Plan, String>
         control: s.control,
         enabled,
         allow_non_loopback: s.cli_allow.unwrap_or(s.file_allow),
+        auth_key: select(s.cli.auth_key, s.file.auth_key),
+        token_file: select(s.cli.token_file, s.file.token_file),
+        peer_cert: select(s.cli.mesh.cert, s.file.mesh.cert),
+        peer_key: select(s.cli.mesh.key, s.file.mesh.key),
+        mesh_ca: select(s.cli.mesh.root, s.file.mesh.root),
     })
 }
 
@@ -342,4 +411,10 @@ pub fn normalize_hash(hash: &str) -> Result<Vec<u8>, String> {
             "certificate hash must be 64 hexadecimal SHA-256 characters".to_owned(),
         ),
     }
+}
+
+/// The host converts the validated text to the relay's typed prefix.
+pub fn prefix(text: &str) -> Result<&str, kixel_net::InvalidPrefix> {
+    kixel_net::Prefix::parse(text)?;
+    Ok(text)
 }

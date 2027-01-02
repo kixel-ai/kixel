@@ -132,6 +132,16 @@ impl Mappings {
     }
 }
 
-pub fn nonempty(path: &str) -> bool {
-    !path.is_empty()
+#[derive(Clone, Copy)]
+pub enum PathError {
+    Empty,
+    Invalid(kixel_net::path::Error),
+}
+
+pub fn proxy_path(path: &str) -> Result<&str, PathError> {
+    if path.is_empty() {
+        return Err(PathError::Empty);
+    }
+    kixel_net::Path::new(path).map_err(PathError::Invalid)?;
+    Ok(path)
 }

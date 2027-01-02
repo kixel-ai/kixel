@@ -71,6 +71,42 @@ pub fn token_payload(token: &str) -> Result<Vec<u8>, JwtError> {
     decode(payload.as_bytes())
 }
 
-pub fn needs_overlap(root: &str, path: &str) -> bool {
-    !root.is_empty() && !path.is_empty()
+/// The projection we use from the MoQ schema. A missing root decodes as
+/// the empty string. An invalid document must reach token_root as Err.
+#[derive(Drop)]
+pub struct Claims {
+    pub root: String,
+}
+
+#[derive(Drop)]
+pub enum RootError {
+    Claims(String),
+    Invalid(String, kixel_net::InvalidPrefix),
+    Disjoint(String),
+}
+
+/// Complete token_payload after decoding its bytes with the MoQ schema.
+/// Only static upstreams with both roots set require a prefix comparison.
+pub fn token_root(claims: Result<Claims, String>, path: &str) -> Result<String, RootError>
+    ensures {
+        elim claims [
+            Err reason ↦ result ≡ Err (types.jwt-RootError.Claims reason)
+            | Ok verified ↦ (root : _) → result ≡ Ok root → root ≡ verified.root
+        ]
+    }
+{
+    let root = match claims {
+        Err(reason) => return Err(RootError::Claims(reason)),
+        Ok(claims) => claims.root,
+    };
+    if !root.is_empty() && !path.is_empty() {
+        let prefix = match kixel_net::Prefix::parse(&root) {
+            Ok(prefix) => prefix,
+            Err(error) => return Err(RootError::Invalid(root, error)),
+        };
+        if !prefix.overlaps(path) {
+            return Err(RootError::Disjoint(root));
+        }
+    }
+    Ok(root)
 }
