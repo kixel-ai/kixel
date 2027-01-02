@@ -111,6 +111,24 @@ impl std::task::Wake for Disconnect {
 }
 
 #[test]
+fn accepted_rotation_uses_the_snapshot_clock_even_after_rollback() {
+    let leaf = "ab".repeat(32);
+    let replacement = "cd".repeat(32);
+    let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
+    let mut request = tls_request(&leaf, &[]);
+    let expired_at_plan = Wall::now() + Duration::from_hours(1);
+    request.tls.as_mut().unwrap().expires = Some(expired_at_plan);
+    let lease = policy.admit(&request).unwrap();
+    let mut rules = policy.rules();
+    rules.peers[0].cert_hashes = [replacement.clone()].into();
+    let end = expired_at_plan + Duration::from_hours(1);
+    rules.deadlines.insert(replacement, end);
+    policy.replace_at(rules, expired_at_plan);
+    assert!(closed(&lease).is_pending());
+    assert_eq!(lease.grant().expires, Some(end));
+}
+
+#[test]
 fn renewal_prunes_a_session_closed_before_its_update() {
     let leaf = "ab".repeat(32);
     let policy = Policy::new(None, vec![peer_admission(&leaf)], BTreeSet::new(), true);
@@ -540,6 +558,26 @@ fn explicit_kixel_subscribe_paths_are_reserved_for_clients_and_peers() {
     assert_eq!(grant.publish.path, prefixes(&[".kixel/node/edge"]));
     assert_eq!(grant.subscribe.path, prefixes(&["cam"]));
 
+    let mut inherited = peer_admission(&leaf);
+    inherited.root = None;
+    inherited.subscribe = prefixes(&["node/edge"]);
+    let policy = Policy::new(None, vec![inherited], BTreeSet::new(), true);
+    let mut request = tls_request(&leaf, &[]);
+    assert_eq!(
+        policy.admit(&request).unwrap().grant().subscribe.path,
+        prefixes(&["node/edge"])
+    );
+    request.path = "/project/.kixel".into();
+    assert!(
+        policy
+            .admit(&request)
+            .unwrap()
+            .grant()
+            .subscribe
+            .path
+            .is_empty()
+    );
+
     let mut rooted = peer_admission(&leaf);
     rooted.root = Some("project/.kixel".into());
     rooted.subscribe = prefixes(&[""]);
@@ -639,6 +677,22 @@ fn live_peer_updates_scopes_in_place_and_revokes_on_kixel_off_root_change_or_ear
     withdrawn.deadlines.insert(rotated, deadline);
     policy.replace(withdrawn);
     assert_eq!(closed(&lease3), std::task::Poll::Ready(Reason::Forbidden));
+
+    // A rootless peer admitted on a .kixel request path stays subscribe-empty across in-place updates.
+    let mut rootless = peer_admission(&leaf);
+    rootless.root = None;
+    rootless.subscribe = prefixes(&["sub"]);
+    let rootless_policy = Policy::new(None, vec![rootless], BTreeSet::new(), true);
+    let mut kixel_req = tls_request(&leaf, &[]);
+    kixel_req.path = "/project/.kixel".into();
+    let rootless_lease = rootless_policy.admit(&kixel_req).unwrap();
+    assert!(rootless_lease.grant().subscribe.path.is_empty());
+    let mut updated_rootless = rootless_policy.rules();
+    updated_rootless.peers[0].subscribe = prefixes(&["sub2"]);
+    updated_rootless.deadlines.insert(leaf, deadline);
+    rootless_policy.replace(updated_rootless);
+    assert!(closed(&rootless_lease).is_pending());
+    assert!(rootless_lease.grant().subscribe.path.is_empty());
 }
 
 #[test]

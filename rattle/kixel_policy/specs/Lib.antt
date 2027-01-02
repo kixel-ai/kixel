@@ -36,24 +36,24 @@ scan_kixel state (b ∷ rest) = (eqb b 47 && is_kixel state) || scan_kixel (step
 abbrev pub has_kixel : List ℕ → Bool
 has_kixel = scan_kixel Segment.Start
 
-abbrev pub RootHasKixel : Option (List ℕ) → Bool
-RootHasKixel None = false
-RootHasKixel (Some root) = has_kixel root
+abbrev pub RootHasKixel : Option (List ℕ) → List ℕ → Bool
+RootHasKixel None path = has_kixel path
+RootHasKixel (Some root) _ = has_kixel root
 
 abbrev pub filter_kixel : List (List ℕ) → List (List ℕ)
 filter_kixel [] = []
 filter_kixel (p ∷ rest) =
     cond (has_kixel p) (filter_kixel rest) (p ∷ filter_kixel rest)
 
-abbrev pub effective_subscribe : Option (List ℕ) → List (List ℕ) → List (List ℕ)
-effective_subscribe root subs =
-    cond (RootHasKixel root) [] (filter_kixel subs)
+abbrev pub effective_subscribe : Option (List ℕ) → List ℕ → List (List ℕ) → List (List ℕ)
+effective_subscribe root path subs =
+    cond (RootHasKixel root path) [] (filter_kixel subs)
 
 abbrev pub NoKixelSubscribe : List (List ℕ) → Type 0
 NoKixelSubscribe = Each λ (path : List ℕ). has_kixel path ≡ false
 
-abbrev pub PeerSubscribeSafe : Grant → Type 0
-PeerSubscribeSafe g = NoKixelSubscribe g.subscribe × (RootHasKixel g.root ≡ true → g.subscribe ≡ [])
+abbrev pub PeerSubscribeSafe : List ℕ → Grant → Type 0
+PeerSubscribeSafe path g = NoKixelSubscribe g.subscribe × (RootHasKixel g.root path ≡ true → g.subscribe ≡ [])
 
 abbrev pub Disabled : Directions → Type 0
 Disabled d = (d.dial ≡ []) × (d.accept ≡ []) × (d.push ≡ []) × (d.listen ≡ [])
@@ -107,15 +107,15 @@ abbrev pub Expired : Option ℕ → ℕ → Type 0
 Expired None _ = ⊥
 Expired (Some expiry) now = expiry ≤ now
 
-abbrev pub EffectiveGrant : Rules → Peer → Grant → Type 0
-EffectiveGrant rules peer g =
+abbrev pub EffectiveGrant : Rules → List ℕ → Peer → Grant → Type 0
+EffectiveGrant rules path peer g =
     (g.peer ≡ true)
     × (g.root ≡ peer.root)
     × (g.tier ≡ rules.tier)
     × (g.publish ≡ peer.publish)
-    × (g.subscribe ≡ effective_subscribe peer.root peer.subscribe)
+    × (g.subscribe ≡ effective_subscribe peer.root path peer.subscribe)
     × EffectiveDirections rules.kixel peer.directions g.directions
-    × PeerSubscribeSafe g
+    × PeerSubscribeSafe path g
     × Bounded g.expires
     × BoundedSome g.expires
 
@@ -124,7 +124,7 @@ Matched _ _ _ _ None = ⊥
 Matched rules now lease g (Some peer) =
     (peer.root ≡ lease.root)
     × ((has (list_cmp nat_cmp lease.cert.leaf) peer.hashes ≡ true) ⊎ Expired lease.cert.expires now)
-    × EffectiveGrant rules peer g
+    × EffectiveGrant rules lease.path peer g
 
 -- Revoke is the only possible event for any revoked certificate, an unlisted
 -- leaf whose original TLS lifetime has not elapsed, a changed peer root, or

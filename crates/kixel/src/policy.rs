@@ -105,10 +105,18 @@ impl Policy {
 
     /// Keep rule publication, all corresponding lease updates and registration
     /// under one lock. Callbacks can close any consumer during an update.
+    #[cfg(test)]
     pub(crate) fn replace(&self, rules: Rules) {
+        self.replace_at(rules, Wall::now());
+    }
+
+    /// Evaluate lease expiry against the planning time so
+    /// accepted sessions share the same clock snapshot as the plan that built
+    /// `rules`.
+    pub(crate) fn replace_at(&self, rules: Rules, now: Wall) {
         let compiled = rules.compile();
         let mut state = self.0.lock().expect("policy poisoned");
-        let now = nanos(Wall::now());
+        let now = nanos(now);
         let events = engine::replace_rules(&mut state.engine, compiled, now);
         debug_assert_eq!(events.len(), state.active.len());
         let mut gone = Vec::new();
@@ -175,6 +183,7 @@ impl Policy {
                 attached,
                 request.token.is_some(),
                 fields,
+                &moq_auth::path::normalize(&request.path),
             )
             .map_err(policy_refusal)?;
             let grant =
@@ -222,6 +231,17 @@ fn paths(prefixes: &moq_net::Prefixes) -> Vec<String> {
     prefixes
         .iter()
         .map(|prefix| prefix.as_str().to_owned())
+        .collect()
+}
+
+/// Dialed peers export from the local mount (global when omitted).
+pub(crate) fn peer_export(
+    root: &str,
+    subscribe: &moq_net::Prefixes,
+) -> anyhow::Result<moq_net::Prefixes> {
+    engine::peer_subscribe(Some(root.to_owned()), "", paths(subscribe))
+        .into_iter()
+        .map(|path| Ok(path.parse()?))
         .collect()
 }
 

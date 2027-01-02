@@ -148,6 +148,8 @@ impl Mesh {
 }
 
 pub(super) struct Observed {
+    pub(super) reporter: report::Reporter,
+    pub(super) roots: watch::Receiver<String>,
     pub(super) cluster: moq_relay::cluster::Cluster,
     pub(super) trigger: moq_relay::shutdown::Trigger,
     pub(super) shutdown: moq_relay::shutdown::Observer,
@@ -422,8 +424,16 @@ impl Panel {
     }
 
     async fn connect(&self, addr: SocketAddr) -> moq_tokio::Result<moq_tokio::Connection> {
+        self.connect_trusting(addr, self.path("ca.pem")).await
+    }
+
+    async fn connect_trusting(
+        &self,
+        addr: SocketAddr,
+        roots: PathBuf,
+    ) -> moq_tokio::Result<moq_tokio::Connection> {
         let mut config = moq_tokio::connect::Config::default();
-        config.tls.root = vec![self.path("ca.pem")];
+        config.tls.root = vec![roots];
         config.tls.cert = Some(self.path("leaf.pem"));
         config.tls.key = Some(self.path("key.pem"));
         let client = config.init(Default::default())?.with_reconnect(false);
@@ -1896,7 +1906,7 @@ async fn revoked_ca_in_mesh_ca_cannot_authorize_fresh_dial_or_renewal() {
             let old_client = client.certificate().await;
             client.attempted().await;
             server.snapshot["peers"] = json!([client.peer(&old_client)]);
-            let serving = server.start(&[]).await;
+            let mut serving = server.start(&[]).await;
             let old_server = server.certificate().await;
             client.snapshot["peers"] = json!([server.peer(&old_server)]);
             client.apply(&mut dialing).await;
@@ -1910,6 +1920,7 @@ async fn revoked_ca_in_mesh_ca_cannot_authorize_fresh_dial_or_renewal() {
             client.snapshot["revoked_certs"] = json!([fingerprint(&old.root)]);
             // Even if old_server stays listed in cert_hashes, ca.pem no longer trusts old CA.
             client.apply(&mut dialing).await;
+            dialing.links(0).await;
             // Renewal wakes because client's own cert was signed by revoked old CA,
             // and rejects CSR responses still signed by old CA until authority rotates.
             let first = client.attempted().await;
@@ -1931,6 +1942,16 @@ async fn revoked_ca_in_mesh_ca_cannot_authorize_fresh_dial_or_renewal() {
             client.authority.send_replace(new.clone());
             let fresh_client = client.certificate().await;
             client.installed(&fresh_client).await;
+            // The same server accepts the new client if the dialer trusts
+            // both roots. Only the dialer's trust differs below.
+            server.snapshot["mesh_ca"] = json!(both);
+            server.snapshot["peers"] = json!([client.peer(&fresh_client)]);
+            server.apply(&mut serving).await;
+            let positive = client
+                .connect_trusting(server.addr, server.path("ca.pem"))
+                .await
+                .unwrap();
+            positive.close().await.unwrap();
             // A fresh dial to server (still presenting unexpired old_server signed by revoked old CA)
             // MUST fail because ca.pem excluded revoked old CA.
             assert!(
@@ -1973,6 +1994,7 @@ async fn snapshot_plan_carries_now_for_dials_apply_and_handles_clock_rollback() 
             let parsed: Snapshot = serde_json::from_value(snap.clone()).unwrap();
             dials
                 .apply(&cluster, parsed.plan_at("client", t_before).unwrap())
+                .await
                 .unwrap();
             let ids = dialing.links(1).await;
 
@@ -1985,6 +2007,7 @@ async fn snapshot_plan_carries_now_for_dials_apply_and_handles_clock_rollback() 
             let parsed: Snapshot = serde_json::from_value(snap.clone()).unwrap();
             dials
                 .apply(&cluster, parsed.plan_at("client", t_before).unwrap())
+                .await
                 .unwrap();
             assert_eq!(ids, dialing.links(1).await);
 
@@ -1994,6 +2017,7 @@ async fn snapshot_plan_carries_now_for_dials_apply_and_handles_clock_rollback() 
             let parsed: Snapshot = serde_json::from_value(snap.clone()).unwrap();
             dials
                 .apply(&cluster, parsed.plan_at("client", t_after).unwrap())
+                .await
                 .unwrap();
             assert_eq!(ids, dialing.links(1).await);
 
@@ -2003,6 +2027,7 @@ async fn snapshot_plan_carries_now_for_dials_apply_and_handles_clock_rollback() 
             let parsed: Snapshot = serde_json::from_value(snap.clone()).unwrap();
             dials
                 .apply(&cluster, parsed.plan_at("client", t_before).unwrap())
+                .await
                 .unwrap();
             assert_eq!(ids, dialing.links(1).await);
 
@@ -2011,6 +2036,7 @@ async fn snapshot_plan_carries_now_for_dials_apply_and_handles_clock_rollback() 
             let parsed: Snapshot = serde_json::from_value(snap.clone()).unwrap();
             dials
                 .apply(&cluster, parsed.plan_at("client", t_after).unwrap())
+                .await
                 .unwrap();
             dialing.links(0).await;
 
@@ -2045,7 +2071,31 @@ async fn roots_notifies_renewal_only_after_snapshot_and_ca_are_on_disk() {
             assert_eq!(fs::read_to_string(panel.path("ca.pem")).unwrap(), new.root);
             let renewed = panel.certificate().await;
             panel.installed(&renewed).await;
-            node.stop().await;
+
+            // If persisting snapshot.json fails, serve() must abort without
+            // notifying renewal to enroll against the unwritten mesh_ca.
+            let third = Mesh::direct();
+            panel.authority.send_replace(third.clone());
+            fs::remove_file(panel.path("snapshot.json")).unwrap();
+            fs::create_dir(panel.path("snapshot.json")).unwrap();
+            panel.snapshot["mesh_ca"] = json!(third.root);
+            panel.events.send(panel.snapshot.clone()).unwrap();
+            let err = timeout(WAIT, node.task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                err.downcast_ref::<tempfile::PersistError>().is_some(),
+                "{err:#}"
+            );
+            assert_eq!(
+                *node.live.roots.borrow(),
+                new.root,
+                "published unwritten roots"
+            );
+            assert!(panel.attempts.try_recv().is_err());
+            fs::remove_dir(panel.path("snapshot.json")).unwrap();
         })
         .await;
 }
@@ -2230,13 +2280,11 @@ async fn suspend_safe_renewal_and_offline_startup_backoff() {
             panel.certificate().await;
             // Force offline startup via 503 on initial enroll, then flip to 200 right away.
             panel.status.set([503, 200]);
-            let started = Instant::now();
             let node = panel.start(&[]).await;
             let first_failed = panel.attempted().await;
             let offline_renew = panel.attempted().await;
             assert!(
-                offline_renew.saturating_duration_since(first_failed) >= api::backoff(None)
-                    || offline_renew.saturating_duration_since(started) >= api::backoff(None),
+                offline_renew.saturating_duration_since(first_failed) >= api::backoff(None),
                 "offline startup renewal did not use initial backoff"
             );
             let renewed = panel.certificate().await;
@@ -2244,8 +2292,8 @@ async fn suspend_safe_renewal_and_offline_startup_backoff() {
             node.stop().await;
 
             // 2. Suspend-safe renewal: with an explicit (non-wildcard) IP and a long
-            // monotonic sleep delay, a wall-clock renew_at in the past triggers renewal
-            // on the very next poll tick.
+            // monotonic sleep delay, a wall-clock renew_at that expires shortly after
+            // entering the sleep loop triggers renewal on the poll tick.
             struct FastPoll;
             impl lan::Detector for FastPoll {
                 fn detect(&self, family: IpAddr) -> Result<lan::Candidates> {
@@ -2268,7 +2316,7 @@ async fn suspend_safe_renewal_and_offline_startup_backoff() {
                 identity: cached,
                 ip: panel.addr.ip(),
                 delay: Duration::from_hours(1),
-                renew_at: kio::clock::Wall::UNIX_EPOCH,
+                renew_at: kio::clock::Wall::now() + Duration::from_millis(60),
             };
             let task = tokio::task::spawn_local(async move {
                 let _ = renew(&api_client, &state, rx, overdue).await;

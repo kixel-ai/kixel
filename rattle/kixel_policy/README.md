@@ -22,11 +22,17 @@ grants are fixed and have no lease ID.
   `directions`, `tier`, and bounded `expires` (63 unsigned bits of Unix
   nanoseconds). Any violation emits `Action::Revoke`.
 - A successful [client projection](src/client.rt) has no peer link, tier,
-  root alias, dial or accept. It preserves both rates and expiry, strips
-  `.kixel` subscribe scopes, and refuses to rebase a publish prefix across
-  unnamed hidden (`.`-prefixed) connect-path segments. An attachment must
-  supply its own out-of-band token. With `kixel` off, both kinds of
-  admission have empty dial, accept, push and listen.
+  root alias, dial or accept. It preserves both rates and expiry, refuses
+  to rebase a publish prefix across unnamed hidden (`.`-prefixed)
+  connect-path segments, and strips `.kixel` subscribe scopes. An
+  attachment must supply its own out-of-band token. With `kixel` off,
+  both kinds of admission have empty dial, accept, push and listen.
+- Both `admit_client` (`NoKixelSubscribe`) and `admit_peer` /
+  `replace_rules` (`PeerSubscribeSafe`) strip subscribe prefixes
+  containing a `.kixel` path segment at any position and clear subscribe
+  entirely when the root or request path (when root is omitted) contains
+  a `.kixel` segment, while leaving publish grants intact so uplink JWTs
+  can still publish `.kixel/node/<id>`.
 
 These guarantees start at the engine's rule sets, normalized certificate
 and decoded query fields. Tests cover construction of those inputs, token
