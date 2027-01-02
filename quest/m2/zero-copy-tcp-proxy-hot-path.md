@@ -105,10 +105,6 @@ Tests: `just prove`, `just rattle`, `just ci`, and ≥ 5 alternating A/B
 
 - linux - proves `rattle/kixel_proxy` and runs `swole` A/B benchmarks
 
-## Required
-
-- [Add swole physics-limit benchmark suite for kixel proxy and relay hot paths](/quest/m2/swole-data-plane-benchmarks.md) - provides the frozen `swole` TCP benchmark and raw loopback ceiling
-
 ## Related
 
 - [Enable TCP proxy 0-RTT early data, exact --expose path matching, and TCP protocol tagging](/quest/m2/proxy-zero-rtt-and-exact-expose.md) - sibling TCP proxy change in `crates/kixel/src/proxy.rs` and `rattle/kixel_proxy`
