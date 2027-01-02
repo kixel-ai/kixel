@@ -139,9 +139,16 @@ impl Reporter {
 /// relay stats track, so a wall-clock correction never moves them backwards.
 fn timestamp(now: kio::clock::Instant) -> Result<Timestamp> {
     let (start, wall) = kio::clock::origin();
-    let since = wall.saturating_duration_since(moq_net::clock::EPOCH)
-        + now.saturating_duration_since(start);
-    Ok(Timestamp::from_millis(since.as_millis().try_into()?)?)
+    let origin = wall
+        .saturating_duration_since(moq_net::clock::EPOCH)
+        .as_millis()
+        .try_into()?;
+    let elapsed = now
+        .saturating_duration_since(start)
+        .as_millis()
+        .try_into()?;
+    let millis = kixel_control::timestamp_millis(origin, elapsed);
+    Ok(Timestamp::from_millis(millis.try_into()?)?)
 }
 
 fn totals(registry: &Registry) -> TotalsFrame {
@@ -149,9 +156,10 @@ fn totals(registry: &Registry) -> TotalsFrame {
     let mut frame = TotalsFrame::new();
     for (tier, role, traffic) in snapshot.traffic() {
         let totals = frame.entry(tier.as_str().to_owned()).or_default();
-        match role {
-            Role::Publisher => totals.publisher = traffic,
-            Role::Subscriber => totals.subscriber = traffic,
+        if kixel_control::role_slot(matches!(role, Role::Publisher)) == 0 {
+            totals.publisher = traffic;
+        } else {
+            totals.subscriber = traffic;
         }
     }
     for (tier, sessions) in snapshot.sessions() {

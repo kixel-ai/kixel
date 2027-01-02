@@ -31,13 +31,20 @@ fn main() -> u8 {
         && snapshot::peer_ip_allowed(true, 10, 0, 0xfd)
         && dials::pin_allowed(true, 10, 5, false, false)
         && !dials::pin_allowed(false, 10, 5, false, false)
+        && dials::pin_transition(false, true, 5, 5, false, false) == 2
         && lifecycle::renewal_due(true, false, false)
+        && lifecycle::startup_transition(true, true, false, false, true) == 1
+        && lifecycle::generation_transition(false, true, true) == 4
         && lifecycle::generation_change(true, false) == 2
         && sse::line_kind(b"event: snapshot") == 1
         && sse::data_fits(0, 4)
         && sse::line_fits(4)
         && url::valid_control_parts(true, true, true, true, true, true, true)
+        && sse::event_snapshot(sse::event_step(0, 1, 0))
+        && sse::event_step(1, 2, 3) == 9
         && url::valid_token(b"token")
+        && report::timestamp_millis(10, 5) == 15
+        && report::role_slot(false) == 1
     {
         0
     } else {

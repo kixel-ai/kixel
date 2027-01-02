@@ -22,7 +22,7 @@ pub fn is_private_ipv6(first: u8) -> bool
 
 /// Select a route-probe result when it is in the filtered candidate set.
 /// Otherwise accept one deterministic candidate and reject ambiguity with 0.
-pub fn select_candidate(candidates: &[u8], route: u8) -> u8 {
+pub fn select_candidate(candidates: &[usize], route: usize) -> usize {
     for &candidate in candidates {
         if candidate == route {
             return candidate;

@@ -1,7 +1,6 @@
 //! Strict control URL path and credential-header predicates.
 
-/// Validate the already parsed control URL suffix. The host parser supplies
-/// the seven exact path components and their non-empty identifier flags.
+/// Validate the exact path components already parsed by the URL adapter.
 pub fn valid_control_parts(
     v1: bool,
     projects: bool,
@@ -13,7 +12,6 @@ pub fn valid_control_parts(
 ) -> bool {
     v1 && projects && project && sites && site && nodes && node
 }
-
 /// A bearer token may be sent in a single HTTP header value.
 pub fn valid_token(token: &[u8]) -> bool {
     if token.is_empty() {

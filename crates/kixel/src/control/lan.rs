@@ -72,17 +72,14 @@ pub(super) fn advertised(bind: SocketAddr, detector: &dyn Detector) -> Result<Ip
     } = detector.detect(family)?;
     addresses.retain(|ip| ip.is_ipv4() == family.is_ipv4() && private(*ip));
     addresses.dedup();
-    let candidates: Vec<u8> = (1..=addresses.len())
-        .map(|index| u8::try_from(index).map_err(|_| anyhow::anyhow!("too many LAN addresses")))
-        .collect::<Result<_>>()?;
+    let candidates: Vec<_> = (1..=addresses.len()).collect();
     ensure!(
         !candidates.is_empty(),
         "no private LAN address for --cluster-listen"
     );
     let route = route
         .and_then(|ip| addresses.iter().position(|candidate| *candidate == ip))
-        .map(|index| u8::try_from(index + 1))
-        .transpose()?
+        .map(|index| index + 1)
         .unwrap_or(0);
     let selected = kixel_control::select_candidate(&candidates, route);
     let index = selected.checked_sub(1).map(usize::from).context(

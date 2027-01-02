@@ -2,13 +2,17 @@
 
 pub const MAX_DOCUMENT: usize = 2 * 1024 * 1024;
 
+/// The event state stores the accumulated data length above the snapshot bit.
+/// The sentinel is returned when an append would exceed MAX_DOCUMENT.
+pub const EVENT_OVERFLOW: usize = usize::MAX;
+
 /// 0 is an ignored field, 1 is the snapshot event, 2 is data, and 3 is a
 /// dispatch boundary. The caller owns UTF-8 and JSON decoding.
 pub fn line_kind(line: &[u8]) -> u8 {
     if line.is_empty() {
         return 3;
     }
-    if line.len() >= 14
+    if line.len() >= 6
         && line[0] == b'e'
         && line[1] == b'v'
         && line[2] == b'e'
@@ -32,7 +36,7 @@ pub fn line_kind(line: &[u8]) -> u8 {
         {
             return 1;
         }
-        return 0;
+        return 4;
     }
     if line.len() >= 5
         && line[0] == b'd'
@@ -58,4 +62,38 @@ pub fn line_fits(bytes: usize) -> bool
     ensures { result ≡ true ↔ bytes ≤ 2097152 }
 {
     bytes <= MAX_DOCUMENT
+}
+
+/// Advance the pure event framer after a non-empty line.
+pub fn event_step(state: usize, kind: u8, value_len: usize) -> usize {
+    if state == EVENT_OVERFLOW {
+        return EVENT_OVERFLOW;
+    }
+    let data = state >> 1;
+    if data > MAX_DOCUMENT {
+        return EVENT_OVERFLOW;
+    }
+    let snapshot = state & 1;
+    if kind == 1 {
+        return (data << 1) | 1;
+    }
+    if kind == 4 {
+        return data << 1;
+    }
+    if kind == 2 {
+        if value_len >= MAX_DOCUMENT {
+            return EVENT_OVERFLOW;
+        }
+        let added = value_len + 1;
+        if !data_fits(data, added) {
+            return EVENT_OVERFLOW;
+        }
+        return ((data + added) << 1) | snapshot;
+    }
+    state
+}
+
+/// Whether a blank line dispatches a snapshot event.
+pub fn event_snapshot(state: usize) -> bool {
+    state != EVENT_OVERFLOW && (state & 1) == 1
 }

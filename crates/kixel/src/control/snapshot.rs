@@ -292,15 +292,16 @@ impl Dials {
                 let eligible: BTreeSet<_> = allowed
                     .iter()
                     .filter(|(hash, pin)| {
-                        kixel_control::pin_allowed(
+                        kixel_control::pin_transition(
                             true,
+                            false,
                             pin.expires
                                 .saturating_duration_since(Wall::UNIX_EPOCH)
                                 .as_secs(),
                             now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                             rules.revoked.contains(*hash),
-                            !pin.authorities.is_disjoint(&rules.revoked),
-                        )
+                            false,
+                        ) != 0
                     })
                     .map(|(hash, _)| hash.clone())
                     .collect();
@@ -326,30 +327,40 @@ impl Dials {
                     // expiry alone preserves the session, never a new TLS dial.
                     candidates.retain(|hash, pin| {
                         if let Some(current) = allowed.get(hash) {
-                            if !kixel_control::pin_allowed(
+                            if kixel_control::pin_transition(
                                 true,
+                                false,
                                 current
                                     .expires
                                     .saturating_duration_since(Wall::UNIX_EPOCH)
                                     .as_secs(),
                                 now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                                 rules.revoked.contains(hash),
-                                !current.authorities.is_disjoint(&rules.revoked),
-                            ) {
+                                false,
+                            ) == 0
+                            {
                                 return false;
                             }
-                            *pin = current.clone();
+                            let authorities = Arc::new(
+                                pin.authorities
+                                    .union(&current.authorities)
+                                    .cloned()
+                                    .collect(),
+                            );
+                            pin.expires = current.expires;
+                            pin.authorities = authorities;
                             return true;
                         }
-                        kixel_control::pin_allowed(
+                        kixel_control::pin_transition(
                             false,
+                            true,
                             pin.expires
                                 .saturating_duration_since(Wall::UNIX_EPOCH)
                                 .as_secs(),
                             now.saturating_duration_since(Wall::UNIX_EPOCH).as_secs(),
                             rules.revoked.contains(hash),
                             !pin.authorities.is_disjoint(&rules.revoked),
-                        )
+                        ) != 0
                     });
                     pins.extend(candidates.keys().cloned());
                     sessions.insert(owner, candidates);

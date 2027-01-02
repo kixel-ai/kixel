@@ -53,12 +53,12 @@ impl Api {
         };
         ensure!(
             kixel_control::valid_control_parts(
-                true,
-                true,
+                parts.get(parts.len() - 7) == Some(&"v1"),
+                parts.get(parts.len() - 6) == Some(&"projects"),
                 !project.is_empty(),
-                true,
+                parts.get(parts.len() - 4) == Some(&"sites"),
                 !site.is_empty(),
-                true,
+                parts.get(parts.len() - 2) == Some(&"nodes"),
                 !node.is_empty(),
             ),
             "empty control URL identifier"
@@ -188,7 +188,7 @@ impl Phase {
 
 #[derive(Default)]
 struct Event {
-    snapshot: bool,
+    state: usize,
     data: String,
 }
 
@@ -196,7 +196,7 @@ impl Event {
     fn line(&mut self, line: &str) -> Result<Option<Snapshot>> {
         if line.is_empty() {
             let event = std::mem::take(self);
-            return if event.snapshot {
+            return if kixel_control::event_snapshot(event.state) {
                 Ok(Some(
                     serde_json::from_str(&event.data).context("invalid control snapshot")?,
                 ))
@@ -206,13 +206,15 @@ impl Event {
         }
         let (field, value) = line.split_once(':').unwrap_or((line, ""));
         let value = value.strip_prefix(' ').unwrap_or(value);
+        let kind = kixel_control::line_kind(line.as_bytes());
         match field {
-            "event" => self.snapshot = kixel_control::line_kind(line.as_bytes()) == 1,
+            "event" => {
+                self.state = kixel_control::event_step(self.state, kind, 0);
+                ensure!(self.state != usize::MAX, "oversize snapshot");
+            }
             "data" => {
-                ensure!(
-                    kixel_control::data_fits(self.data.len(), value.len() + 1),
-                    "oversize snapshot"
-                );
+                self.state = kixel_control::event_step(self.state, kind, value.len());
+                ensure!(self.state != usize::MAX, "oversize snapshot");
                 self.data.push_str(value);
                 self.data.push('\n');
             }
@@ -250,10 +252,15 @@ impl Stream {
             let Some(chunk) = self.response.chunk().await? else {
                 return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
             };
-            ensure!(
-                kixel_control::data_fits(scanned, chunk.len()),
-                "oversize SSE line"
-            );
+            let mut line_len = scanned;
+            for &byte in &chunk {
+                if byte == b'\n' {
+                    line_len = 0;
+                } else {
+                    line_len = line_len.checked_add(1).context("oversize SSE line")?;
+                    ensure!(kixel_control::line_fits(line_len), "oversize SSE line");
+                }
+            }
             self.buffer.extend_from_slice(&chunk);
         }
     }

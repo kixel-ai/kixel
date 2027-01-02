@@ -2,6 +2,30 @@
 
 /// A retained pin must be listed, or be a naturally expired pin from a live
 /// session. Revoked leaves and issuers always win over session retention.
+pub fn pin_transition(
+    listed: bool,
+    live_session: bool,
+    expires: u64,
+    now: u64,
+    leaf_revoked: bool,
+    issuer_intersects_revoked: bool,
+) -> u8
+    ensures {
+        (leaf_revoked ≡ true ⊎ issuer_intersects_revoked ≡ true) → result ≡ 0
+    }
+{
+    if leaf_revoked || issuer_intersects_revoked {
+        return 0;
+    }
+    if listed {
+        return 1;
+    }
+    if live_session && expires <= now {
+        return 2;
+    }
+    0
+}
+
 pub fn pin_allowed(
     listed: bool,
     expires: u64,
@@ -13,8 +37,12 @@ pub fn pin_allowed(
         (leaf_revoked ≡ true ⊎ issuer_intersects_revoked ≡ true) → result ≡ false
     }
 {
-    if leaf_revoked || issuer_intersects_revoked {
-        return false;
-    }
-    listed || expires <= now
+    pin_transition(
+        listed,
+        true,
+        expires,
+        now,
+        leaf_revoked,
+        issuer_intersects_revoked,
+    ) != 0
 }

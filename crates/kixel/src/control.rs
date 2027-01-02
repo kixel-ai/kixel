@@ -88,15 +88,19 @@ impl Control {
             Ok((identity, mut snapshot, mut plan)) => {
                 // Local bind or mapping failures must not lose verified revocations.
                 state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
-                let installed = match identity.verify(&state.key, ip, &snapshot.mesh_ca) {
-                    Ok(lifetime) => Installed {
+                let lifetime = identity.verify(&state.key, ip, &snapshot.mesh_ca);
+                let mode =
+                    kixel_control::startup_transition(true, true, false, false, lifetime.is_ok());
+                let installed = match (mode, lifetime) {
+                    (1, Ok(lifetime)) => Installed {
                         identity,
                         ip,
                         delay: lifetime / 2,
                     },
-                    Err(_) => {
+                    (2, Err(_)) => {
                         rejoin(&self.api, &state, &mut feed, &mut snapshot, &mut plan).await?
                     }
+                    _ => anyhow::bail!("invalid control startup transition"),
                 };
                 (installed, snapshot, plan)
             }
@@ -110,6 +114,10 @@ impl Control {
                     .context("invalid cached mesh policy")?;
                 let identity = state.cached().context("no cached mesh identity")?;
                 identity.verify(&state.key, ip, &snapshot.mesh_ca)?;
+                anyhow::ensure!(
+                    kixel_control::startup_transition(false, false, true, true, true) == 3,
+                    "invalid cached startup transition"
+                );
                 (
                     Installed {
                         identity,
@@ -346,8 +354,11 @@ async fn serve(
                 if *roots.borrow() != incoming.mesh_ca {
                     roots.send_replace(incoming.mesh_ca.clone());
                 }
-                let transition =
-                    kixel_control::generation_change(incoming.kixel != enabled, rebuild.is_some());
+                let transition = kixel_control::generation_transition(
+                    incoming.kixel != enabled,
+                    rebuild.is_some(),
+                    false,
+                );
                 if transition != 1 {
                     state.write("snapshot.json", &serde_json::to_vec(&incoming)?)?;
                     node.policy.replace(next_plan.draining_rules());

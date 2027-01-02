@@ -7,10 +7,42 @@ pub fn renewal_due(timer_fired: bool, ca_changed: bool, ip_changed: bool) -> boo
     timer_fired || ca_changed || ip_changed
 }
 
+/// Startup chooses online enrollment, CA rejoin, or a verified cache.
+pub fn startup_transition(
+    enrolled: bool,
+    stream_valid: bool,
+    cached_snapshot: bool,
+    cached_identity: bool,
+    ca_matches: bool,
+) -> u8 {
+    if enrolled && stream_valid && ca_matches {
+        1
+    } else if enrolled && stream_valid {
+        2
+    } else if cached_snapshot && cached_identity {
+        3
+    } else {
+        0
+    }
+}
+
 /// A generation change enters drain when the tunnel switch changes. A pending
 /// drain hands off only after the old generation has been withdrawn.
 pub fn generation_change(kixel_changed: bool, draining: bool) -> u8 {
     if draining {
+        3
+    } else if kixel_changed {
+        2
+    } else {
+        1
+    }
+}
+
+/// Generation transitions are stable, begin-drain, draining, or handoff.
+pub fn generation_transition(kixel_changed: bool, draining: bool, withdrawn: bool) -> u8 {
+    if draining && withdrawn {
+        4
+    } else if draining {
         3
     } else if kixel_changed {
         2
