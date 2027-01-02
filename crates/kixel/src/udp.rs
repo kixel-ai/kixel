@@ -1,11 +1,17 @@
 //! Explicit UDP proxying over kixel-net datagram flows.
 
-use std::{collections::HashMap, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    sync::Arc,
+    task::{Poll, Waker},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use tokio::{
     net::UdpSocket,
-    sync::mpsc,
     time::{self, Instant},
 };
 
@@ -51,62 +57,95 @@ fn decode(a: Address) -> SocketAddr {
     }
 }
 
-#[derive(Default)]
+/// The listener alone changes membership. Its index holds one wakeable
+/// handle per registration, shared with exactly one worker while live.
 struct Sessions {
-    entries: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>,
+    core: kixel_proxy::Sessions,
+    entries: HashMap<SocketAddr, kio::Lock<Mailbox>>,
+}
+
+struct Mailbox {
+    session: kixel_proxy::Session,
+    reader: Option<Waker>,
+}
+
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            core: kixel_proxy::Sessions::new(),
+            entries: HashMap::new(),
+        }
+    }
 }
 
 impl Sessions {
     fn retain_open(&mut self) {
-        self.entries.retain(|_, send| !send.is_closed());
+        self.entries
+            .retain(|_, handle| !self.core.reap(&handle.lock().session));
     }
 
-    /// Only this listener can insert. A reservation holds one free slot
-    /// across the decision, even if the worker is draining concurrently.
-    fn dispatch(
-        &mut self,
-        client: SocketAddr,
-        packet: Vec<u8>,
-    ) -> Option<(Vec<u8>, mpsc::Receiver<Vec<u8>>)> {
-        use kixel_proxy::{Delivery, Dispatch, dispatch};
-        use mpsc::error::TrySendError;
-
-        let action = {
-            let (delivery, slot) = match self.entries.get(&client).map(|send| send.try_reserve()) {
-                Some(Ok(slot)) => (Delivery::Reserved, Some(slot)),
-                Some(Err(TrySendError::Full(()))) => (Delivery::Full, None),
-                Some(Err(TrySendError::Closed(()))) => (Delivery::Closed, None),
-                None => (Delivery::Missing, None),
+    fn dispatch(&mut self, client: SocketAddr, packet: Vec<u8>) -> Option<(Vec<u8>, Receiver)> {
+        use kixel_proxy::Dispatch;
+        if let Some(handle) = self.entries.get(&client) {
+            let mut mailbox = handle.lock();
+            return match mailbox.session.dispatch(packet) {
+                Dispatch::Queued => {
+                    let reader = mailbox.reader.take();
+                    drop(mailbox);
+                    if let Some(reader) = reader {
+                        reader.wake();
+                    }
+                    None
+                }
+                Dispatch::Full => {
+                    drop(mailbox);
+                    tracing::warn!(%client, "dropping UDP packet for a full proxy session queue");
+                    None
+                }
+                Dispatch::Restart(first) => Some((first, Receiver(handle.clone()))),
             };
-            let action = dispatch(self.entries.len(), delivery);
-            if let Dispatch::Forward = action {
-                slot.expect("forward requires a reservation").send(packet);
-                return None;
-            }
-            action
-        };
-        let action = if let Dispatch::Reap = action {
-            self.retain_open();
-            dispatch(self.entries.len(), Delivery::Reaped)
-        } else {
-            action
-        };
-        match action {
-            Dispatch::Start(capacity) => {
-                let (send, receive) = mpsc::channel(capacity);
-                self.entries.insert(client, send);
-                Some((packet, receive))
-            }
-            Dispatch::DropFull => {
-                tracing::warn!(%client, "dropping UDP packet for a full proxy session queue");
-                None
-            }
-            Dispatch::Reject => {
-                tracing::warn!(%client, limit = self.entries.len(), "dropping UDP packet at session limit");
-                None
-            }
-            Dispatch::Forward | Dispatch::Reap => unreachable!("dispatch already handled"),
         }
+        if self.core.full() {
+            self.retain_open();
+        }
+        let Some(session) = self.core.open(encode(client)) else {
+            tracing::warn!(%client, limit = self.entries.len(), "dropping UDP packet at session limit");
+            return None;
+        };
+        let handle = kio::Lock::new(Mailbox {
+            session,
+            reader: None,
+        });
+        self.entries.insert(client, handle.clone());
+        Some((packet, Receiver(handle)))
+    }
+}
+
+struct Receiver(kio::Lock<Mailbox>);
+
+impl Receiver {
+    fn poll_recv(&mut self, waker: &Waker) -> Poll<Vec<u8>> {
+        // Register under the queue lock so a concurrent enqueue cannot miss us.
+        let mut mailbox = self.0.lock();
+        if let Some(packet) = mailbox.session.receive() {
+            return Poll::Ready(packet);
+        }
+        mailbox.reader = Some(waker.clone());
+        Poll::Pending
+    }
+
+    fn recv(&mut self) -> impl Future<Output = Vec<u8>> {
+        // Match the scheduling budget of Tokio's bounded channel.
+        tokio::task::coop::cooperative(std::future::poll_fn(|cx| self.poll_recv(cx.waker())))
+    }
+}
+
+impl Drop for Receiver {
+    fn drop(&mut self) {
+        // Covers the idle deadline, setup failure, cancellation and panic.
+        let mut mailbox = self.0.lock();
+        mailbox.session.expire();
+        mailbox.reader = None;
     }
 }
 
@@ -304,7 +343,7 @@ async fn run_expose_flow(flow: kixel_net::datagram::Flow, mut target: TargetSock
 }
 
 /// Start a local UDP bind. A single flow is retained for each local client
-/// address, with bounded channel capacity and idle eviction in the session task.
+/// address, with a bounded queue and idle eviction in the session task.
 pub(crate) async fn spawn_dial(
     mapping: DialMapping,
     flows: moq_relay::kixel::Flows,
@@ -370,7 +409,7 @@ async fn run_dial_session(
     socket: Arc<UdpSocket>,
     client: SocketAddr,
     first: Vec<u8>,
-    local: mpsc::Receiver<Vec<u8>>,
+    local: Receiver,
 ) -> Result<()> {
     let dial = kixel_net::stream::Dial::new(path).with_protocol("udp");
     let mut dialing = tokio::time::timeout(dial_timeout(), flows.dial(dial, None))
@@ -385,7 +424,7 @@ async fn run_dial_session(
     .context("UDP flow accept timed out")?
     .context("UDP flow refused")?;
     send_to_flow(&flow, &first, client)?;
-    bridge_flow_socket(flow, socket, client, local, idle_timeout()).await
+    bridge_flow_socket(flow, socket, client, local).await
 }
 
 fn send_to_flow(flow: &kixel_net::datagram::Flow, packet: &[u8], client: SocketAddr) -> Result<()> {
@@ -402,10 +441,9 @@ async fn bridge_flow_socket(
     flow: kixel_net::datagram::Flow,
     socket: Arc<UdpSocket>,
     client: SocketAddr,
-    mut local: mpsc::Receiver<Vec<u8>>,
-    idle_timeout: Duration,
+    mut local: Receiver,
 ) -> Result<()> {
-    let mut idle = std::pin::pin!(time::sleep(idle_timeout));
+    let mut idle = std::pin::pin!(time::sleep(idle_timeout()));
     loop {
         tokio::select! {
             received = kio::wait(|waiter| flow.poll_recv(waiter)) => {
@@ -417,12 +455,11 @@ async fn bridge_flow_socket(
                 if let Err(error) = socket.send_to(&received, client).await && !transient_packet(&error) {
                     return Err(error).context("send UDP packet to local client");
                 }
-                idle.as_mut().reset(Instant::now() + idle_timeout);
+                idle.as_mut().reset(Instant::now() + idle_timeout());
             }
             received = local.recv() => {
-                let Some(received) = received else { return Ok(()); };
                 send_to_flow(&flow, &received, client)?;
-                idle.as_mut().reset(Instant::now() + idle_timeout);
+                idle.as_mut().reset(Instant::now() + idle_timeout());
             }
             _ = &mut idle => return Ok(()),
         }
