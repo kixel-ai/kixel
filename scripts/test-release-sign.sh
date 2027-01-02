@@ -29,17 +29,17 @@ EOF
 actual=$(
     while IFS= read -r line || [ -n "$line" ]; do
         case "$line" in
-            *'  '*)
+            (*'  '*)
                 digest=${line%%'  '*}
                 filename=${line#*'  '}
                 ;;
-            *)
+            (*)
                 echo "release signing: unexpected SHA256SUMS line format: $line" >&2
                 exit 1
                 ;;
         esac
         case "$digest" in
-            *[!0123456789abcdef]*)
+            (*[!0123456789abcdef]*)
                 echo "release signing: non-lowercase-hex digest in SHA256SUMS: $digest" >&2
                 exit 1
                 ;;
@@ -124,8 +124,12 @@ mkdir "$tmp/bin"
 printf '%s\n' '#!/bin/sh' 'echo "deadbeef  -"' > "$tmp/bin/sha256sum"
 chmod +x "$tmp/bin/sha256sum"
 cp -R "$dist" "$tmp/bad-hash"
-PATH="$tmp/bin:$PATH" refuse_sign "a truncated hash" "invalid SHA-256 output" "$tmp/bad-hash" "$tmp/key.pem"
-PATH="$tmp/bin:$PATH" refuse "a truncated hash" "invalid SHA-256 output" "$dist" "$release"
+# Bash 3.2 as /bin/sh (macOS) keeps an assignment before a function call.
+(
+    PATH="$tmp/bin:$PATH"
+    refuse_sign "a truncated hash" "invalid SHA-256 output" "$tmp/bad-hash" "$tmp/key.pem"
+    refuse "a truncated hash" "invalid SHA-256 output" "$dist" "$release"
+)
 
 refuse_sign "a P-384 signing key" "not a P-256 EC key" "$dist" "$tmp/p384.pem"
 refuse_sign "a public key passed as signing key" "not a P-256 EC key" "$dist" "$release"

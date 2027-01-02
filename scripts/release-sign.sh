@@ -46,8 +46,9 @@ files=$(
         [ -e "$path" ] || [ -L "$path" ] || continue
         [ -f "$path" ] && [ ! -L "$path" ] || die "release archive is not a regular file: $path"
         name=${path##*/}
+        # Bash 3.2 (macOS /bin/sh) needs the opening parenthesis inside $(...).
         case "$name" in
-            *[[:space:]]*|*\\*) die "invalid archive filename: $name" ;;
+            (*[[:space:]]*|*\\*) die "invalid archive filename: $name" ;;
         esac
         printf '%s\n' "$name"
     done
