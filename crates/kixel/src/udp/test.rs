@@ -464,3 +464,47 @@ fn source_port_zero_is_a_drop_marker_even_with_an_empty_payload() {
     }
     assert_eq!(received, [1234]);
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn initial_burst_keeps_its_tail_after_icmp_failover() {
+    kio::clock::host_time();
+    let dead = UdpSocket::bind("[::1]:0").await.unwrap();
+    let first = dead.local_addr().unwrap();
+    dead.connect(first).await.unwrap();
+    let service = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = TargetSocket::connect([first, service.local_addr().unwrap()].into_iter())
+        .await
+        .unwrap();
+    let (switch, _timers) = kixel_net::datagram::Switch::new(None, kio::clock::now());
+    let path = moq_net::Path::new("burst").unwrap();
+    let acceptor = switch
+        .accept(kixel_net::stream::Claim::new(path.clone()))
+        .unwrap();
+    let dial = kixel_net::stream::Dial::new(path).with_protocol("udp");
+    let mut dialing = kio::wait(|w| switch.poll_dial(&dial, w)).await.unwrap();
+    let accepted = acceptor.accept().await.accept();
+    let flow = kio::wait(|w| dialing.poll_accepted(w)).await.unwrap();
+    for id in 0..8 {
+        flow.send(vec![id; 64]).unwrap();
+    }
+    let task = tokio::spawn(run_expose_flow(accepted, target));
+    time::timeout(PROXY_DIAL_TIMEOUT, async {
+        let mut buf = [0; 65];
+        // Depending on which direction observes ICMP, the first packet
+        // can be replayed or lost. The remaining seven must arrive.
+        let mut next = 1;
+        while next < 8 {
+            let n = service.recv(&mut buf).await.unwrap();
+            if next == 1 && buf[..n] == [0; 64] {
+                continue;
+            }
+            assert_eq!(buf[..n], [next; 64]);
+            next += 1;
+        }
+    })
+    .await
+    .unwrap();
+    drop(flow);
+    task.await.unwrap().unwrap();
+}

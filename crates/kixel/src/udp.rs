@@ -221,6 +221,7 @@ fn transient_packet(error: &io::Error) -> bool {
 struct TargetSocket {
     socket: Option<Socket>,
     targets: Targets,
+    multiple: bool,
 }
 
 impl TargetSocket {
@@ -229,7 +230,9 @@ impl TargetSocket {
     }
 
     async fn connect(addresses: impl Iterator<Item = SocketAddr>) -> Result<Self> {
-        let mut targets = Targets::new(addresses.map(encode).collect());
+        let addresses: Vec<_> = addresses.map(encode).collect();
+        let multiple = addresses.len() > 1;
+        let mut targets = Targets::new(addresses);
         let first = targets.next_target().ok_or_else(|| {
             io::Error::new(io::ErrorKind::AddrNotAvailable, "no UDP target addresses")
         })?;
@@ -237,6 +240,7 @@ impl TargetSocket {
         Ok(Self {
             socket: Some(socket),
             targets,
+            multiple,
         })
     }
 
@@ -388,6 +392,7 @@ impl Outgoing {
         flow: &Flow,
         socket: &Socket,
         addr: Option<SocketAddr>,
+        width: usize,
     ) -> Result<Option<io::Result<usize>>> {
         if self.offset == self.packets.len() {
             self.packets.clear();
@@ -412,7 +417,7 @@ impl Outgoing {
             let Some(first) = first else { return Ok(None) };
             self.push(first);
             let noop = kio::Waiter::noop();
-            for _ in 1..WIDTH {
+            for _ in 1..width {
                 // Closed/reset is sticky. Deliver this prefix before observing it.
                 let Poll::Ready(Ok(Some(next))) = flow.poll_recv(&noop) else {
                     break;
@@ -438,8 +443,16 @@ async fn run_expose_flow(flow: Flow, mut target: TargetSocket) -> Result<()> {
     let mut outgoing = Outgoing::default();
     let live = Live::new(flow);
     loop {
+        // Until a candidate answers, observe ICMP between individual sends.
+        // Otherwise a successful GSO call can lose an entire burst on the
+        // first address while only the last packet is available for replay.
+        let width = if target.multiple && target.targets.awaiting_reply() {
+            1
+        } else {
+            WIDTH
+        };
         tokio::select! {
-            sent = outgoing.send(&live.flow, target.socket(), None) => {
+            sent = outgoing.send(&live.flow, target.socket(), None, width) => {
                 match sent? {
                     None => return Ok(()),
                     Some(Ok(0)) => continue,
@@ -601,7 +614,7 @@ async fn bridge_flow_socket(socket: Arc<Socket>, registration: Registration) -> 
     let mut outgoing = Outgoing::default();
     loop {
         tokio::select! {
-            sent = outgoing.send(&live.flow, &socket, Some(registration.addr)) => {
+            sent = outgoing.send(&live.flow, &socket, Some(registration.addr), WIDTH) => {
                 match sent? {
                     None => return Ok(()),
                     Some(Ok(0)) => continue,
