@@ -40,6 +40,12 @@ pub fn needs_zero_linger_rst(tcp_eof: bool, tunnel_eof: bool) -> bool
     !tcp_eof || !tunnel_eof
 }
 
+pub fn supports_tcp(protocol: &[u8]) -> bool
+    ensures { result ≡ true ↔ ((protocol.now ≡ []) ⊎ (protocol.now ≡ [ 116, 99, 112 ])) }
+{
+    protocol.is_empty() || protocol == b"tcp"
+}
+
 #[derive(Clone, Copy)]
 pub struct Timeouts {
     pub dial: u64,
