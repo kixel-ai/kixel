@@ -34,10 +34,14 @@ or `std::fs` I/O yet (those move in
      naturally-expired leaf pins for observed live connections across cert
      rotation while immediately dropping withdrawn unexpired leaves and revoked
      leaves/issuers).
-   - `lan.rt` (from `control/lan.rs` / PR #42): address-family + private-IP
-     candidate filtering, deterministic single-candidate vs route-probe
-     tie-breaking, and refusal of port `0`, loopback, link-local, public, or
-     ambiguous multi-IP inputs.
+   - `lan.rt` (from `control/lan.rs` / PR #42 and
+     [event-driven-lan-selection-and-renewal.md](/quest/m2/event-driven-lan-selection-and-renewal.md)):
+     address-family + private-IP candidate filtering, default-route selection
+     (including bridged default-route LANs), local-bridge exclusion on
+     no-route/public-route fallback, refusal of port `0`, loopback, link-local,
+     public, or ambiguous multi-IP inputs at startup, and sticky-interface
+     `(ip, interface)` renewal when later ambiguity leaves the enrolled address
+     assigned on the same interface.
    - `lifecycle.rt` (from `control.rs` & `control/identity.rs`): pure state
      machine for enrollment, CA-mismatch `rejoin`, half-life + CA-change +
      LAN-IP-roam renewal scheduling, offline cached startup verification
@@ -56,8 +60,10 @@ or `std::fs` I/O yet (those move in
      retains an unlisted unexpired leaf.
    - **Private-IP & credential isolation:** `Snapshot::plan` rejects every
      non-private local peer IP; `Phase::retry_status` never retries HTTP 401 or
-     403 in either `Startup` or `Running`; `lan` never selects loopback,
-     link-local, public, or ambiguous addresses.
+     403 in either `Startup` or `Running`; `lan` startup selection never
+     selects loopback, link-local, public, fallback-only local bridge, or
+     ambiguous addresses (and sticky renewal selects an ambiguous candidate
+     only when it matches the currently enrolled `(ip, interface)`).
    - **Zero-cardinality reporting:** `report` aggregates strictly by tier key.
 3. **Wire `crates/kixel/src/control/` onto `mir2rs` and verify:**
    - Replace hand-written logic in `control.rs`, `control/api.rs`,
