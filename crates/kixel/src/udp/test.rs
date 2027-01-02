@@ -447,3 +447,20 @@ async fn local_ipv6_oversize_never_becomes_a_truncated_valid_packet() {
     .await
     .unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn source_port_zero_is_a_drop_marker_even_with_an_empty_payload() {
+    let mut received = Vec::new();
+    for port in [0, 1234] {
+        let mut meta = kuic_sock::udp::RecvMeta::default();
+        meta.addr = SocketAddr::from(([127, 0, 0, 1], port));
+        socket::linux::deliver_message(&meta, &[], &mut |addr, packet| {
+            assert!(packet.is_empty());
+            received.push(addr.port());
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(received, [1234]);
+}

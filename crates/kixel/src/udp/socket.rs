@@ -130,7 +130,7 @@ impl Socket {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(super) mod linux {
     use super::*;
     use arrayvec::ArrayVec;
     use nix::sys::socket::{
@@ -175,14 +175,28 @@ mod linux {
         let mut meta = [RecvMeta::default(); WIDTH];
         let count = state.recv(socket.into(), &mut buffers, &mut meta)?;
         for (buf, info) in buffers.iter().zip(&meta[..count]) {
-            let packet = &buf[..info.len];
-            if info.stride < info.len && info.stride != 0 {
-                for segment in packet.chunks(info.stride) {
-                    deliver(info.addr, segment)?;
-                }
-            } else {
-                deliver(info.addr, packet)?;
+            deliver_message(info, buf, deliver)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::udp) fn deliver_message(
+        info: &RecvMeta,
+        buf: &[u8],
+        deliver: &mut impl FnMut(SocketAddr, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // kuic-sock reports source port zero as a discarded message with
+        // len zero. A real zero-byte packet from a replyable port is valid.
+        if info.addr.port() == 0 {
+            return Ok(());
+        }
+        let packet = &buf[..info.len];
+        if info.stride < info.len && info.stride != 0 {
+            for segment in packet.chunks(info.stride) {
+                deliver(info.addr, segment)?;
             }
+        } else {
+            deliver(info.addr, packet)?;
         }
         Ok(())
     }
