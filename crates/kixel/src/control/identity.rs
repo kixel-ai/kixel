@@ -241,6 +241,22 @@ impl State {
         Ok(serde_json::from_reader(File::open(self.dir.join(name))?)?)
     }
 
+    pub fn save_snapshot(&self, snapshot: &super::Snapshot) -> Result<()> {
+        let save = || self.write("snapshot.json", &serde_json::to_vec(snapshot)?);
+        if let Err(error) = save() {
+            // A full volume can prevent staging a replacement. Never leave an
+            // older, more permissive policy available for the next offline boot.
+            let path = self.dir.join("snapshot.json");
+            if path.is_file() {
+                fs::remove_file(path).context("failed to invalidate stale control snapshot")?;
+                #[cfg(unix)]
+                File::open(&self.dir)?.sync_all()?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
         atomic(&self.dir, name, bytes)
     }

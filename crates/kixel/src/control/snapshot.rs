@@ -120,19 +120,21 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    // Check the same transport policy as Cluster::connect before replacing
-    // the last usable offline snapshot, including on startup and rebuild.
+    // Commit the complete verified policy before any local preflight. On a
+    // crash, offline startup derives both admission and TLS from this file,
+    // never from the previous ca.pem or a second set of cached grants.
     pub fn save(
         &self,
         state: &identity::State,
         snapshot: &Snapshot,
         connect: &moq_tokio::connect::Config,
     ) -> Result<()> {
+        state.save_snapshot(snapshot)?;
         let client = moq_tokio::client::Config::from(connect.clone());
         for (peer, _) in &self.dials {
             client.dialable(&url::Url::parse(peer.url())?)?;
         }
-        state.write("snapshot.json", &serde_json::to_vec(snapshot)?)
+        Ok(())
     }
 
     // Public clients still authenticate to receive GOAWAY. Neither peer
@@ -189,6 +191,30 @@ fn active_mesh_ca(
 }
 
 impl Snapshot {
+    // An unavailable outbound transport cannot invalidate other links or
+    // change which peers may connect inbound. Validate the whole cache first.
+    pub fn offline(&self, id: &str, connect: &moq_tokio::connect::Config) -> Result<Plan> {
+        let mut plan = self.plan(id)?;
+        let client = moq_tokio::client::Config::from(connect.clone());
+        plan.reports.clear();
+        for (peer, local) in std::mem::take(&mut plan.dials) {
+            match client.dialable(&url::Url::parse(peer.url())?) {
+                Ok(()) => (),
+                Err(error @ moq_tokio::Error::Undialable { .. }) => {
+                    tracing::warn!(%error, "skipping unavailable outbound transport during offline startup");
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if local.is_none() {
+                plan.reports
+                    .insert(report::path(peer.root().unwrap_or_default(), id)?);
+            }
+            plan.dials.push((peer, local));
+        }
+        Ok(plan)
+    }
+
     pub fn plan(&self, id: &str) -> Result<Plan> {
         self.plan_at(id, Wall::now())
     }

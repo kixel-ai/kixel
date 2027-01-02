@@ -112,7 +112,7 @@ impl Control {
                     .read("snapshot.json")
                     .context("no valid control snapshot and no cached mesh policy")?;
                 let plan = snapshot
-                    .plan(&self.api.id)
+                    .offline(&self.api.id, &node.relay.connect)
                     .context("invalid cached mesh policy")?;
                 let identity = state.cached().context("no cached mesh identity")?;
                 let active_ca = plan.mesh_ca.as_deref().unwrap_or("");

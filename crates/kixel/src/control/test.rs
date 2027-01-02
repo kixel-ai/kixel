@@ -2128,24 +2128,182 @@ async fn failed_persistence_withdraws_the_revoked_tunnel_before_drain() {
 }
 
 #[tokio::test]
-async fn undialable_update_preserves_the_offline_snapshot() {
-    tokio::task::LocalSet::new().run_until(async {
-        let mut panel = Panel::new(Mesh::direct(), "client", false).await;
-        let path = panel.dir.path().join("node.toml");
-        let config = fs::read_to_string(&path).unwrap();
-        fs::write(&path, format!("{config}\n[connect.websocket]\nenabled = false\n")).unwrap();
-        let node = panel.start(&[]).await;
-        let saved = fs::read(panel.path("snapshot.json")).unwrap();
-        let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
-        panel.snapshot["upstreams"] = json!([{"url":"wss://localhost/project", "root":"project", "token": token(&signing, "edge")}]);
+async fn undialable_update_cannot_restore_a_revoked_leaf_offline() {
+    tokio::task::LocalSet::new()
+        .run_until(offline_withdrawal(Withdrawal::Revoke))
+        .await;
+}
+
+#[tokio::test]
+async fn undialable_rebuild_cannot_restore_a_removed_peer_offline() {
+    tokio::task::LocalSet::new()
+        .run_until(offline_withdrawal(Withdrawal::Remove))
+        .await;
+}
+
+#[tokio::test]
+async fn undialable_startup_cannot_restore_a_removed_key_offline() {
+    tokio::task::LocalSet::new()
+        .run_until(offline_withdrawal(Withdrawal::Key))
+        .await;
+}
+
+enum Withdrawal {
+    Revoke,
+    Remove,
+    Key,
+}
+
+async fn offline_withdrawal(change: Withdrawal) {
+    let mesh = Mesh::direct();
+    let signing = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+    let replacement = moq_auth::SigningKey::generate(moq_auth::Algorithm::EdDSA, None).unwrap();
+    let mut panel = public(&mesh, "edge", &signing).await;
+    panel.slow_drain();
+    let path = panel.dir.path().join("node.toml");
+    let config = fs::read_to_string(&path).unwrap();
+    fs::write(
+        path,
+        format!("{config}\n[connect.websocket]\nenabled = false\n"),
+    )
+    .unwrap();
+    let (_upstream_panel, upstream) = upstream(&mesh, "upstream", &signing).await;
+    panel.snapshot["upstreams"] = json!([upstream_entry(&upstream, &token(&signing, "kept"))]);
+    let mut kept = Panel::new(mesh.clone(), "kept", false).await;
+    let mut lost = Panel::new(mesh, "lost", false).await;
+    let a = kept.start(&[]).await;
+    let b = lost.start(&[]).await;
+    let allowed = kept.certificate().await;
+    let withdrawn = lost.certificate().await;
+    panel.snapshot["peers"] = json!([kept.peer(&allowed), lost.peer(&withdrawn)]);
+    let node = panel.start(&[]).await;
+    node.links(1).await;
+    let viewer = |port: u16, key: &moq_auth::SigningKey| {
+        let mut config = moq_tokio::connect::Config::default();
+        config.tls.root = vec![kept.path("ca.pem")];
+        let url: url::Url = format!("https://localhost:{port}/project").parse().unwrap();
+        config
+            .init(Default::default())
+            .unwrap()
+            .with_reconnect(false)
+            .with_credentials(vec![token(key, "viewer").parse().unwrap()])
+            .connect(url)
+    };
+    // Every credential under test succeeds on this listener before the change.
+    kept.connect(panel.addr)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    lost.connect(panel.addr)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    viewer(node.live.public.port(), &signing)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+
+    // Deliver the removal while the old generation is draining, before
+    // the next one can bind. Neither generation may restore the old policy.
+    let draining = if matches!(change, Withdrawal::Remove) {
+        let mut shutdown = node.live.shutdown.clone();
+        let guard = shutdown.serve();
+        panel.snapshot["kixel"] = json!(false);
         panel.events.send(panel.snapshot.clone()).unwrap();
-        let err = timeout(WAIT, node.task).await.unwrap().unwrap().unwrap_err();
-        assert_eq!(fs::read(panel.path("snapshot.json")).unwrap(), saved);
-        assert!(matches!(err.downcast_ref::<moq_tokio::Error>(), Some(moq_tokio::Error::Undialable { .. })), "{err:#}");
-        panel.status.set([503]);
-        panel.stream_status.set([503]);
-        panel.start(&[]).await.stop().await;
-    }).await;
+        timeout(WAIT, shutdown.started()).await.unwrap();
+        Some(guard)
+    } else {
+        None
+    };
+    let undialable = json!({
+        "url":"wss://localhost/project", "root":"project", "token": token(&signing, "edge")
+    });
+    panel.snapshot["upstreams"]
+        .as_array_mut()
+        .unwrap()
+        .push(undialable);
+    let task = match change {
+        Withdrawal::Revoke => {
+            panel.snapshot["revoked_certs"] = json!([withdrawn["hash"]]);
+            panel.events.send(panel.snapshot.clone()).unwrap();
+            node.task
+        }
+        Withdrawal::Remove => {
+            panel.snapshot["peers"] = json!([kept.peer(&allowed)]);
+            panel.events.send(panel.snapshot.clone()).unwrap();
+            timeout(WAIT, async {
+                loop {
+                    let cached: Value =
+                        serde_json::from_slice(&fs::read(panel.path("snapshot.json")).unwrap())
+                            .unwrap();
+                    if cached["peers"].as_array().unwrap().len() == 1 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("peer removal was not committed during drain");
+            drop(draining);
+            node.task
+        }
+        Withdrawal::Key => {
+            node.stop().await;
+            panel.snapshot["auth_keys"] = json!([replacement.verifying().unwrap().to_jwk()]);
+            panel.events.send_replace(panel.snapshot.clone());
+            panel.launch(&[]).0
+        }
+    };
+    let err = timeout(WAIT, task).await.unwrap().unwrap().unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<moq_tokio::Error>(),
+            Some(moq_tokio::Error::Undialable { .. })
+        ),
+        "{err:#}"
+    );
+
+    panel.server.abort();
+    let _ = (&mut panel.server).await;
+    let offline = panel.start(&[]).await;
+    offline.links(1).await;
+    kept.connect(panel.addr)
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    match change {
+        Withdrawal::Revoke | Withdrawal::Remove => {
+            assert!(
+                lost.connect(panel.addr).await.is_err(),
+                "withdrawn peer reconnected"
+            );
+        }
+        Withdrawal::Key => {
+            let port = offline.live.public.port();
+            assert!(
+                viewer(port, &signing).await.is_err(),
+                "removed key still authorizes clients"
+            );
+            viewer(port, &replacement)
+                .await
+                .unwrap()
+                .close()
+                .await
+                .unwrap();
+        }
+    }
+    offline.stop().await;
+    a.stop().await;
+    b.stop().await;
+    upstream.stop().await;
 }
 
 #[tokio::test]
