@@ -72,15 +72,28 @@ impl Control {
             .resolve()?;
         node.relay.cluster.listen.bind = Some(moq_tokio::listen::Bind::Addr(bind));
         let state = State::open(self.dir, bind, self.detector)?;
-        let ip = state.advertised()?;
-        let csr = state.csr(ip)?;
+        // Subscribe before the initial detect() so no change between startup
+        // and entering the event-driven watch loop can be missed.
+        let watcher = state
+            .bind
+            .ip()
+            .is_unspecified()
+            .then(|| state.detector.watch())
+            .transpose()?;
+        let selected = state.advertised()?;
+        tracing::info!(
+            ip = %selected.ip,
+            interface = selected.interface.as_deref().unwrap_or("explicit"),
+            "selected cluster LAN address for startup"
+        );
+        let csr = state.csr(selected.ip)?;
         state.configure(&mut node.relay);
         node.relay.cluster.tier = Some(CLUSTER_TIER.to_owned());
 
         let mut feed = Feed::default();
         let online = async {
             let identity = self.api.enroll(&csr).await?;
-            identity.verify(&state.key, ip, &identity.mesh_ca_pem)?;
+            identity.verify(&state.key, selected.ip, &identity.mesh_ca_pem)?;
             let (snapshot, plan) = feed.read(&self.api).await?;
             Ok((identity, snapshot, plan))
         }
@@ -90,8 +103,8 @@ impl Control {
                 // Local bind or mapping failures must not lose verified revocations.
                 state.write("snapshot.json", &serde_json::to_vec(&snapshot)?)?;
                 let active_ca = plan.mesh_ca.as_deref().unwrap_or("");
-                let installed = match identity.verify(&state.key, ip, active_ca) {
-                    Ok(lifetime) => Installed::after(identity, ip, lifetime / 2),
+                let installed = match identity.verify(&state.key, selected.ip, active_ca) {
+                    Ok(lifetime) => Installed::after(identity, selected.clone(), lifetime / 2),
                     Err(_) => {
                         rejoin(&self.api, &state, &mut feed, &mut snapshot, &mut plan).await?
                     }
@@ -108,9 +121,14 @@ impl Control {
                     .context("invalid cached mesh policy")?;
                 let identity = state.cached().context("no cached mesh identity")?;
                 let active_ca = plan.mesh_ca.as_deref().unwrap_or("");
-                identity.verify(&state.key, ip, active_ca)?;
+                identity.verify(&state.key, selected.ip, active_ca)?;
+                tracing::info!(
+                    ip = %selected.ip,
+                    interface = selected.interface.as_deref().unwrap_or("explicit"),
+                    "starting offline with cached mesh identity"
+                );
                 (
-                    Installed::after(identity, ip, api::backoff(None)),
+                    Installed::after(identity, selected.clone(), api::backoff(None)),
                     snapshot,
                     plan,
                 )
@@ -120,29 +138,46 @@ impl Control {
             anyhow::bail!("--expose and --dial require tunnels, but control sent kixel: false");
         }
         anyhow::ensure!(
-            state.advertised()? == installed.ip,
+            state.advertised()? == installed.selected(),
             "LAN address changed during startup"
         );
         state.publish(&installed.identity)?;
-        serve(&self.api, &state, node, snapshot, plan, feed, installed).await
+        serve(
+            &self.api, &state, node, snapshot, plan, feed, watcher, installed,
+        )
+        .await
     }
 }
 
 struct Installed {
     identity: Identity,
     ip: IpAddr,
-    delay: Duration,
+    interface: Option<String>,
     renew_at: Wall,
 }
 
 impl Installed {
-    fn after(identity: Identity, ip: IpAddr, delay: Duration) -> Self {
+    fn after(identity: Identity, selected: lan::Selected, delay: Duration) -> Self {
         Self {
             identity,
-            ip,
-            delay,
+            ip: selected.ip,
+            interface: selected.interface,
             renew_at: Wall::now().saturating_add(delay),
         }
+    }
+
+    fn selected(&self) -> lan::Selected {
+        lan::Selected {
+            ip: self.ip,
+            interface: self.interface.clone(),
+        }
+    }
+
+    fn enrolled(&self) -> Option<lan::Enrolled<'_>> {
+        self.interface.as_deref().map(|interface| lan::Enrolled {
+            ip: self.ip,
+            interface,
+        })
     }
 }
 
@@ -157,10 +192,13 @@ async fn rejoin(
 ) -> Result<Installed> {
     tracing::warn!("mesh CA changed during enrollment, requesting a new certificate");
     let (roots, mut current) = watch::channel(plan.mesh_ca.clone().unwrap_or_default());
+    let mut no_watcher = None;
     let mut joining = std::pin::pin!(replacement(
         api,
         state,
         &mut current,
+        &mut no_watcher,
+        None,
         Phase::Startup,
         Some(api::backoff(None))
     ));
@@ -180,6 +218,8 @@ async fn replacement(
     api: &Api,
     state: &State,
     roots: &mut watch::Receiver<String>,
+    watcher: &mut Option<Box<dyn lan::Watcher>>,
+    enrolled: Option<lan::Enrolled<'_>>,
     phase: Phase,
     mut retry: Option<Duration>,
 ) -> Result<Installed> {
@@ -187,28 +227,39 @@ async fn replacement(
         if let Some(delay) = retry {
             tokio::time::sleep(delay).await;
         }
-        let ip = loop {
-            match state.advertised() {
-                Ok(ip) => break ip,
+        let selected = loop {
+            match state.advertised_for_renewal(enrolled) {
+                Ok(selected) => break selected,
                 Err(error) if matches!(phase, Phase::Running) => {
                     tracing::warn!(%error, "keeping current mesh identity during LAN change");
-                    tokio::time::sleep(state.detector.interval()).await;
+                    match watcher.as_deref_mut() {
+                        Some(watcher) => watcher.changed().await,
+                        None => return Err(error),
+                    }
                 }
                 Err(error) => return Err(error),
             }
         };
-        let csr = state.csr(ip)?;
+        tracing::info!(
+            ip = %selected.ip,
+            interface = selected.interface.as_deref().unwrap_or("explicit"),
+            "selected cluster LAN address for renewal"
+        );
+        let csr = state.csr(selected.ip)?;
         let result = api.enroll(&csr).await.and_then(|identity| {
-            identity.verify(&state.key, ip, &identity.mesh_ca_pem)?;
+            identity.verify(&state.key, selected.ip, &identity.mesh_ca_pem)?;
             // The CA can change while the CSR is in flight.
-            let lifetime = identity.verify(&state.key, ip, &roots.borrow_and_update())?;
+            let lifetime = identity.verify(&state.key, selected.ip, &roots.borrow_and_update())?;
 
-            Ok(Installed::after(identity, ip, lifetime / 2))
+            Ok(Installed::after(identity, selected.clone(), lifetime / 2))
         });
         match result {
             Ok(verified) => {
                 // DHCP may have moved again while the CSR was in flight.
-                if state.advertised().is_ok_and(|current| current == ip) {
+                if state
+                    .advertised_for_renewal(enrolled)
+                    .is_ok_and(|current| current == selected)
+                {
                     return Ok(verified);
                 }
                 if matches!(phase, Phase::Startup) {
@@ -232,29 +283,52 @@ async fn renew(
     api: &Api,
     state: &State,
     mut roots: watch::Receiver<String>,
+    mut watcher: Option<Box<dyn lan::Watcher>>,
     mut installed: Installed,
 ) -> Result<std::convert::Infallible> {
     loop {
         if Wall::now() < installed.renew_at {
-            let mut timer = std::pin::pin!(tokio::time::sleep(installed.delay));
-            let period = state.detector.interval();
-            let mut poll = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-            poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut timer = std::pin::pin!(lan::watch::sleep_until_wall(installed.renew_at));
             loop {
                 tokio::select! {
                     () = &mut timer => break,
-                    _ = poll.tick() => {
-                        // Monotonic sleeps pause during OS suspend; check the
-                        // wall-clock renewal deadline on every poll tick.
+                    () = async {
+                        match watcher.as_deref_mut() {
+                            Some(watcher) => watcher.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
                         if Wall::now() >= installed.renew_at {
                             break;
                         }
-                        if state.bind.ip().is_unspecified() {
-                            match state.advertised() {
-                                Ok(ip) if ip != installed.ip => break,
-                                Ok(_) => (),
-                                Err(error) => tracing::warn!(%error, "keeping current mesh identity during LAN change"),
+                        match state.advertised_for_renewal(installed.enrolled()) {
+                            Ok(selected) if selected.ip != installed.ip => {
+                                tracing::info!(
+                                    old_ip = %installed.ip,
+                                    old_interface = installed.interface.as_deref().unwrap_or("explicit"),
+                                    new_ip = %selected.ip,
+                                    new_interface = selected.interface.as_deref().unwrap_or("explicit"),
+                                    "cluster LAN address changed, renewing mesh certificate"
+                                );
+                                break;
                             }
+                            Ok(selected) => {
+                                if selected.interface != installed.interface {
+                                    tracing::info!(
+                                        ip = %selected.ip,
+                                        old_interface = installed.interface.as_deref().unwrap_or("explicit"),
+                                        new_interface = selected.interface.as_deref().unwrap_or("explicit"),
+                                        "cluster LAN interface updated"
+                                    );
+                                    installed.interface = selected.interface;
+                                }
+                            }
+                            Err(error) => tracing::warn!(
+                                %error,
+                                ip = %installed.ip,
+                                interface = installed.interface.as_deref().unwrap_or("explicit"),
+                                "keeping current mesh identity during LAN change"
+                            ),
                         }
                     }
                     changed = roots.changed() => {
@@ -268,11 +342,21 @@ async fn renew(
                 }
             }
         }
-        installed = replacement(api, state, &mut roots, Phase::Running, None).await?;
+        installed = replacement(
+            api,
+            state,
+            &mut roots,
+            &mut watcher,
+            installed.enrolled(),
+            Phase::Running,
+            None,
+        )
+        .await?;
         state.publish(&installed.identity)?;
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     api: &Api,
     state: &State,
@@ -280,13 +364,14 @@ async fn serve(
     mut snapshot: Snapshot,
     mut plan: snapshot::Plan,
     mut feed: Feed,
+    watcher: Option<Box<dyn lan::Watcher>>,
     installed: Installed,
 ) -> Result<()> {
     // Own signals across generations so SIGTERM during a rebuild cannot
     // be mistaken for completion of the old relay's drain.
     let mut signals = moq_relay::shutdown::Signals::new()?;
     let (roots, current) = watch::channel(plan.mesh_ca.clone().unwrap_or_default());
-    let mut renewal = std::pin::pin!(renew(api, state, current, installed));
+    let mut renewal = std::pin::pin!(renew(api, state, current, watcher, installed));
     // A generation owns its relay, admissions and dial handles. Rebuild only
     // when the relay's construction-time tunnel switch changes.
     loop {

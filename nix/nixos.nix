@@ -154,7 +154,7 @@ in
         PrivateDevices = true;
         CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
         AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
-        # getifaddrs uses netlink to enumerate addresses for wildcard enrollment.
+        # Netlink enumerates interface metadata and delivers route/address change events for wildcard enrollment.
         RestrictAddressFamilies = [ "AF_INET" "AF_INET6" "AF_UNIX" ]
           ++ lib.optional (cfg.control != null) "AF_NETLINK";
         Restart = "on-failure";

@@ -45,11 +45,19 @@ fn fingerprint(pem: &str) -> String {
 
 // A public default route does not preclude a usable private interface.
 fn address() -> SocketAddr {
-    let ip = lan::interfaces()
-        .unwrap()
-        .into_iter()
-        .find(|ip| ip.is_ipv4() && identity::private(*ip))
-        .expect("test needs a private LAN interface");
+    let candidates = lan::interfaces().unwrap();
+    let ip = candidates
+        .iter()
+        .find(|candidate| {
+            candidate.ip.is_ipv4() && identity::private(candidate.ip) && !candidate.local_bridge
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.ip.is_ipv4() && identity::private(candidate.ip))
+        })
+        .expect("test needs a private LAN interface")
+        .ip;
     unused(ip)
 }
 
@@ -2218,11 +2226,6 @@ async fn sse_eof_reconnects_rfc9110_content_type_and_oversize_csr() {
 async fn suspend_safe_renewal_and_offline_startup_backoff() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            assert_eq!(
-                lan::Detector::interval(&lan::System),
-                Duration::from_secs(5)
-            );
-
             // 1. Offline startup waits at least initial backoff before first renewal /csr.
             let mut panel = Panel::new(Mesh::direct(), "server", false).await;
             panel.start(&[]).await.stop().await;
@@ -2243,20 +2246,10 @@ async fn suspend_safe_renewal_and_offline_startup_backoff() {
             panel.installed(&renewed).await;
             node.stop().await;
 
-            // 2. Suspend-safe renewal: with an explicit (non-wildcard) IP and a long
-            // monotonic sleep delay, a wall-clock renew_at in the past triggers renewal
-            // on the very next poll tick.
-            struct FastPoll;
-            impl lan::Detector for FastPoll {
-                fn detect(&self, family: IpAddr) -> Result<lan::Candidates> {
-                    lan::System.detect(family)
-                }
-                fn interval(&self) -> Duration {
-                    Duration::from_millis(25)
-                }
-            }
+            // 2. Suspend-safe renewal: with an explicit (non-wildcard) IP and no
+            // polling loop, a wall-clock renew_at in the past triggers immediate
+            // renewal, and a near-future wall-clock renew_at wakes at the deadline.
             let mut panel = Panel::new(Mesh::direct(), "suspend", false).await;
-            panel.detector = Arc::new(FastPoll);
             panel.start(&[]).await.stop().await;
             panel.attempted().await;
             panel.certificate().await;
@@ -2267,15 +2260,34 @@ async fn suspend_safe_renewal_and_offline_startup_backoff() {
             let overdue = Installed {
                 identity: cached,
                 ip: panel.addr.ip(),
-                delay: Duration::from_hours(1),
+                interface: None,
                 renew_at: kio::clock::Wall::UNIX_EPOCH,
             };
             let task = tokio::task::spawn_local(async move {
-                let _ = renew(&api_client, &state, rx, overdue).await;
+                let _ = renew(&api_client, &state, rx, None, overdue).await;
             });
             let renewed = panel.certificate().await;
             panel.installed(&renewed).await;
             task.abort();
+            let _ = task.await;
+
+            let api_client = Api::new(&panel.url, TOKEN.into()).unwrap();
+            let state = State::open(panel.path(""), panel.bind, panel.detector.clone()).unwrap();
+            let cached = state.cached().unwrap();
+            let (_tx, rx) = watch::channel(panel.snapshot["mesh_ca"].as_str().unwrap().to_owned());
+            let soon = Installed {
+                identity: cached,
+                ip: panel.addr.ip(),
+                interface: None,
+                renew_at: kio::clock::Wall::now().saturating_add(Duration::from_millis(50)),
+            };
+            let task = tokio::task::spawn_local(async move {
+                let _ = renew(&api_client, &state, rx, None, soon).await;
+            });
+            let renewed = panel.certificate().await;
+            panel.installed(&renewed).await;
+            task.abort();
+            let _ = task.await;
         })
         .await;
 }

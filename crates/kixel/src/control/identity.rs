@@ -169,8 +169,15 @@ impl State {
         })
     }
 
-    pub fn advertised(&self) -> Result<IpAddr> {
+    pub fn advertised(&self) -> Result<lan::Selected> {
         lan::advertised(self.bind, &*self.detector)
+    }
+
+    pub fn advertised_for_renewal(
+        &self,
+        enrolled: Option<lan::Enrolled<'_>>,
+    ) -> Result<lan::Selected> {
+        lan::advertised_for_renewal(self.bind, &*self.detector, enrolled)
     }
 
     pub fn csr(&self, ip: IpAddr) -> Result<Csr> {
