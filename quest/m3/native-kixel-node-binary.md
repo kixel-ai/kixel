@@ -104,7 +104,6 @@ Linux (`x86_64`, `aarch64`) and macOS (`aarch64`), and `just ci`.
 
 - [Align MoQ upstream priority, standby failover defaults, implementation tag, and two-phase drain](/quest/m2/moq-routing-and-relay-lifecycle.md) - sets upstream priority, standby failover, implementation tag, and two-phase drain parity
 - [Use live peer grant updates, client JWT metadata, hidden-publish exclusions, and structured refusal reasons](/quest/m2/live-peer-grants-and-client-metadata.md) - sets live peer grant, `jti` metadata, and hidden-publish exclusion parity
-- [Enable TCP proxy 0-RTT early data, exact --expose path matching, and TCP protocol tagging](/quest/m2/proxy-zero-rtt-and-exact-expose.md) - sets TCP 0-RTT, exact `--expose`, and `"tcp"` protocol parity
 - [Adopt totals-only moq_stats::Producer and single mounted report broadcast](/quest/m2/adopt-moq-stats-producer.md) - sets single-mounted totals-only telemetry parity
 - [Push 1:1 TCP proxy to hardware limits and remove hardcoded 128-connection cap](/quest/m2/zero-copy-tcp-proxy-hot-path.md) - sets the cap-free zero-copy TCP proxy contract carried into `proxy_io.rt`
 - [Push 1:1 UDP proxy to hardware limits with direct flow dispatch and batched I/O](/quest/m2/direct-batched-udp-proxy-hot-path.md) - sets the direct-flow batched UDP proxy contract carried into `udp_io.rt`

@@ -39,11 +39,17 @@ fn runtime(workers: usize) -> Runtime {
     builder.enable_all().build().unwrap()
 }
 
+fn tunnels() -> moq_relay::kixel::Config {
+    let mut config = moq_relay::kixel::Config::default();
+    config.enabled = Some(true);
+    config
+}
+
 fn cluster() -> cluster::Cluster {
     let cache = moq_relay::cache::Cache::unbounded();
     cache.pool.resize(0);
     let mut options = cluster::Options::default().with_cache(cache);
-    options.kixel.enabled = Some(true);
+    options.kixel = tunnels();
     let (cluster, driver) = cluster::Cluster::new(options).unwrap();
     tokio::spawn(driver.run());
     cluster
@@ -74,7 +80,7 @@ impl Proxy {
             });
         }
         let listeners = config
-            .spawn(&cluster, &shutdown::Observer::disabled())
+            .spawn(&cluster, &tunnels(), &shutdown::Observer::disabled())
             .await
             .unwrap();
         Self { cluster, listeners }

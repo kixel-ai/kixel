@@ -122,6 +122,5 @@ Tests: `just prove`, `just rattle`, `just ci`, and ≥ 5 alternating A/B
 
 ## Related
 
-- [Enable TCP proxy 0-RTT early data, exact --expose path matching, and TCP protocol tagging](/quest/m2/proxy-zero-rtt-and-exact-expose.md) - adds exact-path enforcement on static UDP `--expose` mappings in `crates/kixel/src/udp.rs`
 - [Push 1:1 TCP proxy to hardware limits and remove hardcoded 128-connection cap](/quest/m2/zero-copy-tcp-proxy-hot-path.md) - sibling hot-path optimization touching `rattle/kixel_proxy/src/tcp.rt` and `crates/kixel/src/proxy.rs`
 - [Assemble native Rattle kixel node binary on native MoQ and kixel-00 runtime](/quest/m3/native-kixel-node-binary.md) - inherits the direct-flow `kixel_proxy` contract and `swole` parity bar
